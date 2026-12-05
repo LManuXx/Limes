@@ -1,0 +1,24 @@
+policy PiiGdpr version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool crm::get_customer {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = INTERNAL
+      mask fields ["iban", "email"] as vault_token(PII)
+    }
+  }
+
+  tool mail::send {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+
+  rule BlockExternalPii {
+    deny tool mail::send(to, subject, body)
+      when session.confidentiality >= PII
+      and not (email_domains(to) in ["miempresa.com"])
+      message "LIMES: PII cannot leave to an external mail domain."
+  }
+}

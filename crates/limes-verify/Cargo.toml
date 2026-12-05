@@ -1,0 +1,24 @@
+[package]
+name = "limes-verify"
+description = "Pure-Rust decidable static verifier for LIMES policies: dead-rule detection, vacuous authorization checks, and multi-step leak synthesis."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+limes-types.workspace = true
+limes-extractors.workspace = true
+limes-syntax.workspace = true
+limes-hir.workspace = true
+limes-efa.workspace = true
+regex-syntax.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

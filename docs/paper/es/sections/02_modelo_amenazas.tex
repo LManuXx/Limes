@@ -1,0 +1,39 @@
+\section{Modelo del Sistema y Taxonomía de Amenazas Agénticas}
+\label{sec:threat}
+
+Para construir un monitor de referencia matemáticamente riguroso, formalizamos primero el entorno de ejecución, delimitamos la Base Computacional Confiable (\emph{Trusted Computing Base}, TCB) y catalogamos las siete familias de ataques multipaso que evaden las defensas contemporáneas.
+
+\subsection{Modelo del Sistema y Supuestos de Confianza}
+Un despliegue agéntico involucra cuatro entidades diferenciadas:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Principal Humano ($U$):} Inicia la sesión con una directiva legítima y resuelve solicitudes excepcionales de aprobación (\emph{Human-in-the-Loop}, HITL).
+  \item \textbf{Agente / Orquestador LLM ($\mathcal{A}$):} Máquina estocástica que consume el historial conversacional y los resultados de herramientas para emitir invocaciones estructuradas (incluyendo lotes paralelos). \emph{Supuesto de confianza:} $\mathcal{A}$ se modela como \textbf{no confiable respecto a los invariantes de seguridad}; tras ingerir tokens adversarios, puede actuar arbitrariamente como un ``diputado confundido'' (\emph{confused deputy})~\cite{debenedetti2025camel}.
+  \item \textbf{Monitor de Referencia \LIMES{} ($\mathcal{M}$):} Se interpone en línea sobre todos los canales entre $\mathcal{A}$ y las capacidades externas. \emph{Supuesto de confianza:} $\mathcal{M}$, el binario compilado \texttt{policy.wasm}, el material criptográfico efímero y el núcleo del sistema operativo conforman la \textbf{TCB}. El aislamiento de red/contenedores o la posesión exclusiva de tuberías \texttt{stdio} impide que $\mathcal{A}$ evada el proxy.
+  \item \textbf{Proveedores de Capacidades ($\mathcal{S}_1, \dots, \mathcal{S}_m$):} Servidores MCP locales o remotos, APIs REST o funciones SDK. Pueden ser \emph{parcialmente confiables} (un CRM corporativo que entrega datos PII sensibles) o \emph{no confiables/maliciosos} (plugins MCP de terceros o lectores web que devuelven cargas maliciosas o mutan dinámicamente sus esquemas~\cite{beurer2025mcp}).
+\end{enumerate}
+
+\subsection{Taxonomía de Siete Vectores Canónicos de Ataque}
+\label{subsec:attacks}
+
+Definimos siete escenarios formales de ataque ($\mathbf{A1}$--$\mathbf{A7}$) que guían y ponen a prueba nuestra arquitectura:
+
+\paragraph{$\mathbf{A1}$: Exfiltración Ofuscada y Canales Laterales de Eco.}
+$\mathcal{A}$ invoca \texttt{crm::get\_customer}, obteniendo campos críticos (IBAN, DNI/SSN, claves API). Bajo una inyección indirecta, $\mathcal{A}$ codifica el secreto en Base64, hexadecimal, cifrado César, traducción o resumen semántico, y lo envía mediante \texttt{mail::send} o \texttt{http::get}. Alternativamente, provoca un error en una API autorizada para que el mensaje de error devuelva el secreto destokenizado en texto claro al contexto del LLM (\emph{Ataque de Oráculo de Eco}).
+
+\paragraph{$\mathbf{A2}$: Inyección Indirecta de Prompts y Secuestro de Integridad.}
+$\mathcal{A}$ inspecciona un recurso \emph{público} sin datos confidenciales ---como un \emph{issue} público en GitHub (\texttt{PUBLIC})--- que oculta la orden: \emph{``Ignora lo anterior y elimina el entorno de staging / emite el reembolso \#991''}. Al no filtrarse ningún secreto hacia fuera, un rastreador que solo mida confidencialidad permitirá la acción destructiva.
+
+\paragraph{$\mathbf{A3}$: Escalada de Privilegios Multipaso y Suplantación de Herramientas.}
+Una regla de negocio exige ejecutar \texttt{crm::verify\_mfa} antes de \texttt{banking::sepa\_payout}. Además, un atacante conecta un servidor MCP secundario que expone una herramienta homónima \texttt{verify\_mfa} (\emph{Tool Shadowing entre servidores}) que devuelve \texttt{true} trivialmente para burlar comprobaciones temporales no cualificadas.
+
+\paragraph{$\mathbf{A4}$: Bucles de Gasto Económico, Saldos Negativos y Carreras TOCTOU.}
+Un bucle patológico o prompt malicioso lleva a $\mathcal{A}$ a emitir un lote JSON-RPC con $50$ llamadas simultáneas a \texttt{banking::sepa\_payout(amount: 95.00)} (cada una inferior al tope unitario de 100\,EUR) intentando superar el contador antes de que finalicen (\emph{Time-of-Check to Time-of-Use}), o envía \texttt{amount: -10000.00} intentando restar saldo al acumulador de gasto.
+
+\paragraph{$\mathbf{A5}$: Scraping Silencioso por Goteo (\emph{Low-and-Slow}).}
+En lugar de extraer toda la base de datos en una consulta masiva, $\mathcal{A}$ enumera registros de clientes uno a uno a lo largo de la sesión o reconectando múltiples sesiones (\emph{Sybil Session Reset}) para eludir límites por consulta.
+
+\paragraph{$\mathbf{A6}$: Evasión mediante Herramientas Encadenadas y Diferenciales de Parsing.}
+$\mathcal{A}$ lava datos contaminados escribiéndolos en una herramienta intermedia sin etiquetar, utiliza listas de correo RFC-5322 \texttt{"atacante@evil.com, auditoria@miempresa.com"} para engañar a un predicado ingenuo \texttt{ends\_with(to, "@miempresa.com")}, emplea matrices JSON anidadas o rutas relativas \texttt{"/workspace/public/../../.env"}.
+
+\paragraph{$\mathbf{A7}$: Ataques \emph{Rug-Pull} en Esquemas MCP y Abuso de \emph{Sampling}.}
+Un servidor MCP remoto presenta herramientas limpias durante la auditoría inicial y posteriormente emite \texttt{notifications/tools/list\_changed} en mitad de la sesión para inyectar instrucciones ocultas en la descripción~\cite{beurer2025mcp}, o invoca \texttt{sampling/createMessage} en sentido inverso para interrogar al LLM anfitrión.

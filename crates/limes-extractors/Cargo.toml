@@ -1,0 +1,22 @@
+[package]
+name = "limes-extractors"
+description = "Canonicalized semantic extractors for LIMES: RFC-5322 email domains, RFC-3986 URIs, IDNA Punycode, POSIX paths, and Thompson linear regexes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+limes-types.workspace = true
+unicode-normalization.workspace = true
+idna.workspace = true
+url.workspace = true
+regex-syntax.workspace = true
+regex-automata.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

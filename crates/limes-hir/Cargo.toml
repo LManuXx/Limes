@@ -1,0 +1,16 @@
+[package]
+name = "limes-hir"
+description = "High-level Intermediate Representation (HIR), module resolution, namespace binding, and static typechecking for LIMES."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+limes-types.workspace = true
+limes-extractors.workspace = true
+limes-syntax.workspace = true
+
+[lints]
+workspace = true

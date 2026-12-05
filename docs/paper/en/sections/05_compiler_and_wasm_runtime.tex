@@ -1,0 +1,57 @@
+\section{Compilation to Extended Finite Automata and WebAssembly}
+\label{sec:wasm}
+
+Translating declarative stateful policies into an execution monitor capable of evaluating thousands of concurrent agent sessions in sub-millisecond time requires careful automaton design and strict memory isolation.
+
+\subsection{Why Pure DFAs Explode: The Case for Extended Finite Automata (EFA)}
+A naive compiler might attempt to lower temporal ordering predicates (\texttt{called\_before}), lattice states ($\Lprod$), call counters ($\le K$), and monetary accumulators ($\sum \text{amount} \le B$ in cents) into a classical Deterministic Finite Automaton (DFA) $(Q_{\text{DFA}}, \Sigma, \delta)$ for $O(1)$ table lookup.
+
+\begin{proposition}[State-Space Explosion of Pure DFAs]
+\label{prop:dfa_explosion}
+Consider a policy containing $m$ boolean history predicates (\texttt{called\_before}), $p$ counters bounded by $K_1, \dots, K_p$, $q$ fixed-point accumulators bounded by $B_1, \dots, B_q$, and a product lattice $\Lprod$. Any equivalent classical DFA requires at least:
+\[
+  |Q_{\text{DFA}}| \;\ge\; |\Lc| \cdot |\Li| \cdot 2^m \cdot \prod_{u=1}^{p} (K_u + 1) \cdot \prod_{v=1}^{q} (B_v + 1)
+\]
+distinct states. Even a modest policy ($m=6$, two counters $K=100$, one cent-precision budget $B=50{,}000$) exceeds $5 \times 5 \times 64 \times 101^2 \times 50{,}001 > 8.1 \times 10^{11}$ states, rendering static table generation infeasible.
+\end{proposition}
+
+To achieve $O(1)$ per-rule transition latency \emph{without} state-space blowup, \texttt{limes compile} targets a deterministic \textbf{Extended Finite Automaton (EFA)} (also known as a Register Automaton):
+\[
+  \mathcal{E} = \big(Q_{\text{ctrl}},\, \mathcal{R},\, \Sigma_{\text{env}},\, \Delta,\, q_0,\, \mathbf{r}_0\big),
+\]
+where $Q_{\text{ctrl}}$ is a small control-phase set, $\mathbf{r} \in \mathcal{R}$ is a fixed-layout vector of typed hardware registers stored in WASM linear memory, $\Sigma_{\text{env}}$ is the canonical \texttt{ActionEnvelope} alphabet, and each transition $e \in \Delta$ carries a quantifier-free guard $G(\mathbf{r}, \sigma)$ and deterministic register update $\mathbf{r}' \leftarrow U(\mathbf{r}, \sigma)$.
+
+\subsection{Compact Session Memory Layout (\texorpdfstring{$<4\,\text{KB}$}{<4 KB} per Session)}
+Inside each compiled \texttt{policy.wasm} module, a session's complete mutable state $\Session_s$ occupies a contiguous, cache-aligned struct (typically $512\text{--}3{,}584$ bytes):
+\begin{itemize}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \texttt{conf\_bits: u32}, \texttt{integ\_bits: u32}: Current ambient context label $\ell_{\text{ctx}} \in \Lprod$ (updated in a single bitwise instruction).
+  \item \texttt{history\_bitmap: u64}: 1-bit flags tracking up to $64$ distinct \texttt{called\_before(ns::tool)} prerequisites (extensible to \texttt{[u64; 4]}).
+  \item \texttt{committed\_counts: [u32; P]} and \texttt{inflight\_counts: [u32; P]}: Session-scoped invocation counters.
+  \item \texttt{committed\_sums: [i64; Q]} and \texttt{inflight\_sums: [i64; Q]}: Fixed-point scaled accumulators ($10^{-4}$ decimal scaling to eliminate IEEE-754 floating-point rounding drift across architectures!).
+  \item \texttt{ring\_buffers: [WindowRing; W]}: Bounded circular buffers storing \texttt{(timestamp\_ms: u64, delta: i64)} entries for sliding temporal windows (\texttt{per 1h}), deterministically evicted using the host-supplied monotonic timestamp.
+\end{itemize}
+
+Because $\Session_s$ is POD (Plain Old Data) of under $4\,\text{KB}$, a single proxy node with $1\,\text{GB}$ of RAM can hold over $250{,}000$ concurrent active agent sessions in memory with zero garbage collection pauses.
+
+\subsection{Eliminating Parallel TOCTOU Races via Two-Phase Budget Reservation}
+\label{subsec:toctou}
+Modern LLMs frequently emit parallel tool batches $[call_1, \dots, call_b]$ in a single assistant turn ($\mathbf{A4}$). If budgets were updated only upon \texttt{after\_call}, all $b$ concurrent requests would inspect stale counters and bypass \texttt{limit} clauses.
+
+\LIMES{} enforces \textbf{Per-Session Single-Writer Actor Serialization} combined with \textbf{Two-Phase Non-Negative Budget Reservation}:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Checked Non-Negative Extraction \& Wildcard Summation:} For \texttt{sum(ns::tool.items[*].amount)}, the host sums across all matched array elements using checked 64-bit fixed-point arithmetic ($10^{-4}$ scale). Crucially, if any extracted summand is negative ($\delta_i < 0$), \texttt{NaN}, missing, or overflows \texttt{i64}, \LIMES{} rejects the call immediately with \texttt{DENY (InvalidBudgetDelta)}---preventing \emph{Negative-Amount Budget Reset} attacks where an adversarial payload passes $\texttt{amount} = -10{,}000$ to credit back accumulated spend.
+  \item \textbf{Phase 1 (\texttt{before\_call} Reservation):} Incoming envelopes for session $s$ enter a lock-free FIFO mailbox drained sequentially by session $s$'s actor. For a call demanding verified resource delta $\delta \ge 0$ against limit $L$, the EFA checks:
+  \[
+    \texttt{committed} + \texttt{inflight} + \delta \le L.
+  \]
+  If satisfied (and all lattice/rule guards pass), $\texttt{inflight} \leftarrow \texttt{inflight} + \delta$ is atomically recorded \emph{before} the next batch item is evaluated. Otherwise, the call fails immediately with \texttt{DENY}.
+  \item \textbf{Phase 2 (\texttt{after\_call} Commit \& Crash-Safe Principal Scopes):} When the upstream response arrives, $\texttt{inflight} \leftarrow \texttt{inflight} - \delta$ and $\texttt{committed} \leftarrow \texttt{committed} + \delta$ (using anti-DoS accounting by default). Temporal limits (\texttt{per 1h}, \texttt{scope principal}) are backed by a memory-mapped write-ahead log (WAL) keyed by authenticated \texttt{PrincipalId}, defeating \emph{Sybil Session Reset} attacks where a client reconnects or spawns parallel sessions to zero out counters. Equation~\eqref{eq:ctx_update} updates $\ell_{\text{ctx}}$ \emph{synchronously before the response frame is written to the client socket}, making causal races impossible.
+\end{enumerate}
+
+\subsection{Why WebAssembly? Universal Artifact Portability and Fuel-Metered Safety}
+While a native Rust interpreter could evaluate EFA transitions locally, compiling \texttt{.limes} to pure, zero-import \textbf{WebAssembly (\texttt{wasm32-unknown-unknown})}~\cite{haas2017bringing} unlocks three strategic systems properties:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Hermetic Determinism:} A \texttt{policy.wasm} binary imports \emph{zero} WASI system calls—no wall clock, no filesystem, no network sockets, no randomness. Its output is a pure mathematical function $(\Session_s, \text{ActionEnvelope}) \mapsto (\Session_s', \text{Verdict})$, guaranteeing bit-for-bit identical replay during forensic audits.
+  \item \textbf{Bounded Worst-Case Execution Time (Fuel Metering):} The host runtime (\texttt{wasmtime}) provisions a strict instruction fuel budget (default $500{,}000$ WASM instructions, $\approx 120\,\mu\text{s}$ on modern x86\_64/ARM64) and bounded linear memory ($2\,\text{MB}$ scratch arena reset per turn). Exhaustion of fuel or memory traps cleanly into \textbf{Fail-Closed \texttt{DENY}}.
+  \item \textbf{Write Once, Enforce Anywhere:} The exact same cryptographically signed \texttt{policy.wasm} artifact executes unchanged inside: (a) the standalone \texttt{limes proxy} CLI for MCP, (b) Envoy / Istio service meshes via Proxy-Wasm, (c) Cloudflare/Edge workers, and (d) embedded in-process SDK bindings (\texttt{limes-py}, \texttt{limes-ts}, \texttt{limes-go}) for non-MCP agent frameworks.
+\end{enumerate}

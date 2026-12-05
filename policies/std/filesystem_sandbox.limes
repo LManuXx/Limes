@@ -1,0 +1,24 @@
+policy FilesystemSandbox version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool fs::read {
+    allow_call
+  }
+
+  tool fs::write {
+    allow_call
+  }
+
+  rule ReadInsideWorkspace {
+    deny tool fs::read(path)
+      when not path_within(path, "/workspace")
+      message "LIMES: read escapes the workspace sandbox."
+  }
+
+  rule WriteInsideWorkspace {
+    deny tool fs::write(path)
+      when not path_within(path, "/workspace")
+      message "LIMES: write escapes the workspace sandbox."
+  }
+}

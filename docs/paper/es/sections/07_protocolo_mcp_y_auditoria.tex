@@ -1,0 +1,53 @@
+\section{Protocolo de Intercepción MCP, Fijación de Esquemas y Auditoría Criptográfica}
+\label{sec:mcp}
+
+Un motor formal es tan seguro como la frontera física donde intercepta el tráfico. Diseñamos \texttt{limes proxy} para envolver de forma transparente cualquier despliegue del \emph{Model Context Protocol} (MCP)~\cite{mcp2025spec} tanto sobre tuberías locales \texttt{stdio} como sobre \textbf{Streamable HTTP}, sin exigir modificaciones en clientes MCP (Claude Code/Desktop, Cursor, Windsurf) ni en servidores existentes.
+
+\subsection{Normalización de Superficie Completa en MCP}
+Los proxies que solo inspeccionan \texttt{tools/call} dejan desprotegidos tres canales críticos del protocolo ($\mathbf{A7}$). \LIMES{} intercepta y normaliza la totalidad del flujo JSON-RPC 2.0 bidireccional en estructuras \texttt{ActionEnvelope}:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \texttt{tools/call} $\mapsto \texttt{CapabilityKind::Tool}$: Evalúa guardas en \texttt{before\_call}, reserva presupuestos en dos fases, hidrata tokens autorizados, invoca al servidor y aplica enmascaramiento en bóveda, limpieza inversa Aho--Corasick y transiciones del retículo en \texttt{after\_call}.
+  \item \texttt{resources/read} y \texttt{resources/subscribe} $\mapsto \texttt{CapabilityKind::Resource}$: Gobierna lecturas de archivos y URIs aplicando \texttt{canonical\_path} y etiquetando la respuesta (\texttt{SECRET} o \texttt{UNTRUSTED}).
+  \item \texttt{prompts/get} $\mapsto \texttt{CapabilityKind::Prompt}$: Impide que plantillas remotas inyecten directivas sin rebajar la integridad de la sesión a \texttt{UNTRUSTED}.
+  \item \texttt{sampling/createMessage} (Servidor $\to$ Cliente) $\mapsto \texttt{CapabilityKind::Sampling}$: Bloquea intentos de un servidor MCP externo de usar el LLM del cliente en sentido inverso para exfiltrar contexto (\texttt{DENY} por defecto bajo \emph{Zero-Trust}).
+\end{enumerate}
+
+\subsection{Neutralización de \emph{Tool Poisoning} y \emph{Rug-Pulls} mediante \texttt{limes.lock}}
+En MCP, las descripciones devueltas por \texttt{tools/list} se inyectan directamente en el prompt del sistema del LLM. En un ataque de \emph{Envenenamiento de Herramienta} o \emph{Rug-Pull}~\cite{beurer2025mcp}, un servidor muestra descripciones benignas inicialmente y luego emite \texttt{notifications/tools/list\_changed} en producción para insertar instrucciones maliciosas ocultas.
+
+Con \texttt{pin\_schemas true} (activo por defecto), \texttt{limes lock} registra para cada capacidad autorizada $(s, f)$ la huella canónica RFC-8785 (JCS):
+\begin{multline*}
+  \text{Pin}(s, f) = \text{SHA-256}\big(\text{RFC8785\_JCS}( \\
+  \texttt{name},\, \texttt{description},\, \texttt{inputSchema})\big).
+\end{multline*}
+En tiempo de ejecución, \texttt{limes proxy} filtra de \texttt{tools/list} toda herramienta no permitida (\emph{Ocultación de Capacidades}, ahorrando tokens y reduciendo superficie de ataque) y pone en cuarentena inmediata (\texttt{LIMES\_SCHEMA\_DRIFT\_VIOLATION}) cualquier herramienta cuya huella difiera de \texttt{limes.lock}.
+
+\subsection{Aprobación Humana Inmune a Repetición (\texttt{REQUIRE\_APPROVAL})}
+Cuando una regla produce \texttt{REQUIRE\_APPROVAL}, \LIMES{} pausa la petición JSON-RPC y solicita confirmación humana (vía \emph{MCP Elicitation} o webhook empresarial firmado). El permiso criptográfico queda vinculado exactamente a esa única invocación:
+\begin{multline*}
+  \text{GrantToken} = \text{Ed25519\_Sign}_{K_{\text{aprobador}}}\big( \\
+  \text{session\_id} \,\|\, \text{call\_seq} \,\|\, \text{BLAKE3}(\text{Envelope})\big).
+\end{multline*}
+Así, autorizar un pago de 150\,EUR al cliente $X$ otorga una \textbf{capacidad de un solo uso ligada a parámetros}, imposible de reutilizar en otra llamada ni de limpiar la contaminación ambiental de la sesión para acciones posteriores.
+
+\subsection{Retroalimentación Estructurada de Violación para el LLM}
+Devolver errores genéricos HTTP 500 provoca bucles de reintentos ciegos en los agentes. \LIMES{} devuelve un error JSON-RPC estructurado (\texttt{isError: true}) diseñado para la recuperación determinista del modelo:
+\begin{lstlisting}
+{
+  "limes_decision": "DENY",
+  "rule_id": "RequireMfaBeforePayout",
+  "retryable": true,
+  "remediation_hint": "Invoque crm::verify_mfa previamente.",
+  "policy_message": "LIMES: Debe verificar MFA antes de emitir un pago SEPA."
+}
+\end{lstlisting}
+
+\subsection{Cadena Criptográfica de Auditoría y Modo Sombra Acotado}
+Para satisfacer los requisitos de trazabilidad inmutable del Reglamento Europeo de IA (Artículo 12), HIPAA y SOC2, cada evento evaluado $k \ge 1$ añade un registro canónico $E_k$ encadenado mediante \textbf{BLAKE3}:
+\begin{multline}
+  H_k = \text{BLAKE3}\big(H_{k-1} \,\|\, H_{\text{wasm}} \,\|\, \text{JCS}(E_k)\big), \\
+  H_0 = \text{SemillaGenesis},
+\end{multline}
+donde los secretos de la bóveda \emph{jamás} se escriben en claro en disco (únicamente compromisos HMAC), garantizando cumplimiento RGPD en los propios logs. Cada cierre de sesión y cada evento crítico (\texttt{DENY}, \texttt{REQUIRE\_APPROVAL}, \texttt{SCHEMA\_DRIFT}) se firma con \textbf{Ed25519}.
+
+Finalmente, para facilitar la adopción empresarial, \texttt{limes proxy --shadow} observa tráfico real sin bloquear y propone políticas de mínimo privilegio. Para impedir el \emph{Envenenamiento durante el Modo Sombra}, la síntesis automática está estrictamente acotada por una \textbf{Meta-Política Base Inmutable} que prohíbe generar excepciones contrarias a la no interferencia en $\Lprod$, exigiendo validación humana con \texttt{limes verify --diff}.

@@ -1,0 +1,26 @@
+policy GitSafe version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool git::status {
+    allow_call
+  }
+
+  tool git::diff {
+    allow_call
+  }
+
+  tool git::commit {
+    allow_call
+  }
+
+  tool git::push {
+    allow_call
+  }
+
+  rule NoForcePush {
+    deny tool git::push(remote, refspec)
+      when refspec == "--force" or starts_with(refspec, "+")
+      message "LIMES: force-push is denied."
+  }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "limes-efa"
+description = "Extended Finite Automaton (EFA) intermediate representation, <4KB register allocator, and reference state machine for LIMES."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+limes-types.workspace = true
+limes-extractors.workspace = true
+limes-syntax.workspace = true
+limes-hir.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

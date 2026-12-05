@@ -1,0 +1,14 @@
+[package]
+name = "limes-syntax"
+description = "LL(1) lexer, parser, AST, and canonical formatter for the .limes policy language."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+limes-types.workspace = true
+
+[lints]
+workspace = true

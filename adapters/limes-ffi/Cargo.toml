@@ -1,0 +1,22 @@
+[package]
+name = "limes-ffi"
+description = "Host SDK bindings foundation for embedding LIMES in Python, TypeScript, and Go agent frameworks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+limes-types.workspace = true
+limes-hir.workspace = true
+limes-efa.workspace = true
+limes-audit.workspace = true
+limes-engine.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

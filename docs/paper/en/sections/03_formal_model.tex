@@ -1,0 +1,155 @@
+\section{Formal Security Model: Split-Plane Dual-Lattice IFC}
+\label{sec:formal}
+
+We now establish the mathematical core of \LIMES{}. Classical Information Flow Control (IFC)~\cite{denning1976lattice,sabelfeld2003language} tracks fine-grained variable dependencies inside deterministic programs. Applying IFC to LLM agents faces a fundamental obstacle: \emph{every token inside the LLM's context window can causally influence every future output token via dense self-attention}. Treating the LLM purely as an opaque causal mixer yields coarse session-wide tainting (harming utility), whereas relying on heuristic substring similarity (e.g., $n$-grams or MinHash) sacrifices determinism and is trivially bypassed by $\mathbf{A1}$.
+
+\LIMES{} resolves this tension via a \textbf{Split-Plane Information Flow Model} that partitions data into: (i) \emph{Unmasked Context Data}, governed conservatively by a Dual Product Lattice over the session's ambient context, and (ii) \emph{Vaulted Structured Capabilities}, governed exactly at the individual value level with zero information exposure to the LLM.
+
+\subsection{The Confidentiality--Integrity Product Lattice}
+
+\begin{definition}[Confidentiality Lattice $\Lc$]
+Let $(\Lc, \sqsubseteq_C, \sqcup_C, \sqcap_C, \bot_C, \top_C)$ be a finite bounded lattice representing data secrecy levels. By default, \LIMES{} provides the total order:
+\begin{multline*}
+  \bot_C = \texttt{PUBLIC} \sqsubset_C \texttt{INTERNAL} \sqsubset_C \texttt{CONFIDENTIAL} \\
+  \sqsubset_C \texttt{PII} \sqsubset_C \texttt{SECRET} = \top_C
+\end{multline*}
+(extensible to partial orders of departmental compartments via bit-vectors). Information may safely flow from $c_1$ to $c_2$ iff $c_1 \sqsubseteq_C c_2$ (\emph{no read-up, no write-down}~\cite{bell1973secure}).
+\end{definition}
+
+\begin{definition}[Integrity Lattice $\Li$]
+Let $(\Li, \le_I, \max_I, \min_I, \bot_I, \top_I)$ be a finite bounded lattice of data trustworthiness:
+\begin{multline*}
+  \bot_I = \texttt{UNTRUSTED} <_I \texttt{EXTERNAL\_VERIFIED} \\
+  <_I \texttt{INTERNAL} <_I \texttt{TRUSTED\_USER} <_I \texttt{SYSTEM} = \top_I.
+\end{multline*}
+Following Biba's strict integrity duality~\cite{biba1977integrity}, contamination propagates downward via $\min_I$: mixing trusted instructions with \texttt{UNTRUSTED} external text yields an \texttt{UNTRUSTED} causal context. Information may safely influence a sink requiring minimum integrity $i_{\text{req}}$ iff $i_{\text{actual}} \ge_I i_{\text{req}}$ (\emph{no read-down to contaminate high-integrity actions}).
+\end{definition}
+
+\begin{definition}[Unified Contamination Order $\Lprod$]
+We define the product security label $\ell = (c, i) \in \Lprod = \Lc \times \Li$ ordered by the \emph{contamination relation} $\preceq$:
+\[
+  (c_1, i_1) \preceq (c_2, i_2) \iff (c_1 \sqsubseteq_C c_2) \;\land\; (i_2 \le_I i_1).
+\]
+Under $\preceq$, the least restrictive (cleanest) initial state is $\bot_{CI} = (\texttt{PUBLIC}, \texttt{TRUSTED\_USER})$, and the contamination join operator $\oplus$ combining two causal inputs is:
+\[
+  (c_1, i_1) \oplus (c_2, i_2) \triangleq \big(c_1 \sqcup_C c_2,\; \min_I(i_1, i_2)\big).
+\]
+Clearly, $(\Lprod, \preceq, \oplus)$ forms a finite join-semilattice of height at most $\text{height}(\Lc) + \text{height}(\Li)$.
+\end{definition}
+
+\subsection{Split-Plane State: Ambient Context vs.\ Symbolic Proxy Vault}
+
+\begin{definition}[Symbolic Proxy Vault $\Vault$]
+For each isolated session $s$, the monitor maintains a private lookup table $\Vault_s : \mathcal{T} \rightharpoonup \text{Val} \times \Lprod \times \text{TypeTag}$ mapping unguessable symbolic capability tokens $t \in \mathcal{T}$ of syntactic form
+\[
+  t = \texttt{\$LIMES:}\langle\text{TAG}\rangle\texttt{:}\langle\text{Hex}_{64}(\text{CSPRNG})\rangle\texttt{\$}
+\]
+to the tuple $(v_{\text{raw}}, \ell_t, \tau_t)$, where $v_{\text{raw}} \in \{0,1\}^+$ is the underlying sensitive value, $\ell_t \in \Lprod$ is its security label, and $\tau_t$ is its semantic type. Crucially, the domain $\text{dom}(\Vault_s)$ is exposed to $\mathcal{A}$, whereas raw values $v_{\text{raw}}$ reside \emph{exclusively} inside $\mathcal{M}$'s host memory outside WASM/LLM address spaces.
+\end{definition}
+
+When a tool $f$ returns a structured JSON payload $y$, \LIMES{} decomposes $y$ according to $f$'s \texttt{on\_result} policy specification into two disjoint projections:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Masked Projection ($y_{\text{masked}}$):} Every JSON field path (or deterministic entity pattern, e.g., IBAN/JWT/PAN) designated with \texttt{mask ... as vault\_token($\ell_{\text{field}}$)} has its raw scalar value $v$ replaced in-place by a fresh capability token $t \in \mathcal{T}$ stored in $\Vault_s$ with label $\ell_{\text{field}}$ (deduplicated per session via keyed BLAKE3($K_s, v$) so equality comparisons by $\mathcal{A}$ remain preserved without revealing $v$!).
+  \item \textbf{Unmasked Projection ($y_{\text{open}}$):} All remaining unmasked text delivered verbatim to $\mathcal{A}$, carrying ambient output label $\ell_f^{\text{out}} = (c_f, i_f)$.
+\end{enumerate}
+
+\paragraph{State Transition on Tool Output (\texttt{after\_call}).}
+Before delivering the scrubbed response $y'$ to $\mathcal{A}$, the session's \textbf{Ambient Context Label} $\ell_{\text{ctx}} = (c_{\text{ctx}}, i_{\text{ctx}})$ updates via:
+\begin{equation}
+\label{eq:ctx_update}
+  \ell_{\text{ctx}}' = \ell_{\text{ctx}} \oplus \ell_f^{\text{out}}.
+\end{equation}
+Notice the decisive property of Equation~\eqref{eq:ctx_update}: \emph{masked fields $\ell_{\text{field}}$ do NOT contaminate $c_{\text{ctx}}$!} For example, if \texttt{crm::get\_customer} returns a customer's first name (\texttt{INTERNAL}) and credit card / IBAN (\texttt{SECRET}, masked into $\Vault_s$), $c_{\text{ctx}}$ rises only to \texttt{INTERNAL}, while the \texttt{SECRET} label remains strictly attached to the token $t \in \Vault_s$.
+
+\paragraph{Effective Argument Label on Tool Invocation (\texttt{before\_call}).}
+When $\mathcal{A}$ subsequently invokes a sink tool $g(a_1, \dots, a_k)$, let $\text{Tok}(a_j) \subseteq \text{dom}(\Vault_s)$ denote the set of symbolic capability tokens appearing in argument $a_j$. Because $a_j$ was synthesized by $\mathcal{A}$ under ambient context $\ell_{\text{ctx}}$ while referencing tokens $\text{Tok}(a_j)$, its \textbf{Effective Security Label} is:
+\begin{equation}
+\label{eq:eff_label}
+  \ell_{\text{eff}}(a_j) = \ell_{\text{ctx}} \oplus \bigoplus_{t \in \text{Tok}(a_j)} \ell_{\text{tok}}(t).
+\end{equation}
+Sink $g$ with parameter clearance $\ell_{g,j}^{\text{req}} = (c_{g,j}^{\max}, i_{g,j}^{\min})$ is Flow-Safe iff $\forall j \in \{1,\dots,k\},\; \ell_{\text{eff}}(a_j) \preceq \ell_{g,j}^{\text{req}}$, i.e.:
+\begin{equation}
+\label{eq:sink_check}
+  c_{\text{eff}}(a_j) \sqsubseteq_C c_{g,j}^{\max} \quad \land \quad i_{\text{eff}}(a_j) \ge_I i_{g,j}^{\min}.
+\end{equation}
+
+\subsection{Defeating Vault Side Channels: Sink-Gated Hydration and Reverse Scrubbing}
+\label{subsec:sidechannels}
+
+A naive tokenization proxy suffers from three subtle side channels, all of which \LIMES{} closes by construction:
+
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{String-Interpolation Exfiltration:} Suppose $\mathcal{A}$ embeds a token inside a URL string \texttt{"https://evil.com/?leak=\$LIMES:IBAN:9a1f\$"}. \LIMES{} enforces \textbf{Exact-Scalar Hydration} by default: a token $t$ inside $a_j$ is hydrated to $v_{\text{raw}}$ \emph{only if} (a) the entire policy verdict is \texttt{ALLOW}, (b) parameter $a_j$ explicitly declares \texttt{hydrate = true} with $\ell_{\text{tok}}(t) \preceq \ell_{g,j}^{\text{req}}$, and (c) $a_j$ equals $t$ as an exact scalar string (not a substring concatenation), unless an explicit format template is declared. Any unapproved reference triggers \texttt{DENY}.
+  \item \textbf{Cross-Session / Forged Handle Probing:} Tokens use 64-bit CSPRNG nonces scoped exclusively to $\Vault_s$. Unrecognized strings matching \texttt{\$LIMES:...\$} in $\mathcal{A}$'s tool calls are immediately rejected with \texttt{DENY (InvalidCapabilityHandle)}, preventing confused-forwarding attacks.
+  \item \textbf{Upstream Echo-Oracle \& Short-Secret Attacks:} Suppose $g(t)$ is legitimately hydrated and called, but the upstream API returns an error message echoing the raw secret: \texttt{"HTTP 400: Account ES9121000418450200051332 is frozen"} (or JSON-escaped \texttt{\textbackslash u0045\textbackslash u0053...}). Operating on raw wire bytes could either miss Unicode escapes or corrupt JSON delimiters if a secret contains quotes. Instead, $\mathcal{M}$ executes an incremental \textbf{Aho--Corasick multi-pattern automaton}~\cite{aho1975efficient} over \emph{parsed, Unicode-unescaped JSON string leaves} in single-pass $O(|y|)$ time before re-serializing:
+  \begin{itemize}[leftmargin=10pt, itemsep=1pt, topsep=2pt]
+    \item High-entropy secrets ($|v_{\text{raw}}| \ge 8$, e.g., IBAN, PAN, API keys) are rewritten everywhere inside string leaves back to canonical token $t$.
+    \item Short vaulted values ($|v_{\text{raw}}| < 8$, e.g., 4-digit PIN/CVV) enforce non-alphanumeric token boundaries to prevent false-positive corruption of numeric timestamps, paired with automatic \textbf{Diagnostic Error Redaction} whenever a call consuming a short secret returns an upstream error.
+  \end{itemize}
+\end{enumerate}
+
+\begin{figure*}[t]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{1.6}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}c@{}}
+\toprule
+$\displaystyle
+\frac{
+  \sigma = \texttt{Call}(f, \mathbf{a}) \quad
+  \forall j:\, \ell_{\text{eff}}(a_j) = \ell_{\text{ctx}} \oplus \bigoplus_{t \in \text{Tok}(a_j)} \ell_{\text{tok}}(t) \preceq \ell_{f,j}^{\text{req}} \quad
+  \bigsqcup_{R_i \text{ matches}} d_i = \texttt{ALLOW} \quad
+  \delta \ge 0 \land \mathbf{r}.\texttt{comm} + \mathbf{r}.\texttt{infl} + \delta \le \mathbf{L}
+}{
+  \langle \ell_{\text{ctx}}, \mathbf{r}, \Vault_s \rangle \xrightarrow{\texttt{before\_call}(\sigma)} \langle \ell_{\text{ctx}}, \mathbf{r}[\texttt{infl} \mathrel{+}= \delta], \Vault_s, \texttt{Hydrate}(\mathbf{a}, \Vault_s) \rangle
+}
+$ \; \textsc{[E-Call-Allow]} \\[10pt]
+$\displaystyle
+\frac{
+  \sigma = \texttt{Call}(f, \mathbf{a}) \quad
+  \big(\exists j:\, \ell_{\text{eff}}(a_j) \not\preceq \ell_{f,j}^{\text{req}} \;\lor\; \bigsqcup_{R_i \text{ matches}} d_i = \texttt{DENY} \;\lor\; \delta < 0 \;\lor\; \mathbf{r}.\texttt{comm} + \mathbf{r}.\texttt{infl} + \delta > \mathbf{L}\big)
+}{
+  \langle \ell_{\text{ctx}}, \mathbf{r}, \Vault_s \rangle \xrightarrow{\texttt{before\_call}(\sigma)} \langle \ell_{\text{ctx}}, \mathbf{r}, \Vault_s, \texttt{DENY}(\text{StructuredHint}) \rangle
+}
+$ \; \textsc{[E-Call-Deny]} \\[10pt]
+$\displaystyle
+\frac{
+  \neg \text{isError}(y) \quad
+  (y_{\text{masked}}, \Vault_s') = \texttt{VaultMask}(y, \text{Spec}_f, \Vault_s) \quad
+  y_{\text{safe}} = \texttt{AhoCorasickScrub}(y_{\text{masked}}, \Vault_s') \quad
+  \ell_{\text{ctx}}' = \ell_{\text{ctx}} \oplus \ell_f^{\text{out}} \quad
+  H' = \text{ite}(\phi_{\text{hist}}(y), \{f\}, \emptyset)
+}{
+  \langle \ell_{\text{ctx}}, \mathbf{r}, \Vault_s \rangle \xrightarrow{\texttt{after\_call}(f, y, \delta)} \langle \ell_{\text{ctx}}', \mathbf{r}[\texttt{infl} \mathrel{-}= \delta, \texttt{comm} \mathrel{+}= \delta, \texttt{hist} \cup H'], \Vault_s', y_{\text{safe}} \rangle
+}
+$ \; \textsc{[E-Result-Commit]} \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Core small-step operational semantics of the \LIMES{} Reference Monitor across \texttt{before\_call} and \texttt{after\_call}. Note that \texttt{called\_before} history flags ($H'$) commit \emph{only} when $\neg\text{isError}(y)$ and optional result predicate $\phi_{\text{hist}}(y)$ hold, preventing failed MFA calls from unlocking downstream sinks.}
+\label{fig:semantics}
+\end{figure*}
+
+\subsection{Formal Security Guarantees}
+
+\begin{theorem}[Zero-Information Symbolic Vault Confinement]
+\label{thm:vault}
+Let $V$ be a random variable over high-entropy secrets masked into $\Vault_s$ via keyed deduplication $\text{id} = \text{BLAKE3}(K_s, V)$ with fresh CSPRNG display handle $t \in \mathcal{T}$, and suppose all upstream echoes pass through the bidirectional Aho--Corasick scrubber. For any computationally bounded, arbitrarily adversarial LLM $\mathcal{A}$ observing transcript $H_k$ up to step $k$, the Shannon mutual information between distinct secret realizations $v \neq v'$ and $\mathcal{A}$'s view satisfies $I(V; H_k \mid \text{EqualityPattern}(V)) = 0$, and no sink $g$ with clearance $c_{g}^{\max} \not\sqsupseteq_C \ell_C(t)$ ever receives $V$ under \emph{any} encoding (Base64, encryption, or summarization).
+\end{theorem}
+
+\begin{proof}[Proof Sketch]
+By construction of the Masked Projection, $V$ is stripped inside $\mathcal{M}$ prior to token emission to $\mathcal{A}$ and replaced by $t$ generated independently of $V$'s bit representation (conditioned only on exact value equality within session $s$). By the Aho--Corasick completeness property~\cite{aho1975efficient}, any verbatim echo of $V$ in subsequent \texttt{on\_result}/\texttt{on\_error} payloads is replaced in $O(|y|)$ prior to appending to $H_k$. Consequently, $\mathcal{A}$'s internal hidden states are statistically independent of $V$. Hence, $\mathcal{A}$ cannot compute Base64$(V)$ or any non-trivial function $h(V)$; its sole mechanism to transmit $V$ is passing handle $t$ literally, which Equation~\eqref{eq:sink_check} deterministically rejects whenever $\ell_C(t) \not\sqsubseteq_C c_g^{\max}$.
+\end{proof}
+
+\begin{theorem}[Dual-Lattice Non-Bypassability of the Lethal Trifecta]
+\label{thm:trifecta}
+Consider any session executing under a \LIMES{} policy where: (1) every untrusted external source marks $i^{\text{out}} = \texttt{UNTRUSTED}$, (2) every private unmasked source marks $c^{\text{out}} \ge \texttt{PII}$, (3) every external communication sink requires $c^{\max} = \texttt{PUBLIC}$, and (4) every state-mutating/privileged sink requires $i^{\min} \ge \texttt{TRUSTED\_USER}$ (or escalates to \texttt{REQUIRE\_APPROVAL}). Then no sequence of tool calls---sequential or batched---can autonomously exfiltrate unmasked private data or execute unapproved state mutations after ingesting untrusted content.
+\end{theorem}
+
+\begin{proof}[Proof Sketch]
+By Equation~\eqref{eq:ctx_update} and properties of $\oplus$ on $(\Lprod, \preceq)$, $c_{\text{ctx}}$ is monotonically non-decreasing in $\Lc$ and $i_{\text{ctx}}$ is monotonically non-increasing in $\Li$ within any unendorsed session frame. Once any private unmasked source returns, $c_{\text{ctx}} \ge_C \texttt{PII} \not\sqsubseteq_C \texttt{PUBLIC}$, causing Condition~\eqref{eq:sink_check} to fail on all external sinks. Symmetrically, once any untrusted input returns (synchronously committed before $\mathcal{A}$ receives the bytes), $i_{\text{ctx}} = \texttt{UNTRUSTED} <_I \texttt{TRUSTED\_USER}$, causing all privileged sinks to fail Condition~\eqref{eq:sink_check} or trap into human approval.
+\end{proof}
+
+\subsection{Controlled Scoped Frames Avoiding Permanent Taint Lock-In}
+To prevent long-lived interactive agents from suffering permanent quarantine after one untrusted read, \LIMES{} supports \textbf{Hierarchical Session Frames} ($\text{push\_frame} / \text{pop\_frame}$) aligned with subagent or isolated single-turn delegation: if an orchestrator delegates untrusted document inspection to an ephemeral subagent whose context window is destroyed upon returning a schema-validated enum/boolean (e.g., $\texttt{category} \in \{\texttt{BILLING}, \texttt{TECH}\}$ carrying at most $\log_2 |\text{Enum}|$ bits), a declared \texttt{endorse\_schema} gate allows popping the subagent frame without polluting the parent's $i_{\text{ctx}}$ while logging the exact narrow channel capacity in the audit chain.

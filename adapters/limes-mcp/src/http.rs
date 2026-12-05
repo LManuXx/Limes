@@ -1,0 +1,828 @@
+//! Streamable HTTP/1.1 endpoint and client (`Content-Length`, `Transfer-Encoding: chunked`,
+//! `Mcp-Session-Id`, and `Accept: text/event-stream` SSE negotiation).
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+use serde_json::Value;
+
+use crate::gateway::{GatewayError, McpGateway, McpUpstream};
+
+const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
+
+/// Remote Streamable HTTP MCP upstream sending `POST` requests over HTTP/1.1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpUpstream {
+    addr: String,
+    path: String,
+}
+
+impl HttpUpstream {
+    /// Parses an `http://host[:port][/path]` URL into a Streamable HTTP upstream target.
+    ///
+    /// # Errors
+    /// Returns [`GatewayError::Startup`] when the URL is not a valid `http://` endpoint.
+    pub fn parse_url(url: &str) -> Result<Self, GatewayError> {
+        let trimmed = url.trim();
+        let Some(scheme_prefix) = trimmed.get(..7) else {
+            return Err(GatewayError::Startup(
+                "HttpUpstream URL must start with http://".to_owned(),
+            ));
+        };
+        if !scheme_prefix.eq_ignore_ascii_case("http://") {
+            return Err(GatewayError::Startup(
+                "HttpUpstream only supports http:// URLs".to_owned(),
+            ));
+        }
+        let rest = trimmed.get(7..).unwrap_or("");
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (
+                rest.get(..idx).unwrap_or(""),
+                rest.get(idx..).unwrap_or("/"),
+            ),
+            None => (rest, "/"),
+        };
+        if authority.is_empty()
+            || authority.contains('@')
+            || authority.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            return Err(GatewayError::Startup(
+                "invalid authority in HttpUpstream URL".to_owned(),
+            ));
+        }
+        let addr = normalize_authority(authority)?;
+        if path.bytes().any(|b| b == b'\r' || b == b'\n' || b == b' ') {
+            return Err(GatewayError::Startup(
+                "invalid path in HttpUpstream URL".to_owned(),
+            ));
+        }
+        Ok(Self {
+            addr,
+            path: path.to_owned(),
+        })
+    }
+
+    /// Socket address (`host:port`) targeted by this upstream.
+    #[must_use]
+    pub fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    /// HTTP request path (for example `/mcp`).
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+impl McpUpstream for HttpUpstream {
+    fn exchange(&mut self, request: &Value) -> Result<Value, GatewayError> {
+        let body =
+            serde_json::to_string(request).map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        let mut stream = TcpStream::connect(&self.addr)
+            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        let raw_req = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            self.path,
+            self.addr,
+            body.len(),
+            body
+        );
+        stream
+            .write_all(raw_req.as_bytes())
+            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        stream
+            .flush()
+            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+
+        let response = read_http_response(&mut stream)?;
+        if !(200..300).contains(&response.status) {
+            return Err(GatewayError::Upstream(format!(
+                "upstream HTTP status {}",
+                response.status
+            )));
+        }
+        if response
+            .content_type
+            .as_deref()
+            .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"))
+        {
+            parse_sse_json(&response.body, request.get("id"))
+        } else {
+            serde_json::from_slice(&response.body)
+                .map_err(|err| GatewayError::Upstream(err.to_string()))
+        }
+    }
+}
+
+/// Handles one already-parsed JSON body and returns the JSON response body.
+///
+/// # Errors
+/// Returns [`GatewayError::Upstream`] when the backing server fails.
+pub fn handle_http_body(
+    gateway: &mut McpGateway,
+    body: &Value,
+    upstream: &mut dyn McpUpstream,
+) -> Result<Value, GatewayError> {
+    let responses = gateway.handle(body, upstream)?;
+    if body.is_array() {
+        Ok(Value::Array(responses))
+    } else {
+        Ok(responses.into_iter().next().unwrap_or(Value::Null))
+    }
+}
+
+/// Parses one HTTP/1.1 request and returns a full HTTP/1.1 response.
+///
+/// # Errors
+/// Returns [`GatewayError`] when the request is malformed, the body is not JSON,
+/// or the upstream fails.
+pub fn http_roundtrip(
+    gateway: &mut McpGateway,
+    raw_request: &str,
+    upstream: &mut dyn McpUpstream,
+) -> Result<String, GatewayError> {
+    http_roundtrip_bytes(gateway, raw_request.as_bytes(), upstream)
+}
+
+fn http_roundtrip_bytes(
+    gateway: &mut McpGateway,
+    raw_request: &[u8],
+    upstream: &mut dyn McpUpstream,
+) -> Result<String, GatewayError> {
+    let parsed = match parse_http_request(raw_request) {
+        Ok(parsed) => parsed,
+        Err(HttpParseError::Incomplete) => {
+            return Err(GatewayError::Startup("incomplete HTTP request".to_owned()));
+        }
+        Err(HttpParseError::Malformed(msg)) => {
+            return Err(GatewayError::Startup(msg));
+        }
+    };
+    if let Some(session_id) = parsed.session_id.as_deref() {
+        gateway.set_session_id(session_id);
+    }
+    let value: Value = serde_json::from_slice(&parsed.body)
+        .map_err(|err| GatewayError::Startup(err.to_string()))?;
+    let response = handle_http_body(gateway, &value, upstream)?;
+    Ok(format_http_response(
+        &response.to_string(),
+        parsed.session_id.as_deref(),
+        parsed.wants_sse,
+    ))
+}
+
+/// Serves `POST /mcp` until the process is stopped. Each request uses `upstream`.
+///
+/// # Errors
+/// Returns [`GatewayError`] when the socket cannot be bound.
+pub fn serve_http(
+    gateway: &mut McpGateway,
+    addr: &str,
+    upstream: &mut dyn McpUpstream,
+) -> Result<(), GatewayError> {
+    let listener =
+        TcpListener::bind(addr).map_err(|err| GatewayError::Upstream(err.to_string()))?;
+    serve_http_listener(gateway, &listener, upstream)
+}
+
+/// Serves `POST /mcp` on an already-bound [`TcpListener`] until stopped.
+///
+/// # Errors
+/// Returns [`GatewayError::Upstream`] when accepting a connection fails.
+pub fn serve_http_listener(
+    gateway: &mut McpGateway,
+    listener: &TcpListener,
+    upstream: &mut dyn McpUpstream,
+) -> Result<(), GatewayError> {
+    for conn in listener.incoming() {
+        let mut stream = conn.map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        if let Err(err) = serve_connection(gateway, upstream, &mut stream) {
+            let body = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32000,\"message\":{err:?}}}}}"
+            );
+            let resp = format_http_response(&body, None, false);
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    }
+    Ok(())
+}
+
+fn serve_connection(
+    gateway: &mut McpGateway,
+    upstream: &mut dyn McpUpstream,
+    stream: &mut TcpStream,
+) -> Result<(), GatewayError> {
+    let mut buf = Vec::new();
+    let mut tmp = [0_u8; 2048];
+    loop {
+        let n = stream
+            .read(&mut tmp)
+            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(tmp.get(..n).unwrap_or(&[]));
+        match parse_http_request(&buf) {
+            Ok(_) => {
+                let response = http_roundtrip_bytes(gateway, &buf, upstream)?;
+                stream
+                    .write_all(response.as_bytes())
+                    .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+                return Ok(());
+            }
+            Err(HttpParseError::Incomplete) => {
+                if buf.len() > MAX_HTTP_BODY_BYTES {
+                    return Err(GatewayError::Startup("HTTP request too large".to_owned()));
+                }
+            }
+            Err(HttpParseError::Malformed(msg)) => {
+                return Err(GatewayError::Startup(msg));
+            }
+        }
+    }
+    Err(GatewayError::Startup("incomplete HTTP request".to_owned()))
+}
+
+fn normalize_authority(authority: &str) -> Result<String, GatewayError> {
+    if authority.starts_with('[') {
+        let Some(end_bracket) = authority.find(']') else {
+            return Err(GatewayError::Startup(
+                "unclosed IPv6 host in HttpUpstream URL".to_owned(),
+            ));
+        };
+        let rest = authority.get(end_bracket + 1..).unwrap_or("");
+        if rest.is_empty() {
+            return Ok(format!("{authority}:80"));
+        }
+        let Some(port_str) = rest.strip_prefix(':') else {
+            return Err(GatewayError::Startup(
+                "invalid port separator in HttpUpstream URL".to_owned(),
+            ));
+        };
+        validate_port(port_str)?;
+        return Ok(authority.to_owned());
+    }
+    if let Some((host, port_str)) = authority.split_once(':') {
+        if host.is_empty() || port_str.contains(':') {
+            return Err(GatewayError::Startup(
+                "invalid host:port in HttpUpstream URL".to_owned(),
+            ));
+        }
+        validate_port(port_str)?;
+        Ok(authority.to_owned())
+    } else {
+        Ok(format!("{authority}:80"))
+    }
+}
+
+fn validate_port(port_str: &str) -> Result<u16, GatewayError> {
+    port_str
+        .parse::<u16>()
+        .map_err(|_| GatewayError::Startup("invalid port in HttpUpstream URL".to_owned()))
+}
+
+enum HttpParseError {
+    Incomplete,
+    Malformed(String),
+}
+
+struct ParsedHttpRequest {
+    session_id: Option<String>,
+    wants_sse: bool,
+    body: Vec<u8>,
+}
+
+fn parse_http_request(raw: &[u8]) -> Result<ParsedHttpRequest, HttpParseError> {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(HttpParseError::Incomplete);
+    };
+    let head_bytes = raw.get(..split).unwrap_or(&[]);
+    let rest_bytes = raw.get(split + 4..).unwrap_or(&[]);
+    let head = std::str::from_utf8(head_bytes)
+        .map_err(|_| HttpParseError::Malformed("non-UTF8 HTTP headers".to_owned()))?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut session_id: Option<String> = None;
+    let mut accept_values: Vec<String> = Vec::new();
+
+    for line in head.split("\r\n").skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name_lower = name.trim().to_ascii_lowercase();
+        let val = value.trim();
+        match name_lower.as_str() {
+            "content-length" => {
+                let len = val.parse::<usize>().map_err(|_| {
+                    HttpParseError::Malformed("invalid Content-Length header".to_owned())
+                })?;
+                content_length = Some(len);
+            }
+            "transfer-encoding" => {
+                if val
+                    .to_ascii_lowercase()
+                    .split(',')
+                    .any(|token| token.trim() == "chunked")
+                {
+                    is_chunked = true;
+                }
+            }
+            "mcp-session-id" => {
+                if !val.is_empty() {
+                    session_id = Some(val.to_owned());
+                }
+            }
+            "accept" => {
+                accept_values.push(val.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    let body = if is_chunked {
+        match decode_chunked(rest_bytes) {
+            Ok(Some((decoded, _))) => decoded,
+            Ok(None) => return Err(HttpParseError::Incomplete),
+            Err(msg) => return Err(HttpParseError::Malformed(msg)),
+        }
+    } else if let Some(len) = content_length {
+        if rest_bytes.len() < len {
+            return Err(HttpParseError::Incomplete);
+        }
+        rest_bytes.get(..len).unwrap_or(&[]).to_vec()
+    } else {
+        return Err(HttpParseError::Malformed(
+            "malformed HTTP request".to_owned(),
+        ));
+    };
+
+    Ok(ParsedHttpRequest {
+        session_id,
+        wants_sse: prefers_sse(&accept_values),
+        body,
+    })
+}
+
+fn decode_chunked(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>, String> {
+    let mut pos: usize = 0;
+    let mut out = Vec::new();
+    loop {
+        let remaining = data
+            .get(pos..)
+            .ok_or_else(|| "chunk offset out of bounds".to_owned())?;
+        let Some(line_end) = remaining.windows(2).position(|w| w == b"\r\n") else {
+            return Ok(None);
+        };
+        let size_line = std::str::from_utf8(remaining.get(..line_end).unwrap_or(&[]))
+            .map_err(|_| "invalid chunk size encoding".to_owned())?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() {
+            return Err("empty chunk size".to_owned());
+        }
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| "invalid hex chunk size".to_owned())?;
+        pos = pos.saturating_add(line_end).saturating_add(2);
+        if chunk_len == 0 {
+            loop {
+                let rem = data.get(pos..).unwrap_or(&[]);
+                let Some(trailer_end) = rem.windows(2).position(|w| w == b"\r\n") else {
+                    return Ok(None);
+                };
+                pos = pos.saturating_add(trailer_end).saturating_add(2);
+                if trailer_end == 0 {
+                    return Ok(Some((out, pos)));
+                }
+            }
+        }
+        let needed = chunk_len.saturating_add(2);
+        let Some(chunk_and_crlf) = data.get(pos..pos.saturating_add(needed)) else {
+            return Ok(None);
+        };
+        let chunk_data = chunk_and_crlf.get(..chunk_len).unwrap_or(&[]);
+        let crlf = chunk_and_crlf.get(chunk_len..).unwrap_or(&[]);
+        if crlf != b"\r\n" {
+            return Err("missing CRLF after chunk data".to_owned());
+        }
+        if out.len().saturating_add(chunk_data.len()) > MAX_HTTP_BODY_BYTES {
+            return Err("chunked HTTP body too large".to_owned());
+        }
+        out.extend_from_slice(chunk_data);
+        pos = pos.saturating_add(needed);
+    }
+}
+
+fn prefers_sse(accept_values: &[String]) -> bool {
+    let mut sse_q: Option<u16> = None;
+    let mut json_q: Option<u16> = None;
+    for header in accept_values {
+        for item in header.split(',') {
+            let mut parts = item.split(';');
+            let Some(media) = parts.next() else {
+                continue;
+            };
+            let media_lower = media.trim().to_ascii_lowercase();
+            let mut q: u16 = 1000;
+            for param in parts {
+                let param_trim = param.trim();
+                if let Some(q_str) = param_trim
+                    .strip_prefix("q=")
+                    .or_else(|| param_trim.strip_prefix("Q="))
+                    && let Some(parsed) = parse_q_value(q_str)
+                {
+                    q = parsed;
+                }
+            }
+            if media_lower == "text/event-stream" {
+                sse_q = Some(sse_q.map_or(q, |prev| prev.max(q)));
+            } else if media_lower == "application/json" {
+                json_q = Some(json_q.map_or(q, |prev| prev.max(q)));
+            }
+        }
+    }
+    match sse_q {
+        Some(sq) if sq > 0 => json_q.is_none_or(|jq| sq >= jq),
+        _ => false,
+    }
+}
+
+fn parse_q_value(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    if trimmed == "1" || trimmed == "1.0" || trimmed == "1.00" || trimmed == "1.000" {
+        return Some(1000);
+    }
+    if trimmed == "0" {
+        return Some(0);
+    }
+    let frac = trimmed.strip_prefix("0.")?;
+    if frac.is_empty() || frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut val: u16 = 0;
+    let mut scale: u16 = 100;
+    for byte in frac.bytes() {
+        let digit = u16::from(byte - b'0');
+        val = val.saturating_add(digit.saturating_mul(scale));
+        scale /= 10;
+    }
+    Some(val)
+}
+
+fn format_http_response(json_body: &str, session_id: Option<&str>, wants_sse: bool) -> String {
+    let (content_type, body) = if wants_sse {
+        (
+            "text/event-stream",
+            format!("event: message\ndata: {json_body}\n\n"),
+        )
+    } else {
+        ("application/json", json_body.to_owned())
+    };
+    let mut out = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(sid) = session_id {
+        out.push_str("Mcp-Session-Id: ");
+        out.push_str(sid);
+        out.push_str("\r\n");
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    out.push_str(&body);
+    out
+}
+
+struct ParsedHttpResponse {
+    status: u16,
+    content_type: Option<String>,
+    body: Vec<u8>,
+}
+
+fn read_http_response(stream: &mut TcpStream) -> Result<ParsedHttpResponse, GatewayError> {
+    let mut buf = Vec::new();
+    let mut tmp = [0_u8; 2048];
+    let mut eof = false;
+    loop {
+        match try_parse_http_response(&buf, eof) {
+            Ok(Some(parsed)) => return Ok(parsed),
+            Ok(None) => {
+                if eof {
+                    return Err(GatewayError::Upstream(
+                        "incomplete HTTP response from upstream".to_owned(),
+                    ));
+                }
+            }
+            Err(msg) => return Err(GatewayError::Upstream(msg)),
+        }
+        let n = stream
+            .read(&mut tmp)
+            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        if n == 0 {
+            eof = true;
+        } else {
+            buf.extend_from_slice(tmp.get(..n).unwrap_or(&[]));
+            if buf.len() > MAX_HTTP_BODY_BYTES {
+                return Err(GatewayError::Upstream(
+                    "HTTP response from upstream exceeded size limit".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+fn try_parse_http_response(
+    raw: &[u8],
+    eof: bool,
+) -> Result<Option<ParsedHttpResponse>, String> {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Ok(None);
+    };
+    let head_bytes = raw.get(..split).unwrap_or(&[]);
+    let rest_bytes = raw.get(split + 4..).unwrap_or(&[]);
+    let head = std::str::from_utf8(head_bytes)
+        .map_err(|_| "non-UTF8 HTTP response headers".to_owned())?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "missing HTTP status line".to_owned())?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "invalid HTTP status line".to_owned())?;
+
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut content_type: Option<String> = None;
+
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name_lower = name.trim().to_ascii_lowercase();
+        let val = value.trim();
+        match name_lower.as_str() {
+            "content-length" => {
+                let len = val
+                    .parse::<usize>()
+                    .map_err(|_| "invalid Content-Length in upstream response".to_owned())?;
+                content_length = Some(len);
+            }
+            "transfer-encoding" => {
+                if val
+                    .to_ascii_lowercase()
+                    .split(',')
+                    .any(|token| token.trim() == "chunked")
+                {
+                    is_chunked = true;
+                }
+            }
+            "content-type" => {
+                content_type = Some(val.to_owned());
+            }
+            _ => {}
+        }
+    }
+
+    let body = if is_chunked {
+        match decode_chunked(rest_bytes)? {
+            Some((decoded, _)) => decoded,
+            None => return Ok(None),
+        }
+    } else if let Some(len) = content_length {
+        if rest_bytes.len() < len {
+            return Ok(None);
+        }
+        rest_bytes.get(..len).unwrap_or(&[]).to_vec()
+    } else if eof {
+        rest_bytes.to_vec()
+    } else {
+        return Ok(None);
+    };
+
+    Ok(Some(ParsedHttpResponse {
+        status,
+        content_type,
+        body,
+    }))
+}
+
+fn parse_sse_json(body: &[u8], expected_id: Option<&Value>) -> Result<Value, GatewayError> {
+    let text = std::str::from_utf8(body).map_err(|err| GatewayError::Upstream(err.to_string()))?;
+    let mut events: Vec<Value> = Vec::new();
+    let mut data_lines: Vec<&str> = Vec::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            if !data_lines.is_empty() {
+                let joined = data_lines.join("\n");
+                data_lines.clear();
+                let value: Value = serde_json::from_str(&joined)
+                    .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+                events.push(value);
+            }
+            continue;
+        }
+        if let Some(payload) = line.strip_prefix("data:") {
+            let trimmed = payload.strip_prefix(' ').unwrap_or(payload);
+            data_lines.push(trimmed);
+        }
+    }
+    if !data_lines.is_empty() {
+        let joined = data_lines.join("\n");
+        let value: Value = serde_json::from_str(&joined)
+            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        events.push(value);
+    }
+
+    if let Some(id) = expected_id
+        && let Some(matched) = events
+            .iter()
+            .find(|ev| ev.get("id") == Some(id))
+            .cloned()
+    {
+        return Ok(matched);
+    }
+    events
+        .into_iter()
+        .last()
+        .ok_or_else(|| GatewayError::Upstream("empty SSE response from upstream".to_owned()))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    missing_docs
+)]
+mod tests {
+    use std::thread;
+    use std::time::Duration;
+
+    use ed25519_dalek::SigningKey;
+    use limes_audit::PrincipalBudgetStore;
+
+    use super::*;
+    use crate::gateway::GatewayConfig;
+
+    struct EchoUpstream;
+
+    impl McpUpstream for EchoUpstream {
+        fn exchange(&mut self, request: &Value) -> Result<Value, GatewayError> {
+            let id = request.get("id").cloned().unwrap_or(Value::Null);
+            let tool = request
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            Ok(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"content": [{"type": "text", "text": format!("called:{tool}")}]}
+            }))
+        }
+    }
+
+    fn make_gateway() -> McpGateway {
+        let policy = r#"
+policy HttpTest {
+  default deny
+  tool crm::read {
+    allow_call
+  }
+}
+"#;
+        McpGateway::new(GatewayConfig {
+            policy_src: policy.to_owned(),
+            lock: None,
+            shadow: false,
+            session_id: "default-http".to_owned(),
+            principal_id: "u-http".to_owned(),
+            signing_key: SigningKey::from_bytes(&[9_u8; 32]),
+            wal: PrincipalBudgetStore::memory(),
+            audit_path: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn http_roundtrip_handles_session_id_and_sse_negotiation() {
+        let mut gw = make_gateway();
+        let mut upstream = EchoUpstream;
+        let json_body =
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"crm::read","arguments":{}}}"#;
+
+        let sse_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: sess-42\r\nAccept: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+            json_body.len(),
+            json_body
+        );
+        let sse_resp = http_roundtrip(&mut gw, &sse_req, &mut upstream).unwrap();
+        assert!(sse_resp.contains("Content-Type: text/event-stream\r\n"));
+        assert!(sse_resp.contains("Mcp-Session-Id: sess-42\r\n"));
+        assert!(sse_resp.contains("\r\n\r\nevent: message\ndata: {"));
+        assert!(sse_resp.ends_with("\n\n"));
+        assert_eq!(gw.session_id(), "sess-42");
+
+        // Client prefers application/json over text/event-stream via q-value.
+        let json_pref_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: sess-99\r\nAccept: application/json, text/event-stream;q=0.5\r\nContent-Length: {}\r\n\r\n{}",
+            json_body.len(),
+            json_body
+        );
+        let json_resp = http_roundtrip(&mut gw, &json_pref_req, &mut upstream).unwrap();
+        assert!(json_resp.contains("Content-Type: application/json\r\n"));
+        assert!(json_resp.contains("Mcp-Session-Id: sess-99\r\n"));
+        assert!(!json_resp.contains("event: message"));
+        assert_eq!(gw.session_id(), "sess-99");
+        assert!(gw.audit_records().len() >= 4);
+    }
+
+    #[test]
+    fn http_roundtrip_decodes_transfer_encoding_chunked() {
+        let mut gw = make_gateway();
+        let mut upstream = EchoUpstream;
+        let part1 = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","#;
+        let part2 = r#""params":{"name":"crm::read","arguments":{}}}"#;
+        let chunked_body = format!(
+            "{:x};ext=1\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            part1.len(),
+            part1,
+            part2.len(),
+            part2
+        );
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nMcp-Session-Id: chunk-s1\r\n\r\n{}",
+            chunked_body
+        );
+        let resp = http_roundtrip(&mut gw, &req, &mut upstream).unwrap();
+        assert!(resp.contains("HTTP/1.1 200 OK"));
+        assert!(resp.contains("Mcp-Session-Id: chunk-s1"));
+        assert!(resp.contains("called:crm::read"));
+    }
+
+    #[test]
+    fn http_upstream_parse_url_and_roundtrip_against_serve_http() {
+        assert!(HttpUpstream::parse_url("https://localhost:8080/mcp").is_err());
+        assert!(HttpUpstream::parse_url("http://user@localhost:8080/mcp").is_err());
+        let parsed = HttpUpstream::parse_url("http://127.0.0.1:9000/mcp").unwrap();
+        assert_eq!(parsed.addr(), "127.0.0.1:9000");
+        assert_eq!(parsed.path(), "/mcp");
+
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+
+        let server_addr = addr.clone();
+        thread::spawn(move || {
+            let mut backend_gw = make_gateway();
+            let mut backend_upstream = EchoUpstream;
+            let _ = serve_http(&mut backend_gw, &server_addr, &mut backend_upstream);
+        });
+
+        let url = format!("http://{addr}/mcp");
+        let mut http_upstream = HttpUpstream::parse_url(&url).unwrap();
+        let mut frontend_gw = make_gateway();
+        let call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "crm::read", "arguments": {}}
+        });
+
+        let mut last_err = None;
+        let mut reply = None;
+        for _ in 0..40 {
+            match frontend_gw.handle(&call, &mut http_upstream) {
+                Ok(resp) => {
+                    reply = Some(resp);
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        let responses = reply.unwrap_or_else(|| panic!("serve_http unreachable: {last_err:?}"));
+        assert_eq!(
+            responses[0].pointer("/result/content/0/text").and_then(Value::as_str),
+            Some("called:crm::read")
+        );
+
+        // Denied tools must be blocked at frontend without calling serve_http.
+        let denied = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {"name": "shell::exec", "arguments": {}}
+        });
+        let denied_resp = frontend_gw.handle(&denied, &mut http_upstream).unwrap();
+        assert_eq!(
+            denied_resp[0].pointer("/result/isError").and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+}

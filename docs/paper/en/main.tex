@@ -1,0 +1,129 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+% --- Encoding, Fonts & Microtypography ---
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+
+% --- Page Geometry (USENIX / arXiv Two-Column Preprint Style) ---
+\usepackage[margin=0.78in, top=0.85in, bottom=0.9in, columnsep=0.28in]{geometry}
+
+% --- Mathematics & Theorems ---
+\usepackage{amsmath,amssymb,amsfonts,amsthm,mathtools}
+
+% --- Tables, Lists, Graphics & Diagrams ---
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc,backgrounds}
+
+% --- Code & Grammar Listings ---
+\usepackage{listings}
+
+% --- Hyperlinks & Clever References ---
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=green!45!black,urlcolor=blue!70!black]{hyperref}
+
+% --- Section Formatting ---
+\usepackage{titlesec}
+\titlespacing*{\section}{0pt}{2.2ex plus 0.6ex minus 0.2ex}{1.0ex plus 0.2ex}
+\titlespacing*{\subsection}{0pt}{1.6ex plus 0.4ex minus 0.2ex}{0.7ex plus 0.2ex}
+\titlespacing*{\subsubsection}{0pt}{1.2ex plus 0.3ex minus 0.1ex}{0.5ex plus 0.1ex}
+
+% --- Theorem Environments ---
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}[section]
+\newtheorem{example}{Example}[section]
+\newtheorem{property}{Property}[section]
+
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[theorem]{Lemma}
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{corollary}[theorem]{Corollary}
+
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}[section]
+
+% --- Colors & Listings Configuration ---
+\definecolor{codebg}{RGB}{248,249,251}
+\definecolor{codeframe}{RGB}{215,220,228}
+\definecolor{kwcolor}{RGB}{0,72,153}
+\definecolor{typecolor}{RGB}{128,0,96}
+\definecolor{strcolor}{RGB}{20,110,50}
+\definecolor{cmtcolor}{RGB}{105,112,120}
+
+\lstdefinelanguage{Limes}{
+  keywords=[1]{policy,version,default,allow,deny,require_approval,mask,tool,resource,prompt,sampling,on_call,on_result,on_error,rule,when,and,or,not,in,limit,per,sum,count,message,as,fields,hydrate},
+  keywords=[2]{PUBLIC,INTERNAL,CONFIDENTIAL,PII,SECRET,UNTRUSTED,EXTERNAL_VERIFIED,TRUSTED_USER,SYSTEM,session,confidentiality,integrity,vault_token,called_before,email_domains,url_host,canonical_path,ends_with,starts_with,matches},
+  sensitive=true,
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]"
+}
+
+\lstset{
+  language=Limes,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=[1]\bfseries\color{kwcolor},
+  keywordstyle=[2]\color{typecolor},
+  commentstyle=\itshape\color{cmtcolor},
+  stringstyle=\color{strcolor},
+  breaklines=true,
+  breakatwhitespace=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=6pt,
+  belowskip=6pt
+}
+
+% --- Custom Macros ---
+\newcommand{\LIMES}{\textsc{Limes}}
+\newcommand{\Lc}{\mathcal{L}_C}
+\newcommand{\Li}{\mathcal{L}_I}
+\newcommand{\Lprod}{\mathcal{L}_{CI}}
+\newcommand{\Vault}{\mathcal{V}}
+\newcommand{\Session}{\Sigma}
+
+% --- Title & Author Block ---
+\title{\Large \textbf{\LIMES{}: Deterministic Stateful Policy Enforcement and\\Split-Plane Information Flow Control for Autonomous AI Agents}}
+
+\author{
+  \textbf{Manuel Neto Romero}\\
+  \small \LIMES{} Research Project\\
+  \small Open-Core Architecture Specification \& Formal Preprint (v1.0)\\
+  \small License: Apache-2.0 (\texttt{limes-core})
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Autonomous artificial intelligence agents increasingly interact with production databases, cloud infrastructure, financial APIs, and external communication channels through standardized tool protocols such as the Model Context Protocol (MCP). However, securing agentic execution faces a fundamental architectural mismatch. Traditional authorization engines---including OAuth, IAM, Open Policy Agent (OPA), and AWS Cedar---are inherently \emph{stateless}: they evaluate individual tool invocations in isolation while remaining blind to multi-step attack trajectories, cross-tool information flows, and cumulative resource consumption. Conversely, LLM-based guardrails are slow, expensive, probabilistic, and vulnerable to the very indirect prompt injection attacks they attempt to prevent, rendering them unsuitable as auditable compliance controls.
+
+We present \textbf{\LIMES{}} (\emph{Deterministic Boundaries for Autonomous Agents}), a declarative domain-specific language (DSL), static verification engine, and WebAssembly (WASM) execution monitor that strictly separates the probabilistic \emph{Data Plane} (the LLM) from a deterministic, sub-millisecond \emph{Control Plane}. \LIMES{} introduces three core technical contributions: (1) \textbf{Split-Plane Dual-Lattice Information Flow Control}, combining an ambient Confidentiality $\times$ Integrity product lattice with cryptographic \textbf{Symbolic Proxy Vaulting} (which guarantees zero Shannon mutual information exposure of structured secrets to the LLM alongside linear-time Aho--Corasick reverse scrubbing against echo-oracle leaks); (2) compilation of stateful temporal, relational, and budget constraints into compact \textbf{Extended Finite Automata (EFA)} running inside fuel-metered WASM sandboxes in under $250\,\mu\text{s}$ without DFA state-space explosion; and (3) \textbf{decidable static policy verification} (\texttt{limes verify}) via reduction to quantifier-free linear arithmetic and regular string constraints (\texttt{QF\_SLIA}), synthesizing concrete multi-step exploit counterexamples prior to deployment. We prove formal non-interference, termination, and TOCTOU-free parallel execution properties, and demonstrate how \LIMES{} neutralizes seven classes of real-world agentic attacks across MCP and native SDK boundaries without modifying underlying agent architectures.
+\end{abstract}
+
+\input{sections/01_introduction}
+\input{sections/02_threat_model}
+\input{sections/03_formal_model}
+\input{sections/04_dsl_and_grammar}
+\input{sections/05_compiler_and_wasm_runtime}
+\input{sections/06_static_verification}
+\input{sections/07_mcp_protocol_and_audit}
+\input{sections/08_security_evaluation_and_related_work}
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

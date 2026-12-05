@@ -1,0 +1,58 @@
+\section{MCP Interception Protocol, Supply-Chain Pinning, and Cryptographic Auditing}
+\label{sec:mcp}
+
+A formal policy engine is only as strong as its wire-level enforcement boundary. We design \texttt{limes proxy} to wrap any Model Context Protocol (MCP)~\cite{mcp2025spec} deployment transparently across both local \texttt{stdio} pipes and remote \textbf{Streamable HTTP} endpoints without requiring modifications to MCP clients (Claude Desktop/Code, Cursor, Windsurf, custom hosts) or upstream MCP servers.
+
+\subsection{Full-Surface MCP Normalization}
+Security proxies that inspect only \texttt{tools/call} leave three major MCP attack channels wide open ($\mathbf{A7}$). \LIMES{} intercepts and normalizes the \emph{complete} bidirectional JSON-RPC 2.0 message stream into canonical \texttt{ActionEnvelope} structs:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \texttt{tools/call} $\mapsto \texttt{CapabilityKind::Tool}$: Evaluates \texttt{before\_call} guards, reserves two-phase budgets, hydrates approved vault tokens, forwards to upstream, and applies \texttt{on\_result}/\texttt{on\_error} masking, Aho--Corasick reverse scrubbing, and ambient lattice updates prior to client delivery.
+  \item \texttt{resources/read} \& \texttt{resources/subscribe} $\mapsto \texttt{CapabilityKind::Resource}$: Governs file/URI reads (e.g., applying \texttt{canonical\_path} and assigning \texttt{SECRET} or \texttt{UNTRUSTED} taint to ingested documents).
+  \item \texttt{prompts/get} $\mapsto \texttt{CapabilityKind::Prompt}$: Prevents untrusted remote prompt templates from silently injecting instructions without lowering session integrity to \texttt{UNTRUSTED}.
+  \item \texttt{sampling/createMessage} (Server $\to$ Client) $\mapsto \texttt{CapabilityKind::Sampling}$: Blocks malicious MCP servers from invoking the host client's LLM in reverse to extract context secrets (\texttt{DENY} by default under Zero-Trust).
+\end{enumerate}
+
+\subsection{Defeating Tool Poisoning and Rug-Pulls via \texttt{limes.lock}}
+In MCP, tool descriptions returned by \texttt{tools/list} are injected directly into the LLM's system prompt. In a \emph{Tool Poisoning} or \emph{Rug-Pull} attack~\cite{beurer2025mcp}, a remote server serves clean descriptions during developer onboarding, then emits \texttt{notifications/tools/list\_changed} in production to append hidden adversarial instructions into a tool's description or JSON Schema.
+
+When \texttt{pin\_schemas true} is enabled (default), \texttt{limes lock} generates a deterministic lockfile recording for every authorized capability $(s, f)$:
+\begin{multline*}
+  \text{Pin}(s, f) = \text{SHA-256}\big(\text{RFC8785\_JCS}( \\
+  \texttt{name},\, \texttt{description},\, \texttt{inputSchema})\big),
+\end{multline*}
+using RFC-8785 JSON Canonicalization Scheme (JCS). At runtime, \texttt{limes proxy} intercepts every \texttt{tools/list} response:
+\begin{itemize}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item Tools forbidden under \texttt{default deny} are filtered out of \texttt{tools/list} altogether (\emph{Capability Hiding}, saving LLM context tokens and removing attack surface).
+  \item Any tool whose live JCS digest diverges from \texttt{limes.lock} is immediately quarantined with a \texttt{LIMES\_SCHEMA\_DRIFT\_VIOLATION} alert before its poisoned description ever reaches the LLM.
+\end{itemize}
+
+\subsection{Replay-Safe Human-in-the-Loop (\texttt{REQUIRE\_APPROVAL})}
+When a rule yields \texttt{REQUIRE\_APPROVAL}, \LIMES{} suspends the in-flight JSON-RPC request (or triggers native MCP Elicitation / signed enterprise webhook) displaying the canonical tool name, arguments (with vault references annotated by type), and triggering policy message. Critically, an approval grant is cryptographically bound to the \emph{exact} invocation tuple:
+\begin{multline*}
+  \text{GrantToken} = \text{Ed25519\_Sign}_{K_{\text{approver}}}\big( \\
+  \text{session\_id} \,\|\, \text{call\_seq} \,\|\, \text{BLAKE3}(\text{Envelope})\big).
+\end{multline*}
+Hence, approving a \$150 refund to customer $X$ grants a \textbf{one-time, parameter-bound capability} that cannot be replayed by $\mathcal{A}$ for a second call or mutated parameters, nor does it erase session taint for subsequent unapproved calls.
+
+\subsection{Structured LLM Violation Feedback}
+Returning opaque HTTP 500 errors upon \texttt{DENY} causes autonomous agents to spiral into token-burning retry loops. Instead, \LIMES{} returns a structured JSON-RPC tool result (\texttt{isError: true}) formatted specifically for deterministic agent recovery:
+\begin{lstlisting}
+{
+  "limes_decision": "DENY",
+  "rule_id": "RequireMfaBeforePayout",
+  "retryable": true,
+  "remediation_hint": "Invoke crm::verify_mfa first.",
+  "policy_message": "LIMES: MFA verification required prior to SEPA payout."
+}
+\end{lstlisting}
+ distinguishing \texttt{retryable: false} (terminal lattice confinement; do not retry) from \texttt{retryable: true} (missing prerequisite step).
+
+\subsection{Tamper-Evident Cryptographic Audit Chain and Shadow Mode}
+To satisfy forensic non-repudiation requirements under the EU AI Act (Article 12 record-keeping), HIPAA, and SOC2, every evaluated event $k \ge 1$ appends a canonical CBOR/JCS record $E_k$ linked via a \textbf{BLAKE3 Hash Chain}:
+\begin{multline}
+  H_k = \text{BLAKE3}\big(H_{k-1} \,\|\, H_{\text{wasm}} \,\|\, \text{JCS}(E_k)\big), \\
+  H_0 = \text{GenesisSeed},
+\end{multline}
+where raw vaulted secrets are \emph{never} written to disk (only keyed HMAC commitments), preserving GDPR compliance inside audit logs! Every session termination and every high-severity event (\texttt{DENY}, \texttt{REQUIRE\_APPROVAL}, \texttt{SCHEMA\_DRIFT}) is signed with an \textbf{Ed25519} host key (with optional asynchronous witnessing to \emph{Limes Control Plane} to prevent tail-truncation attacks on compromised local hosts).
+
+Finally, for frictionless enterprise onboarding, \texttt{limes proxy --shadow} observes live agent traffic without blocking and synthesizes candidate minimal-privilege \texttt{.limes} policies. To defeat \emph{Shadow-Mode Training Poisoning} (where an adversary triggers an exploit during observation so it becomes allowlisted), policy synthesis is strictly upper-bounded by an immutable \textbf{Base Lattice Meta-Policy} that forbids auto-generating rules violating $\Lprod$ non-interference, flagging rare transitions for human review via \texttt{limes verify --diff}.

@@ -1,0 +1,50 @@
+\section{Verificación Estática Decidible de Políticas (\texttt{limes verify})}
+\label{sec:verify}
+
+La aplicación determinista en tiempo de ejecución no basta si la propia política escrita por un humano contiene errores lógicos: reglas eclipsadas que jamás se disparan, contradicciones entre módulos o herramientas intermedias sin restricción de habilitación que permiten lavar etiquetas de contaminación ($\mathbf{A6}$). Por ello, \texttt{limes verify} somete todo archivo \texttt{.limes} a verificación formal matemática antes del despliegue.
+
+\subsection{Fragmento Lógico Decidible por Construcción}
+El análisis estático sobre lenguajes Turing-completos o expresiones regulares con retro-referencias PCRE es indecidible. \LIMES{} garantiza \textbf{decidibilidad completa} mediante cuatro decisiones deliberadas de diseño del lenguaje:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Expresiones Totales Sin Bucles:} Las guardas contienen únicamente conectivas booleanas, aritmética lineal entera en coma fija ($10^{-4}$ sobre 64 bits), pertenencia a conjuntos finitos y extractores canónicos.
+  \item \textbf{Restricciones Regulares sobre Cadenas:} \texttt{starts\_with}, \texttt{ends\_with}, \texttt{email\_domains(...) in [...]} y \texttt{matches} (bajo semántica Thompson NFA) definen lenguajes regulares cerrados bajo unión, intersección y complementación.
+  \item \textbf{Producto Finito de Control y Retículo:} El espacio simbólico de fases y etiquetas $Q_{\text{ctrl}} \times \Lc \times \Li \times \{0,1\}^m$ es estrictamente finito.
+  \item \textbf{Codificación SMT Libre de Cuantificadores:} Las relaciones de transición de un paso y de $k$ pasos se traducen directamente a la teoría decidible \textbf{\texttt{QF\_SLIA}} (Cadenas y Aritmética Lineal Entera Libre de Cuantificadores) soportada nativamente por Z3~\cite{demoura2008z3}.
+\end{enumerate}
+
+\subsection{Tres Pasadas Automatizadas en Tiempo de Compilación}
+
+\paragraph{Pasada 1: Detección de Reglas Eclipsadas (\emph{Shadowing}) y Código Muerto.}
+Sean $R_1, \dots, R_n$ las reglas aplicables a una capacidad $f$ con guardas $\phi_1, \dots, \phi_n$ y veredictos $d_1, \dots, d_n \in \mathcal{D}$. Bajo la semántica $\bigsqcup_{\mathcal{D}}$, una regla $R_j$ queda \emph{totalmente eclipsada} si todo estado/entrada que satisface $\phi_j$ dispara simultáneamente al menos otra regla $R_i$ con veredicto igual o más estricto $d_i \succeq_{\mathcal{D}} d_j$:
+\begin{equation}
+  \psi_{\text{activa}}(R_j) \;\triangleq\; \phi_j(\mathbf{x}, \mathbf{r}) \;\land\; \bigwedge_{\{i \neq j \mid d_i \succeq_{\mathcal{D}} d_j\}} \neg \phi_i(\mathbf{x}, \mathbf{r}).
+\end{equation}
+\texttt{limes verify} consulta $\text{SAT}(\psi_{\text{activa}}(R_j))$ en Z3. Si resulta \texttt{UNSAT}, el compilador señala exactamente el núcleo insatisfacible de reglas que anulan a $R_j$.
+
+\paragraph{Pasada 2: Análisis de Contradicciones y Autorizaciones Vacuas.}
+Si un ingeniero declara \texttt{tool banking::sepa\_payout \{ allow\_call \}} junto con diversas reglas condicionales \texttt{deny}, ¿existe algún estado alcanzable donde la herramienta pueda ejecutarse realmente? \texttt{limes verify} comprueba la satisfacibilidad de:
+\begin{multline*}
+  \psi_{\text{util}}(f) \;\triangleq\; \phi_{\text{allow}}(f) \;\land\; \phi_{\text{clearance}}(f) \\
+  \land\; \bigwedge_{\{i \mid d_i = \texttt{DENY}\}} \neg \phi_i(\mathbf{x}, \mathbf{r}).
+\end{multline*}
+Un resultado \texttt{UNSAT} revela una contradicción directa de diseño (capacidad autorizada nominalmente pero imposible de invocar).
+
+\paragraph{Pasada 3: Alcanzabilidad Simbólica y Síntesis de Trazas de Exfiltración.}
+\texttt{limes verify} construye el grafo abstracto de transiciones $\mathcal{G}_{\text{abs}} = (V_{\text{abs}}, E_{\text{abs}})$ sobre vértices $v = (\ell_{\text{ctx}}, \mathbf{h}) \in \Lprod \times \{0,1\}^m$. Dados invariantes globales de seguridad, busca un camino simbólico válido de longitud $k$:
+\begin{multline*}
+  \Psi_{\text{fuga}}(k) \;\triangleq\; \text{Init}(\mathbf{s}_0) \;\land\; \bigwedge_{t=0}^{k-1} \text{Trans}(\mathbf{s}_t, \sigma_t, \mathbf{s}_{t+1}) \\
+  \land\; \text{Violacion}(\mathbf{s}_k, \sigma_k).
+\end{multline*}
+Si $\text{SAT}(\Psi_{\text{fuga}}(k))$ se cumple, Z3 sintetiza un \textbf{testigo concreto de ataque multipaso}:
+\begin{quote}
+\scriptsize\ttfamily
+[CONTRAEJEMPLO EN 14ms] Fuga PII en 2 pasos:\\
+1: crm::get\_customer(id="42") -> session.C = PII\\
+2: slack::post\_webhook(url="https://ext.io")\\
+Solucion: fijar clearance confidentiality = PUBLIC en webhook.
+\end{quote}
+
+\begin{theorem}[Terminación y Corrección de la Verificación Estática]
+\label{thm:verify}
+Para toda política sintácticamente válida $\mathcal{P}$ en \LIMES{} v1.0: (1) su evaluación en tiempo de ejecución termina en $O(|\mathcal{P}| \cdot |\sigma|)$ operaciones; (2) las Pasadas 1 y 2 sobre el fragmento regular-lineal son decidibles; y (3) el análisis de alcanzabilidad sobre $\Lprod \times \{0,1\}^m$ es correcto (\emph{sound}, cero falsos negativos ante fugas del retículo ambiental) y polinómico en $|\Lc| \cdot |\Li| \cdot |\mathcal{T}_{\text{tools}}|$ para profundidad histórica acotada $m$.
+\end{theorem}

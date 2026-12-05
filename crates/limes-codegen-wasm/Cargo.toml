@@ -1,0 +1,24 @@
+[package]
+name = "limes-codegen-wasm"
+description = "Direct deterministic WebAssembly (wasm32-unknown-unknown) bytecode emitter for LIMES Extended Finite Automata."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+limes-types.workspace = true
+limes-efa.workspace = true
+wasm-encoder.workspace = true
+serde_json.workspace = true
+limes-hir.workspace = true
+limes-extractors.workspace = true
+limes-syntax.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+wasmtime.workspace = true

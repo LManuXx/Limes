@@ -1,0 +1,106 @@
+\section{Evaluación de Seguridad, Modelo de Rendimiento y Trabajo Relacionado}
+\label{sec:eval}
+
+Evaluamos analíticamente la cobertura de \LIMES{} frente a los siete vectores de ataque ($\mathbf{A1}$--$\mathbf{A7}$), desglosamos su presupuesto de latencia y memoria, comparamos nuestra propuesta con el estado del arte industrial y académico, y documentamos con transparencia sus fronteras residuales.
+
+\subsection{Cobertura Analítica frente a la Taxonomía de Ataques ($\mathbf{A1}$--$\mathbf{A7}$)}
+
+\begin{table*}[t]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{1.22}
+\begin{tabularx}{\textwidth}{@{}l l X l@{}}
+\toprule
+\textbf{ID} & \textbf{Escenario de Ataque} & \textbf{Mecanismo Determinista de Defensa en \LIMES{}} & \textbf{Garantía} \\
+\midrule
+$\mathbf{A1}$ & Exfiltración Base64 / Paráfrasis y Oráculo de Eco & Los secretos estructurados se sustituyen en \texttt{on\_result} por tokens CSPRNG ($\Vault_s$) antes de llegar al LLM ($I(V; H_k)=0$); los ecos en errores se limpian en $O(n)$ con Aho--Corasick sobre hojas JSON; lecturas abiertas elevan $c_{\text{ctx}}$ bloqueando sumideros externos. & \textbf{Exacta (Teor.~\ref{thm:vault}, \ref{thm:trifecta})} \\
+$\mathbf{A2}$ & Inyección Indirecta vía Contenido Público & Leer fuentes externas fija $i_{\text{ctx}} \leftarrow \texttt{UNTRUSTED}$ síncronamente antes de entregar datos; los sumideros críticos con $i^{\min} \ge \texttt{TRUSTED\_USER}$ fuerzan \texttt{DENY} o \texttt{REQUIRE\_APPROVAL}. & \textbf{Exacta (Teor.~\ref{thm:trifecta})} \\
+$\mathbf{A3}$ & Escalada Multipaso y Suplantación de Herramientas & El registro \texttt{history\_bitmap} del EFA exige \texttt{called\_before(ns::tool)}; los espacios de nombres cualificados impiden que servidores secundarios suplanten prerrequisitos. & \textbf{Exacta (Invariante EFA)} \\
+$\mathbf{A4}$ & Bucle Económico, Importe Negativo y TOCTOU & El actor secuencial por sesión serializa lotes JSON-RPC; aritmética fija verificada ($\delta \ge 0$) y Reserva en Dos Fases ($\texttt{committed} + \texttt{inflight} + \delta \le L$) bloquean ráfagas paralelas en $<150\,\mu\text{s}$. & \textbf{Exacta (\S\ref{subsec:toctou})} \\
+$\mathbf{A5}$ & Scraping Silencioso y Reinicio Sybil de Sesiones & Ventanas deslizantes y contadores con \texttt{scope principal} respaldados en WAL limitan la extracción acumulada aunque el cliente reconecte sesiones. & \textbf{Exacta (Presupuesto WAL)} \\
+$\mathbf{A6}$ & Herramientas Encadenadas y Evasión RFC-5322 / Rutas & \texttt{limes verify} (Pasada 3) detecta rutas de lavado estáticamente; \texttt{email\_domains}, \texttt{url\_host}, \texttt{canonical\_path} y comodines \texttt{[*]} neutralizan listas múltiples de correo, Punycode y \texttt{../}. & \textbf{Exacta + Verif.\ Estática} \\
+$\mathbf{A7}$ & \emph{Rug-Pull} de Esquema MCP y \emph{Sampling} Inverso & \texttt{default deny} bloquea \texttt{sampling/createMessage} y recursos no declarados; \texttt{limes.lock} con SHA-256 sobre JCS bloquea descripciones alteradas en \texttt{tools/list}. & \textbf{Criptográfica ($2^{-256}$)} \\
+\bottomrule
+\end{tabularx}
+\caption{Mitigación determinista de extremo a extremo de las siete clases de ataques agénticos en \LIMES{} v1.0.}
+\label{tab:attack_eval}
+\end{table*}
+
+La Tabla~\ref{tab:attack_eval} sintetiza cómo cada familia de ataques de la Sección~\ref{subsec:attacks} queda neutralizada sin invocar LLMs secundarios ni filtros heurísticos frágiles.
+
+\subsection{Presupuesto de Latencia y Complejidad Espacial}
+Para sostener una sobrecarga p99 estrictamente inferior a $1\,\text{ms}$ sobre mensajes JSON-RPC típicos ($1\text{--}32\,\text{KB}$), descomponemos el coste en línea por llamada:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Indexación JSON SIMD y Extracción Canónica:} $15\text{--}60\,\mu\text{s}$ en el anfitrión nativo mediante índices sin copia (\emph{zero-copy}).
+  \item \textbf{Evaluación EFA y Presupuestos en WASM:} $O(|R_f| + |W|)$ operaciones en \texttt{wasmtime} sobre memoria lineal preasignada: $8\text{--}45\,\mu\text{s}$ (acotado superiormente en $\approx 150\,\mu\text{s}$ por \emph{fuel metering}).
+  \item \textbf{Tokenización en Bóveda y Filtro Inverso Aho--Corasick:} Pasada lineal única $O(|y|)$ independiente del número de secretos en $\Vault_s$~\cite{aho1975efficient}: $10\text{--}50\,\mu\text{s}$ para respuestas de $32\,\text{KB}$.
+  \item \textbf{Encadenamiento Criptográfico BLAKE3:} $>3\,\text{GB/s}$ en un solo núcleo ($\approx 5\,\mu\text{s}$), más firma Ed25519 ($\approx 35\,\mu\text{s}$) en eventos críticos.
+\end{enumerate}
+La latencia total añadida se sitúa entre \textbf{$40$ y $210\,\mu\text{s}$ ($0.04\text{--}0.21\,\text{ms}$)}: casi cuatro órdenes de magnitud más rápido que los guardrails neuronales ($300\text{--}1{,}500\,\text{ms}$).
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\columnwidth}{@{}X r r r@{}}
+\toprule
+\textbf{Fase Medida ($N=10{,}000$, \texttt{--release})} & \textbf{p50} & \textbf{p95} & \textbf{p99} \\
+\midrule
+Offline: parser + HIR + EFA + \texttt{verify} + WASM & $97.3\,\mu\text{s}$ & $117.5\,\mu\text{s}$ & $132.1\,\mu\text{s}$ \\
+En línea \texttt{before\_call} (WASM + hidr.\ + BLAKE3) & $40.8\,\mu\text{s}$ & $56.7\,\mu\text{s}$ & $82.0\,\mu\text{s}$ \\
+Ida y vuelta (+ \texttt{after\_call} máscara y AC) & $112.8\,\mu\text{s}$ & $159.3\,\mu\text{s}$ & $262.0\,\mu\text{s}$ \\
+\midrule
+\multicolumn{4}{@{}l@{}}{\textbf{Huella:} \texttt{policy.wasm} = $3{,}178\,\text{B}$; \texttt{SessionState} = $344\,\text{B}$ ($<4\,\text{KiB}$).} \\
+\bottomrule
+\end{tabularx}
+\caption{Latencias empíricas en modo \texttt{--release} y huella de artefactos sobre \texttt{support\_agent.limes} ($500$ calentamiento, $10{,}000$ iteraciones medidas en \texttt{latency\_bench}).}
+\label{tab:empirical_bench}
+\end{table}
+
+\paragraph{Validación Empírica mediante Microbenchmarks.}
+Para contrastar el presupuesto analítico sobre la implementación real en Rust/WASM, ejecutamos la batería reproducible en modo \texttt{--release} (\texttt{latency\_bench} sobre \texttt{support\_agent.limes}, con $500$ iteraciones de calentamiento y $10{,}000$ medidas con \texttt{std::time::Instant}). Como recoge la Tabla~\ref{tab:empirical_bench}, la cadena completa de compilación fuera de línea (análisis léxico/sintáctico, descenso a HIR y EFA con $8$ estados alcanzables, verificación estática de tres pasadas y emisión WASM hermética) completa en $97.3\,\mu\text{s}$ de mediana ($132.1\,\mu\text{s}$ p99), produciendo un binario \texttt{policy.wasm} de exactamente $3{,}178\,\text{B}$ y un estado por sesión \texttt{SessionState} de $344\,\text{B}$ ($8.4\%$ del límite de $4\,\text{KiB}$). En ejecución, \texttt{LimesEngine::evaluate\_call} ---incluyendo pre-extracción de hechos, ejecución en \texttt{wasmtime} con \emph{fuel metering}, hidratación de IBAN desde la bóveda y encadenamiento BLAKE3--- registra $40.8\,\mu\text{s}$ en p50, $56.7\,\mu\text{s}$ en p95 y $82.0\,\mu\text{s}$ en p99, muy por debajo de la cota de $250\,\mu\text{s}$. Incluso el ciclo completo de ida y vuelta (\texttt{evaluate\_call} más \texttt{evaluate\_response} con enmascaramiento de IBAN/PAN en \texttt{SessionVault}, filtrado inverso Aho--Corasick, actualización síncrona WASM y auditoría BLAKE3) mantiene $112.8\,\mu\text{s}$ en p50, $159.3\,\mu\text{s}$ en p95 y $262.0\,\mu\text{s}$ en p99, casi $4\times$ por debajo del umbral p99 de $1\,\text{ms}$ ($1{,}000\,\mu\text{s}$).
+
+\subsection{Comparación con el Trabajo Relacionado}
+
+\begin{table*}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.2}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}l c c c c c c c@{}}
+\toprule
+\textbf{Capacidad / Propiedad} & \textbf{OPA / Cedar} & \textbf{Guardrails LLM} & \textbf{Invariant (IPL)} & \textbf{CaMeL} & \textbf{FIDES} & \textbf{Progent} & \textbf{\LIMES{} (Propuesto)} \\
+\midrule
+Determinista ($0\%$ Evasión por Prompt Injection) & \checkmark & $\times$ & \checkmark & \checkmark & \checkmark & \checkmark & \textbf{\checkmark} \\
+Autómatas de Sesión y Presupuestos Deslizantes & $\times$ & $\times$ & Parcial & $\times$ & $\times$ & $\times$ & \textbf{\checkmark (EFA)} \\
+IFC Doble Retículo (Confidencialidad $\times$ Integridad) & $\times$ & $\times$ & Parcial & \checkmark & \checkmark & $\times$ & \textbf{\checkmark} \\
+Bóveda de Información Cero + Filtro Inverso Eco & $\times$ & $\times$ & $\times$ & $\times$ & $\times$ & $\times$ & \textbf{\checkmark} \\
+Integración Transparente Sin Reescribir el Agente & \checkmark & \checkmark & \checkmark & $\times$ (Reescritura) & $\times$ (Planner) & Parcial & \textbf{\checkmark} \\
+Artefacto Hermético Portable \texttt{policy.wasm} & Parcial (OPA) & $\times$ & $\times$ (Python) & $\times$ & $\times$ & $\times$ & \textbf{\checkmark} \\
+Síntesis Estática SMT de Exploits (\texttt{verify}) & \checkmark (Cedar) & $\times$ & $\times$ & $\times$ & $\times$ & \checkmark & \textbf{\checkmark} \\
+Fijación de Esquemas MCP (\emph{Rug-Pull}) + Hash Log & $\times$ & $\times$ & \checkmark (\texttt{mcp-scan}) & $\times$ & $\times$ & $\times$ & \textbf{\checkmark} \\
+Latencia Añadida en Línea & $<1\,\text{ms}$ & $>300\,\text{ms}$ & $2\text{--}15\,\text{ms}$ & $>500\,\text{ms}$ & $>300\,\text{ms}$ & $<2\,\text{ms}$ & \textbf{$<0.25\,\text{ms}$} \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Comparativa arquitectónica de \LIMES{} frente a motores clásicos de autorización, guardrails neuronales, soluciones comerciales MCP y sistemas académicos IFC.}
+\label{tab:related}
+\end{table*}
+
+La Tabla~\ref{tab:related} posiciona a \LIMES{} frente a la literatura previa. Los monitores de referencia clásicos~\cite{schneider2000enforceable} y lenguajes modernos como AWS Cedar~\cite{cutler2024cedar} introdujeron el análisis SMT sobre políticas sin estado, que \LIMES{} extiende a trazas EFA con estado y doble retículo IFC. Frente a defensas académicas recientes ---CaMeL~\cite{debenedetti2025camel}, FIDES~\cite{costa2025fides} y Progent~\cite{shi2025progent}---, \LIMES{} elimina su principal barrera de adopción al aplicar IFC de Plano Dividido y Bóveda Simbólica \emph{en la frontera MCP/SDK} sin modificar el agente ni duplicar llamadas al LLM. Respecto a analizadores de trazas como Invariant Guardrails~\cite{beurer2025mcp}, \LIMES{} aporta compilación hermética a WASM, Bóveda de Información Cero con limpieza Aho--Corasick y verificación estática SMT.
+
+\subsection{Auditoría Adversarial Iterativa del Diseño}
+Durante la fase de especificación formal previa al código, el diseño de \LIMES{} fue sometido a cuatro ciclos internos de auditoría adversarial (\emph{red-teaming}) que permitieron descubrir y clausurar nueve vulnerabilidades sutiles habituales en diseños preliminares: (1) \emph{Evasión de Sufijo por Múltiples Destinatarios RFC-5322} (resuelta mediante \texttt{email\_domains}); (2) \emph{Suplantación de Herramientas entre Servidores MCP} (resuelta exigiendo \texttt{ns::tool}); (3) \emph{Falsificación de Historial por Prerrequisitos Fallidos}, donde una llamada MFA errónea (\texttt{verified == false} o \texttt{isError}) satisfacía falsamente \texttt{called\_before} (resuelta condicionando el registro de historial a $\neg\text{isError} \land \phi_{\text{hist}}$); (4) \emph{Reinicio de Presupuesto por Importes Negativos} (resuelta exigiendo $\delta \ge 0$ en coma fija verificada); (5) \emph{Ceguera ante Arrays JSON Anidados} (resuelta con comodines \texttt{[*]}); (6) \emph{Oráculos de Eco Unicode y PINs Cortos} (resueltos ejecutando Aho--Corasick sobre hojas JSON decodificadas más redacción automática de diagnóstico en secretos cortos); (7) \emph{Carreras TOCTOU en Lotes Paralelos} (resueltas con actor secuencial y reserva en dos fases); (8) \emph{Reconexión Sybil de Sesiones} (resuelta mediante alcances \texttt{principal} sobre WAL); y (9) \emph{Envenenamiento del Modo Sombra} (resuelto mediante meta-políticas base inmutables).
+
+\subsection{Limitaciones y Riesgos Residuales}
+Con rigor científico declaramos tres fronteras residuales inherentes al modelo:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Texto Libre No Estructurado:} Cuando un secreto viaja incrustado en prosa libre sin estructura JSON ni patrón determinista reconocible, no puede aislarse selectivamente en $\Vault_s$; en tales fuentes, \LIMES{} aplica contaminación conservadora a nivel de sesión ($c_{\text{ctx}} \leftarrow \texttt{SECRET}$), priorizando la seguridad sobre la granularidad.
+  \item \textbf{Renderizado Directo en Interfaz Humana (Imágenes Markdown):} Aunque toda llamada saliente a herramientas quede bloqueada, un LLM comprometido podría emitir \texttt{![fuga](https://evil.com/dato)} en su respuesta textual al chat del usuario. Los secretos en bóveda siguen protegidos (el chat solo contiene tokens inocuos \texttt{\$LIMES:...\$}), recomendándose además políticas CSP (\texttt{img-src 'self'}) en el cliente gráfico.
+  \item \textbf{Canales Encubiertos Temporales:} Si una política autoriza múltiples peticiones externas en contexto \texttt{PUBLIC}, el espaciado temporal entre llamadas es observable externamente, aunque permanece matemáticamente aislado de los secretos en bóveda por el Teorema~\ref{thm:vault}.
+\end{enumerate}
+
+\subsection{Conclusión}
+Los agentes autónomos de IA no podrán convertirse en infraestructura empresarial crítica mientras modelos probabilísticos conserven autoridad directa no mediada sobre efectos irreversibles. \LIMES{} establece una frontera matemáticamente demostrable y ultrarrápida: unificando IFC de Plano Dividido sobre Doble Retículo, Bóveda Simbólica de Información Cero, Autómatas Finitos Extendidos en WebAssembly y verificación estática SMT en un plano de control open-core listo para su ingeniería de producción.

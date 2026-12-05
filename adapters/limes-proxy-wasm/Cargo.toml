@@ -1,0 +1,21 @@
+[package]
+name = "limes-proxy-wasm"
+description = "Envoy / Istio Proxy-Wasm service-mesh filter adapter for LIMES policies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+limes-types.workspace = true
+limes-hir.workspace = true
+limes-efa.workspace = true
+limes-audit.workspace = true
+limes-engine.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

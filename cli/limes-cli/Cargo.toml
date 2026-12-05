@@ -1,0 +1,32 @@
+[package]
+name = "limes-cli"
+description = "Single monolithic command-line binary (`limes`) for compiling, verifying, locking, and proxying deterministic AI agent policies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "limes"
+path = "src/main.rs"
+
+[dependencies]
+limes-types.workspace = true
+limes-extractors.workspace = true
+limes-syntax.workspace = true
+limes-hir.workspace = true
+limes-efa.workspace = true
+limes-verify.workspace = true
+limes-codegen-wasm.workspace = true
+limes-engine.workspace = true
+limes-audit.workspace = true
+limes-mcp.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+
+[lints]
+workspace = true

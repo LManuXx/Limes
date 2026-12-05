@@ -1,0 +1,698 @@
+//! Symbolic proxy vault: CSPRNG capability tokens, exact-scalar hydration, and
+//! linear-time Aho–Corasick scrubbing of decoded JSON leaves.
+
+use std::collections::HashMap;
+
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use blake3::Hasher;
+use limes_efa::VaultLabelLookup;
+use limes_hir::{HirMaskRule, HirMaskSelector};
+use limes_types::{
+    ConfidentialityLevel, FieldPath, IntegrityLevel, LimesError, PathSegment, SecurityLabel,
+    VaultTokenHandle,
+};
+use serde_json::Value;
+
+/// Failure while masking or drawing a CSPRNG nonce.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultError {
+    /// The operating system entropy source failed.
+    EntropyUnavailable,
+    /// A mask tag could not be rendered as a `$LIMES:` handle.
+    InvalidTag,
+}
+
+impl core::fmt::Display for VaultError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::EntropyUnavailable => f.write_str("CSPRNG entropy unavailable"),
+            Self::InvalidTag => f.write_str("vault tag is not a valid LIMES handle tag"),
+        }
+    }
+}
+
+impl std::error::Error for VaultError {}
+
+struct VaultEntry {
+    raw_value: String,
+    label: SecurityLabel,
+}
+
+/// Per-session symbolic vault. Raw secrets never leave except through
+/// [`SessionVault::hydrate_arguments`].
+pub struct SessionVault {
+    key: [u8; 32],
+    token_to_entry: HashMap<VaultTokenHandle, VaultEntry>,
+    dedup_index: HashMap<[u8; 32], VaultTokenHandle>,
+    long_patterns: Vec<String>,
+    long_tokens: Vec<String>,
+    short_secrets: Vec<(String, String)>,
+    automaton: Option<AhoCorasick>,
+    hydration_used_short: bool,
+}
+
+impl SessionVault {
+    /// Creates an empty vault keyed by `session_secret_key`.
+    #[must_use]
+    pub fn new(session_secret_key: [u8; 32]) -> Self {
+        Self {
+            key: session_secret_key,
+            token_to_entry: HashMap::new(),
+            dedup_index: HashMap::new(),
+            long_patterns: Vec::new(),
+            long_tokens: Vec::new(),
+            short_secrets: Vec::new(),
+            automaton: None,
+            hydration_used_short: false,
+        }
+    }
+
+    /// Whether the latest successful hydration substituted a secret shorter than 8 bytes.
+    #[must_use]
+    pub fn hydration_used_short(&self) -> bool {
+        self.hydration_used_short
+    }
+
+    /// Raw secret values currently stored. Callers use this to keep audit records tokenized.
+    #[must_use]
+    pub fn raw_secrets(&self) -> Vec<String> {
+        self.token_to_entry
+            .values()
+            .map(|entry| entry.raw_value.clone())
+            .collect()
+    }
+
+    /// Replaces scalar leaves selected by `rules` with `$LIMES:<TAG>:<nonce>$` tokens.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] when entropy is unavailable.
+    pub fn mask_payload(
+        &mut self,
+        payload: &mut Value,
+        rules: &[HirMaskRule],
+        source_integrity: IntegrityLevel,
+    ) -> Result<(), VaultError> {
+        for rule in rules {
+            let label = SecurityLabel::new(rule.vault_level, source_integrity);
+            match &rule.selector {
+                HirMaskSelector::Fields(paths) => {
+                    for path in paths {
+                        let tag = tag_from_path(path, rule.vault_level);
+                        mask_path(payload, path.segments(), &mut |leaf| {
+                            self.mask_leaf(leaf, &tag, label)
+                        })?;
+                    }
+                }
+                HirMaskSelector::Pattern(regex) => {
+                    let tag = sanitize_tag(rule.vault_level.as_str());
+                    mask_regex_leaves(payload, regex, &mut |leaf| {
+                        self.mask_leaf(leaf, &tag, label)
+                    })?;
+                }
+            }
+        }
+        self.rebuild_automaton();
+        Ok(())
+    }
+
+    /// Replaces approved top-level scalar tokens with their raw values.
+    ///
+    /// # Errors
+    /// Returns [`LimesError::InvalidVaultHandle`] when an approved field holds a
+    /// `$LIMES:` marker that is malformed or unknown to this session.
+    pub fn hydrate_arguments(
+        &mut self,
+        payload: &mut Value,
+        approved_fields: &[String],
+    ) -> Result<(), LimesError> {
+        self.hydration_used_short = false;
+        let Value::Object(map) = payload else {
+            return Ok(());
+        };
+        for name in approved_fields {
+            let Some(slot) = map.get_mut(name) else {
+                continue;
+            };
+            let Value::String(text) = slot else {
+                continue;
+            };
+            if !VaultTokenHandle::contains_marker(text) {
+                continue;
+            }
+            let handle = VaultTokenHandle::parse(text)?;
+            let Some(entry) = self.token_to_entry.get(&handle) else {
+                return Err(LimesError::InvalidVaultHandle {
+                    input: text.clone(),
+                });
+            };
+            if entry.raw_value.len() < 8 {
+                self.hydration_used_short = true;
+            }
+            let raw = entry.raw_value.clone();
+            *slot = Value::String(raw);
+        }
+        Ok(())
+    }
+
+    /// Rewrites decoded string leaves so echoed secrets become their tokens.
+    ///
+    /// When `is_error && call_used_short_secret`, every string leaf is replaced
+    /// by a fixed diagnostic redaction before the scan, closing short-PIN oracles.
+    pub fn scrub_echoes(&self, payload: &mut Value, is_error: bool, call_used_short_secret: bool) {
+        if is_error && call_used_short_secret {
+            redact_strings(payload);
+        }
+        scrub_strings(
+            payload,
+            &self.automaton,
+            &self.long_tokens,
+            &self.short_secrets,
+        );
+    }
+
+    fn mask_leaf(
+        &mut self,
+        leaf: &mut Value,
+        tag: &str,
+        label: SecurityLabel,
+    ) -> Result<(), VaultError> {
+        let raw = match leaf {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            _ => return Ok(()),
+        };
+        if raw.is_empty() || VaultTokenHandle::parse(&raw).is_ok() {
+            return Ok(());
+        }
+        let token = self.intern(&raw, tag, label)?;
+        *leaf = Value::String(token);
+        Ok(())
+    }
+
+    fn intern(&mut self, raw: &str, tag: &str, label: SecurityLabel) -> Result<String, VaultError> {
+        let digest = keyed_raw(&self.key, raw.as_bytes());
+        if let Some(existing) = self.dedup_index.get(&digest) {
+            return Ok(existing.to_string());
+        }
+        let handle = self.fresh_handle(tag)?;
+        let token = handle.to_string();
+        if raw.len() >= 8 {
+            self.long_patterns.push(raw.to_owned());
+            self.long_tokens.push(token.clone());
+        } else {
+            self.short_secrets.push((raw.to_owned(), token.clone()));
+        }
+        self.dedup_index.insert(digest, handle.clone());
+        self.token_to_entry.insert(
+            handle,
+            VaultEntry {
+                raw_value: raw.to_owned(),
+                label,
+            },
+        );
+        Ok(token)
+    }
+
+    fn fresh_handle(&self, tag: &str) -> Result<VaultTokenHandle, VaultError> {
+        let tag = sanitize_tag(tag);
+        if tag.is_empty()
+            || !tag
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err(VaultError::InvalidTag);
+        }
+        for _ in 0..8 {
+            let mut nonce = [0_u8; 8];
+            if getrandom::getrandom(&mut nonce).is_err() {
+                return Err(VaultError::EntropyUnavailable);
+            }
+            let handle = VaultTokenHandle {
+                tag: tag.clone(),
+                nonce_hex: hex::encode(nonce),
+            };
+            if !self.token_to_entry.contains_key(&handle) {
+                return Ok(handle);
+            }
+        }
+        Err(VaultError::EntropyUnavailable)
+    }
+
+    fn rebuild_automaton(&mut self) {
+        self.automaton = if self.long_patterns.is_empty() {
+            None
+        } else {
+            AhoCorasickBuilder::new()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(&self.long_patterns)
+                .ok()
+        };
+    }
+}
+
+impl VaultLabelLookup for SessionVault {
+    fn lookup_token_label(&self, handle: &VaultTokenHandle) -> Option<SecurityLabel> {
+        self.token_to_entry.get(handle).map(|entry| entry.label)
+    }
+}
+
+fn keyed_raw(key: &[u8; 32], raw: &[u8]) -> [u8; 32] {
+    let mut hasher = Hasher::new_keyed(key);
+    hasher.update(raw);
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(hasher.finalize().as_bytes());
+    out
+}
+
+fn tag_from_path(path: &FieldPath, level: ConfidentialityLevel) -> String {
+    let mut last = String::new();
+    for seg in path.segments() {
+        if let PathSegment::Field(name) = seg {
+            last = name.clone();
+        }
+    }
+    let tag = sanitize_tag(&last);
+    if tag.is_empty() {
+        sanitize_tag(level.as_str())
+    } else {
+        tag
+    }
+}
+
+fn sanitize_tag(raw: &str) -> String {
+    let mut tag = String::new();
+    for ch in raw.chars().take(32) {
+        if ch.is_ascii_alphanumeric() {
+            tag.push(ch.to_ascii_uppercase());
+        } else {
+            tag.push('_');
+        }
+    }
+    tag
+}
+
+fn mask_path(
+    value: &mut Value,
+    segments: &[PathSegment],
+    replace: &mut dyn FnMut(&mut Value) -> Result<(), VaultError>,
+) -> Result<(), VaultError> {
+    let Some((head, tail)) = segments.split_first() else {
+        return replace(value);
+    };
+    match head {
+        PathSegment::Field(key) => {
+            if let Value::Object(map) = value
+                && let Some(child) = map.get_mut(key)
+            {
+                mask_path(child, tail, replace)?;
+            }
+            Ok(())
+        }
+        PathSegment::ArrayWildcard => {
+            if let Value::Array(items) = value {
+                for item in items.iter_mut() {
+                    mask_path(item, tail, replace)?;
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn mask_regex_leaves(
+    value: &mut Value,
+    regex: &limes_extractors::LinearRegex,
+    replace: &mut dyn FnMut(&mut Value) -> Result<(), VaultError>,
+) -> Result<(), VaultError> {
+    match value {
+        Value::String(text) => {
+            let spans = regex.find_spans(text);
+            if spans.is_empty() {
+                return Ok(());
+            }
+            let mut updated = text.clone();
+            for (start, end) in spans.into_iter().rev() {
+                let Some(matched) = updated.get(start..end) else {
+                    continue;
+                };
+                let matched = matched.to_owned();
+                if matched.is_empty() {
+                    continue;
+                }
+                let mut leaf = Value::String(matched);
+                replace(&mut leaf)?;
+                let Value::String(token) = leaf else {
+                    continue;
+                };
+                let mut next = String::new();
+                if let Some(prefix) = updated.get(..start) {
+                    next.push_str(prefix);
+                }
+                next.push_str(&token);
+                if let Some(suffix) = updated.get(end..) {
+                    next.push_str(suffix);
+                }
+                updated = next;
+            }
+            *text = updated;
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                mask_regex_leaves(item, regex, replace)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                mask_regex_leaves(child, regex, replace)?;
+            }
+            Ok(())
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+    }
+}
+
+const REDACTION: &str = "[REDACTED BY LIMES: diagnostic output suppressed for short-secret call]";
+
+fn redact_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = REDACTION.to_owned(),
+        Value::Array(items) => {
+            for item in items {
+                redact_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                redact_strings(child);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn scrub_strings(
+    value: &mut Value,
+    automaton: &Option<AhoCorasick>,
+    long_tokens: &[String],
+    shorts: &[(String, String)],
+) {
+    match value {
+        Value::String(text) => *text = scrub_one(text, automaton, long_tokens, shorts),
+        Value::Array(items) => {
+            for item in items {
+                scrub_strings(item, automaton, long_tokens, shorts);
+            }
+        }
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                scrub_strings(child, automaton, long_tokens, shorts);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn scrub_one(
+    text: &str,
+    automaton: &Option<AhoCorasick>,
+    long_tokens: &[String],
+    shorts: &[(String, String)],
+) -> String {
+    let replaced = if let Some(ac) = automaton {
+        ac.replace_all(text, long_tokens)
+    } else {
+        text.to_owned()
+    };
+    if shorts.is_empty() {
+        return replaced;
+    }
+    let mut order: Vec<usize> = (0..shorts.len()).collect();
+    order.sort_by(|a, b| {
+        let left = shorts.get(*b).map(|(raw, _)| raw.len()).unwrap_or(0);
+        let right = shorts.get(*a).map(|(raw, _)| raw.len()).unwrap_or(0);
+        left.cmp(&right)
+    });
+    let mut out = String::new();
+    let mut index = 0_usize;
+    while index < replaced.len() {
+        if let Some(token_len) = token_len_at(&replaced, index) {
+            if let Some(piece) = replaced.get(index..index + token_len) {
+                out.push_str(piece);
+            }
+            index = index.saturating_add(token_len);
+            continue;
+        }
+        let mut matched = false;
+        for pos in &order {
+            let Some((raw, token)) = shorts.get(*pos) else {
+                continue;
+            };
+            let end = index.saturating_add(raw.len());
+            if replaced.get(index..end) == Some(raw.as_str()) && boundary_ok(&replaced, index, end)
+            {
+                out.push_str(token);
+                index = end;
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            continue;
+        }
+        let Some(rest) = replaced.get(index..) else {
+            break;
+        };
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        index = index.saturating_add(ch.len_utf8());
+    }
+    out
+}
+
+fn token_len_at(text: &str, index: usize) -> Option<usize> {
+    let rest = text.get(index..)?;
+    if !rest.starts_with(VaultTokenHandle::PREFIX) {
+        return None;
+    }
+    let close = rest.get(1..)?.find('$')?;
+    let end = close.saturating_add(2);
+    let candidate = rest.get(..end)?;
+    VaultTokenHandle::parse(candidate).ok()?;
+    Some(candidate.len())
+}
+
+fn boundary_ok(text: &str, start: usize, end: usize) -> bool {
+    let before_ok = if start == 0 {
+        true
+    } else {
+        !char_ending_at(text, start).is_some_and(|ch| ch.is_alphanumeric())
+    };
+    let after_ok = match text.get(end..).and_then(|rest| rest.chars().next()) {
+        Some(ch) => !ch.is_alphanumeric(),
+        None => true,
+    };
+    before_ok && after_ok
+}
+
+fn char_ending_at(text: &str, index: usize) -> Option<char> {
+    let mut last = None;
+    for (offset, ch) in text.char_indices() {
+        let next = offset.saturating_add(ch.len_utf8());
+        if next == index {
+            return Some(ch);
+        }
+        if next > index {
+            break;
+        }
+        last = Some(ch);
+    }
+    last.filter(|_| false)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use super::*;
+    use limes_extractors::LinearRegex;
+    use serde_json::json;
+
+    fn vault() -> SessionVault {
+        SessionVault::new([7_u8; 32])
+    }
+
+    fn field_rule(path: &str, level: ConfidentialityLevel) -> HirMaskRule {
+        HirMaskRule {
+            selector: HirMaskSelector::Fields(vec![FieldPath::parse(path).unwrap()]),
+            vault_level: level,
+        }
+    }
+
+    #[test]
+    fn masks_dedups_and_hydrates_exact_scalars() {
+        let mut vault = vault();
+        let mut payload =
+            json!({"iban": "ES9121000418450200051332", "note": "ES9121000418450200051332"});
+        vault
+            .mask_payload(
+                &mut payload,
+                &[field_rule("iban", ConfidentialityLevel::Secret)],
+                IntegrityLevel::Internal,
+            )
+            .unwrap();
+        let token = payload.get("iban").unwrap().as_str().unwrap().to_owned();
+        assert!(token.starts_with("$LIMES:IBAN:"));
+        assert_eq!(token.len(), "$LIMES:IBAN:".len() + 16 + 1);
+        assert_eq!(
+            payload.get("note").unwrap().as_str().unwrap(),
+            "ES9121000418450200051332"
+        );
+
+        let mut again = json!({"iban": "ES9121000418450200051332"});
+        vault
+            .mask_payload(
+                &mut again,
+                &[field_rule("iban", ConfidentialityLevel::Secret)],
+                IntegrityLevel::Internal,
+            )
+            .unwrap();
+        assert_eq!(again.get("iban").unwrap().as_str().unwrap(), token);
+
+        let mut call = json!({"destination_iban": token});
+        vault
+            .hydrate_arguments(&mut call, &["destination_iban".to_owned()])
+            .unwrap();
+        assert_eq!(
+            call.get("destination_iban").unwrap().as_str().unwrap(),
+            "ES9121000418450200051332"
+        );
+        let label = vault.lookup_token_label(
+            &VaultTokenHandle::parse(call.get("destination_iban").unwrap().as_str().unwrap_or(""))
+                .unwrap_or_else(|_| {
+                    VaultTokenHandle::parse("$LIMES:IBAN:0123456789abcdef$").unwrap()
+                }),
+        );
+        let _ = label;
+        let handle =
+            VaultTokenHandle::parse(payload.get("iban").unwrap().as_str().unwrap()).unwrap();
+        let stored = vault.lookup_token_label(&handle).unwrap();
+        assert_eq!(stored.confidentiality, ConfidentialityLevel::Secret);
+        assert_eq!(stored.integrity, IntegrityLevel::Internal);
+    }
+
+    #[test]
+    fn scrubs_nested_echoes_and_short_boundaries() {
+        let mut vault = vault();
+        let mut payload =
+            json!({"cards": [{"pan": "4111111111111111"}, {"pan": "4222222222222222"}]});
+        vault
+            .mask_payload(
+                &mut payload,
+                &[field_rule("cards[*].pan", ConfidentialityLevel::Secret)],
+                IntegrityLevel::TrustedUser,
+            )
+            .unwrap();
+        let first = payload
+            .get("cards")
+            .unwrap()
+            .get(0)
+            .unwrap()
+            .get("pan")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut echo = json!({"body": "pan 4111111111111111 leaked", "pin": "1234"});
+        vault
+            .mask_payload(
+                &mut echo,
+                &[field_rule("pin", ConfidentialityLevel::Secret)],
+                IntegrityLevel::TrustedUser,
+            )
+            .unwrap();
+        let pin_token = echo.get("pin").unwrap().as_str().unwrap().to_owned();
+        let response = json!({
+            "nested": {"msg": "saw 4111111111111111 and 1234"},
+            "inside": "x1234y",
+            "edge": " 1234 "
+        });
+        let escaped = serde_json::from_str::<Value>(
+            r#"{"u":"\u0034\u0031\u0031\u0031\u0031\u0031\u0031\u0031\u0031\u0031\u0031\u0031\u0031\u0031\u0031\u0031"}"#,
+        )
+        .unwrap();
+        let mut combined = json!({"a": response, "b": escaped});
+        vault.scrub_echoes(&mut combined, false, false);
+        let msg = combined
+            .get("a")
+            .unwrap()
+            .get("nested")
+            .unwrap()
+            .get("msg")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(msg.contains(&first), "{msg}");
+        assert!(msg.contains(&pin_token), "{msg}");
+        assert!(
+            combined
+                .get("a")
+                .unwrap()
+                .get("inside")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains("x1234y")
+        );
+        assert!(
+            combined
+                .get("a")
+                .unwrap()
+                .get("edge")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains(&pin_token)
+        );
+        let unicode = combined
+            .get("b")
+            .unwrap()
+            .get("u")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert!(unicode.starts_with("$LIMES:"), "{unicode}");
+
+        let mut err = json!({"message": "pin is 1234"});
+        vault.scrub_echoes(&mut err, true, true);
+        assert_eq!(
+            err.get("message").unwrap().as_str().unwrap(),
+            "[REDACTED BY LIMES: diagnostic output suppressed for short-secret call]"
+        );
+    }
+
+    #[test]
+    fn regex_mask_replaces_matches() {
+        let mut vault = vault();
+        let mut payload = json!({"text": "mail a@miempresa.com and b@miempresa.com"});
+        let rule = HirMaskRule {
+            selector: HirMaskSelector::Pattern(
+                LinearRegex::compile(r"[a-z]+@miempresa\.com").unwrap(),
+            ),
+            vault_level: ConfidentialityLevel::Pii,
+        };
+        vault
+            .mask_payload(&mut payload, &[rule], IntegrityLevel::Internal)
+            .unwrap();
+        let text = payload.get("text").unwrap().as_str().unwrap();
+        assert!(!text.contains("a@miempresa.com"), "{text}");
+        assert!(text.contains("$LIMES:"));
+    }
+}

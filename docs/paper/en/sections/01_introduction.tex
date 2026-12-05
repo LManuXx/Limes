@@ -1,0 +1,97 @@
+\section{Introduction}
+\label{sec:intro}
+
+The transition of Large Language Models (LLMs) from passive conversational interfaces to autonomous software agents marks a foundational shift in distributed systems engineering. Rather than merely emitting natural-language tokens for human consumption, modern agents execute closed-loop \emph{sense--plan--act} cycles: they query enterprise Customer Relationship Management (CRM) systems, inspect external web resources, mutate cloud infrastructure, trigger financial transactions, and dispatch electronic mail. Standardized tool-invocation substrates---most notably the Model Context Protocol (MCP)~\cite{mcp2025spec} alongside native agentic SDKs---have dramatically accelerated this integration by exposing heterogeneous external capabilities behind uniform JSON-RPC interfaces.
+
+Yet this operational Composability introduces an acute, structural security crisis. In classical software engineering, a program's control flow and data flow are governed by explicit source code written by trusted developers, whereas untrusted user inputs are confined to typed data buffers (e.g., parameterized SQL queries). In an LLM-driven agent, however, \emph{trusted system instructions, user intents, private enterprise records, and untrusted external payloads are serialized into a single undifferentiated sequence of context tokens}. Because transformer architectures lack a hardware- or type-enforced boundary between ``instruction'' and ``data,'' any untrusted document ingested during execution can embed adversarial directives---an \emph{Indirect Prompt Injection} attack~\cite{greshake2023not,debenedetti2024agentdojo}---that hijacks subsequent tool invocations.
+
+\subsection{The Lethal Trifecta and the Failure of Existing Paradigms}
+As articulated by Willison~\cite{willison2025lethal}, an autonomous agent becomes systematically exploitable whenever a single session simultaneously possesses three capabilities---the \emph{Lethal Trifecta}:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Access to Private Data:} Reading confidential assets (e.g., PII, source code, credentials, financial records).
+  \item \textbf{Exposure to Untrusted Content:} Ingesting attacker-controlled inputs (e.g., incoming support tickets, public GitHub issues, scraped web pages, emails).
+  \item \textbf{External Communication or State Mutation:} Invoking sinks capable of transmitting information outward or altering privileged state (e.g., HTTP webhooks, outbound email, database writes, payment refunds).
+\end{enumerate}
+
+Existing enterprise security mechanisms fail to break this trifecta for two symmetrical reasons:
+
+\paragraph{1. Stateless Authorization Engines Are Blind to Trajectories.}
+Production access-control frameworks such as OAuth 2.0 scopes, cloud IAM, Open Policy Agent (OPA/Rego), and AWS Cedar~\cite{cutler2024cedar} are designed as \emph{stateless Policy Decision Points (PDPs)}. They answer predicates of the form $\text{Allow}(\text{principal}, \text{action}, \text{resource}, \text{context})$ for an isolated request. However, in agentic workflows, individual tool calls are entirely legitimate in isolation: a customer-support agent \emph{must} have permission to call \texttt{crm::get\_customer} and \emph{must} have permission to call \texttt{mail::send}. The security violation arises solely from the \emph{temporal causal composition} across turns: reading private customer data after ingesting an untrusted support ticket and subsequently routing that data to an external recipient. Stateless PDPs track neither dynamic information lineage nor cumulative session budgets.
+
+\paragraph{2. Probabilistic LLM Guardrails Violate Reference Monitor Guarantees.}
+In response, industry practitioners have widely deployed secondary ``LLM-as-a-judge'' classifiers and prompt-level guardrails. Evaluated against Anderson's classic \emph{Reference Monitor} criteria (1972)---which require an enforcement mechanism to be \emph{tamper-proof}, \emph{non-bypassable}, and \emph{small enough to be subject to complete verification}---probabilistic guardrails fail on every count:
+\begin{itemize}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Non-determinism and Evasion:} Classifiers remain susceptible to adversarial perturbations, multilingual obfuscation, Base64/hexadecimal encoding, and payload splitting across turns.
+  \item \textbf{Latency and Cost Amplification:} Invoking secondary neural models on every tool call adds $150\text{--}1{,}500\,\text{ms}$ of tail latency and multiplies token expenditure.
+  \item \textbf{Regulatory Non-Auditability:} Emerging governance frameworks (such as the EU AI Act for high-risk systems, SOC2, and PCI-DSS) demand reproducible, mathematically verifiable proofs of invariant enforcement rather than statistical confidence scores.
+\end{itemize}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+    font=\scriptsize\sffamily,
+    node distance=0.8cm and 1.1cm,
+    box/.style={draw=black!75, rounded corners=3pt, thick, align=center, minimum height=0.95cm, inner sep=5pt},
+    plane/.style={draw=black!40, dashed, rounded corners=5pt, inner sep=8pt},
+    arr/.style={-{Stealth[length=2.2mm,width=1.6mm]}, thick}
+]
+  % Data plane
+  \node[box, fill=orange!10, minimum width=2.7cm] (agent) {\textbf{AI Agent / LLM}\\(Probabilistic Data Plane)\\Claude, Cursor, SDKs};
+
+  % Control plane components
+  \node[box, fill=blue!8, right=1.5cm of agent, minimum width=2.8cm] (intercept) {\textbf{Protocol Normalizer}\\JSON-RPC 2.0 / SDK\\Canonical \texttt{ActionEnvelope}};
+
+  \node[box, fill=cyan!10, right=0.9cm of intercept, minimum width=3.3cm] (wasm) {\textbf{WASM EFA Runtime}\\$\bullet$ Dual Lattice $(\Lc \times \Li)$\\$\bullet$ Two-Phase Budgets\\$\bullet$ Fuel-Metered ($<250\,\mu\text{s}$)};
+
+  \node[box, fill=purple!10, below=0.65cm of wasm, minimum width=3.3cm] (vault) {\textbf{Symbolic Proxy Vault}\\$\bullet$ Ephemeral Capabilities\\$\bullet$ Sink-Gated Hydration\\$\bullet$ Aho--Corasick Scrubber};
+
+  \node[box, fill=green!10, below=0.65cm of intercept, minimum width=2.8cm] (audit) {\textbf{Cryptographic Audit}\\BLAKE3 Hash-Chain\\+ Ed25519 Signatures};
+
+  % Tools
+  \node[box, fill=gray!12, right=1.4cm of wasm, minimum width=2.6cm] (tools) {\textbf{Upstream Tools}\\MCP Servers, DBs,\\REST APIs, Cloud};
+
+  % Offline toolchain
+  \node[box, fill=yellow!14, above=0.65cm of wasm, minimum width=3.3cm] (compiler) {\textbf{Offline Toolchain}\\$\texttt{.limes} \xrightarrow{\text{Z3 SMT}} \texttt{policy.wasm}$\\(\texttt{limes verify \& compile})};
+
+  % Background box for LIMES
+  \begin{scope}[on background layer]
+    \node[plane, fill=gray!4, fit=(intercept)(wasm)(vault)(audit), label={[font=\scriptsize\bfseries\sffamily, text=blue!60!black]above:LIMES DETERMINISTIC CONTROL PLANE (Fail-Closed Reference Monitor)}] (limesbox) {};
+  \end{scope}
+
+  % Arrows
+  \draw[arr] ([yshift=4pt]agent.east) -- node[above] {\texttt{tools/call}} ([yshift=4pt]intercept.west);
+  \draw[arr] ([yshift=-4pt]intercept.west) -- node[below] {Result / Violation} ([yshift=-4pt]agent.east);
+
+  \draw[arr] ([yshift=4pt]intercept.east) -- node[above] {Check} ([yshift=4pt]wasm.west);
+  \draw[arr] ([yshift=-4pt]wasm.west) -- node[below] {Verdict $\in \mathcal{D}$} ([yshift=-4pt]intercept.east);
+
+  \draw[arr, <->] (wasm.south) -- node[right] {Token Map} (vault.north);
+  \draw[arr] (intercept.south) -- node[left] {Append} (audit.north);
+  \draw[arr, dashed] (compiler.south) -- node[right] {Signed Artifact} (wasm.north);
+
+  \draw[arr] ([yshift=4pt]wasm.east) -- node[above] {Hydrated Call} ([yshift=4pt]tools.west);
+  \draw[arr] ([yshift=-4pt]tools.west) -- node[below] {Raw Output} ([yshift=-4pt]wasm.east);
+\end{tikzpicture}
+\caption{High-level architecture of \LIMES{}. The untrusted, probabilistic LLM Data Plane is strictly decoupled from external side effects by a stateful, fail-closed WebAssembly Control Plane combining Dual-Lattice Information Flow Control, Symbolic Proxy Vaulting, Extended Finite Automata (EFA) budgets, and offline SMT static verification.}
+\label{fig:architecture}
+\end{figure*}
+
+\subsection{Why \LIMES{}? Etymology and Design Philosophy}
+The name \textbf{\LIMES{}} unifies three foundational dimensions of our architecture:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Historical Architecture (The Intelligent Frontier):} In Roman military engineering, a \emph{limes} was not an opaque wall isolating the empire from the world, but an instrumented, permeable frontier system equipped with watchtowers, customs checkpoints, and deterministic rules of passage enabling legitimate commerce while repelling hostile incursions. Analogously, \LIMES{} does not cripple agent autonomy; it governs the boundary between probabilistic reasoning and real-world side effects.
+  \item \textbf{Mathematical Formalism (Strict Asymptotic Bounding):} In mathematical analysis, the limit operator ($\lim$) characterizes the exact invariant boundary that a function approaches without overflowing. \LIMES{} imposes provable safety envelopes around stochastic models.
+  \item \textbf{Developer Ergonomics:} A concise, universal primitive across developer workflows: declarative policy specifications (\texttt{agent.limes}), static verification (\texttt{limes verify}), compilation (\texttt{limes compile}), and zero-trust interception (\texttt{limes proxy}).
+\end{enumerate}
+
+Unlike invasive research architectures such as CaMeL~\cite{debenedetti2025camel}, which require rewriting the agent's internal planner to generate restricted Python code across dual LLMs, \LIMES{} operates \emph{non-invasively at the tool boundary} (Figure~\ref{fig:architecture}). Any off-the-shelf agent---Claude Code, Cursor, custom LangGraph/ADK pipelines, or enterprise microservices---gains formal safety guarantees immediately without prompt engineering or model retraining.
+
+\subsection{Summary of Contributions}
+This paper establishes the complete theoretical and systems foundation of \LIMES{} prior to implementation:
+\begin{itemize}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Split-Plane Dual-Lattice IFC \& Symbolic Vaulting (\S\ref{sec:formal}):} We address the ``LLM Black-Box Obfuscation Problem'' (where an LLM encodes or paraphrases sensitive strings to evade substring taint trackers) by splitting information flow into two complementary planes: an \emph{Ambient Context Lattice} ($\Lc \times \Li^{\text{op}}$) tracking both Confidentiality and Integrity across session turns, and a \emph{Symbolic Proxy Vault} that replaces structured secrets with cryptographic capability handles prior to LLM ingestion, paired with an $O(n)$ Aho--Corasick reverse scrubber that defeats error-echo side channels.
+  \item \textbf{Compact DSL with Typed Semantic Extractors (\S\ref{sec:dsl}):} We design an unambiguous LL(1)/LALR(1) grammar whose specification fits under $1{,}500$ tokens (enabling zero-shot synthesis and constrained decoding), featuring server-qualified tool namespaces, four-valued conflict-free verdicts (\texttt{ALLOW}, \texttt{MASK}, \texttt{REQUIRE\_APPROVAL}, \texttt{DENY}), and canonicalized semantic extractors (\texttt{email\_domains}, \texttt{url\_host}, \texttt{canonical\_path}) that eliminate RFC-5322 multi-recipient and Punycode bypasses.
+  \item \textbf{EFA-to-WASM Compilation \& TOCTOU-Free Concurrency (\S\ref{sec:wasm}):} Rather than compiling numeric budgets and time windows into pure DFAs---which we prove causes exponential state explosion---we compile policies into deterministic \emph{Extended Finite Automata (EFA)} backed by $<4\,\text{KB}$ fixed-size session register banks inside fuel-metered WebAssembly modules, enforcing two-phase budget reservations across concurrent JSON-RPC batches.
+  \item \textbf{Decidable SMT Verification (\S\ref{sec:verify}):} By restricting string predicates to Thompson regular languages and numeric guards to quantifier-free linear arithmetic (\texttt{QF\_SLIA}), \texttt{limes verify} statically detects dead rules, policy contradictions, and multi-step exfiltration paths, outputting concrete exploit traces at compile time.
+  \item \textbf{Full-Surface MCP Hardening \& Tamper-Evident Auditing (\S\ref{sec:mcp}):} We extend protection across MCP \texttt{tools}, \texttt{resources}, \texttt{prompts}, and \texttt{sampling}, introduce cryptographic schema pinning (\texttt{limes.lock}) against MCP Rug-Pulls, and formalize a BLAKE3 + Ed25519 hash-chained audit trail.
+\end{itemize}

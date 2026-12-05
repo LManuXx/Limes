@@ -1,0 +1,79 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/limes-types",
+    "crates/limes-extractors",
+    "crates/limes-syntax",
+    "crates/limes-hir",
+    "crates/limes-efa",
+    "crates/limes-verify",
+    "crates/limes-codegen-wasm",
+    "crates/limes-vault",
+    "crates/limes-audit",
+    "crates/limes-engine",
+    "adapters/limes-mcp",
+    "adapters/limes-proxy-wasm",
+    "adapters/limes-ffi",
+    "cli/limes-cli",
+    "tests/adversarial",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["Manuel Neto Romero"]
+license = "Apache-2.0"
+repository = "https://github.com/limes-project/limes"
+
+[workspace.dependencies]
+# Internal workspace crates
+limes-types = { path = "crates/limes-types" }
+limes-extractors = { path = "crates/limes-extractors" }
+limes-syntax = { path = "crates/limes-syntax" }
+limes-hir = { path = "crates/limes-hir" }
+limes-efa = { path = "crates/limes-efa" }
+limes-verify = { path = "crates/limes-verify" }
+limes-codegen-wasm = { path = "crates/limes-codegen-wasm" }
+limes-vault = { path = "crates/limes-vault" }
+limes-audit = { path = "crates/limes-audit" }
+limes-engine = { path = "crates/limes-engine" }
+limes-mcp = { path = "adapters/limes-mcp" }
+limes-proxy-wasm = { path = "adapters/limes-proxy-wasm" }
+limes-ffi = { path = "adapters/limes-ffi" }
+
+# Audited external crates
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+unicode-normalization = "0.1"
+idna = "1.0"
+url = "2.5"
+regex-syntax = "0.8"
+regex-automata = "0.4"
+proptest = "1.5"
+wasm-encoder = "0.239"
+wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime", "std"] }
+aho-corasick = "1.1"
+blake3 = "1.5"
+sha2 = "0.10"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+rand = "0.8"
+getrandom = "0.2"
+hex = "0.4"
+base64 = "0.22"
+
+# Strict Engineering & Security Invariants (enforced mechanically per AGENTS.md)
+[workspace.lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+float_arithmetic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

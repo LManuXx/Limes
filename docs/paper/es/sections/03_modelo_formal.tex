@@ -1,0 +1,154 @@
+\section{Modelo Formal de Seguridad: IFC de Plano Dividido}
+\label{sec:formal}
+
+Establecemos ahora el núcleo matemático de \LIMES{}. El Control de Flujo de Información (IFC) clásico~\cite{denning1976lattice,sabelfeld2003language} rastrea dependencias exactas entre variables de un programa determinista. Trasladar IFC a agentes basados en LLMs choca con un obstáculo fundamental: \emph{mediante la autoatención densa, cualquier token presente en la ventana de contexto del LLM puede influir causalmente en cualquier token futuro de salida}. Tratar al LLM únicamente como una caja negra monolítica contamina toda la sesión (degradando la utilidad), mientras que recurrir a heurísticas léxicas ($n$-gramas o MinHash) destruye el determinismo y cae ante $\mathbf{A1}$.
+
+\LIMES{} resuelve esta dicotomía mediante un \textbf{Modelo de Flujo de Información de Plano Dividido} que particiona los datos en: (i) \emph{Datos Abiertos de Contexto}, gobernados de forma conservadora por un Doble Retículo Producto sobre el contexto ambiental de la sesión, y (ii) \emph{Capacidades Estructuradas en Bóveda}, gobernadas exactamente a nivel de valor individual con exposición nula de información hacia el LLM.
+
+\subsection{El Retículo Producto de Confidencialidad e Integridad}
+
+\begin{definition}[Retículo de Confidencialidad $\Lc$]
+Sea $(\Lc, \sqsubseteq_C, \sqcup_C, \sqcap_C, \bot_C, \top_C)$ un retículo finito acotado que modela los niveles de secreto. Por defecto, \LIMES{} define el orden total:
+\begin{multline*}
+  \bot_C = \texttt{PUBLIC} \sqsubset_C \texttt{INTERNAL} \sqsubset_C \texttt{CONFIDENTIAL} \\
+  \sqsubset_C \texttt{PII} \sqsubset_C \texttt{SECRET} = \top_C,
+\end{multline*}
+extensible a órdenes parciales de compartimentos departamentales mediante vectores de bits. La información fluye lícitamente de $c_1$ a $c_2$ si y solo si $c_1 \sqsubseteq_C c_2$ (\emph{no leer arriba, no escribir abajo}~\cite{bell1973secure}).
+\end{definition}
+
+\begin{definition}[Retículo de Integridad $\Li$]
+Sea $(\Li, \le_I, \max_I, \min_I, \bot_I, \top_I)$ un retículo finito acotado de fiabilidad del origen:
+\begin{multline*}
+  \bot_I = \texttt{UNTRUSTED} <_I \texttt{EXTERNAL\_VERIFIED} \\
+  <_I \texttt{INTERNAL} <_I \texttt{TRUSTED\_USER} <_I \texttt{SYSTEM} = \top_I.
+\end{multline*}
+Siguiendo la dualidad estricta de Biba~\cite{biba1977integrity}, la contaminación desciende mediante $\min_I$: mezclar órdenes del usuario con texto externo \texttt{UNTRUSTED} produce un contexto causal \texttt{UNTRUSTED}. Un flujo puede gobernar un sumidero que exige integridad mínima $i_{\text{req}}$ si y solo si $i_{\text{actual}} \ge_I i_{\text{req}}$.
+\end{definition}
+
+\begin{definition}[Orden Unificado de Contaminación $\Lprod$]
+Definimos la etiqueta producto $\ell = (c, i) \in \Lprod = \Lc \times \Li$ ordenada por la \emph{relación de contaminación} $\preceq$:
+\[
+  (c_1, i_1) \preceq (c_2, i_2) \iff (c_1 \sqsubseteq_C c_2) \;\land\; (i_2 \le_I i_1).
+\]
+El estado inicial limpio mínimo es $\bot_{CI} = (\texttt{PUBLIC}, \texttt{TRUSTED\_USER})$, y el operador supremo de contaminación $\oplus$ al combinar dos entradas causales es:
+\[
+  (c_1, i_1) \oplus (c_2, i_2) \triangleq \big(c_1 \sqcup_C c_2,\; \min_I(i_1, i_2)\big).
+\]
+$(\Lprod, \preceq, \oplus)$ constituye un semirretículo finito de altura máxima $\text{altura}(\Lc) + \text{altura}(\Li)$.
+\end{definition}
+
+\subsection{Estado de Plano Dividido: Contexto Ambiental frente a Bóveda Simbólica}
+
+\begin{definition}[Bóveda Simbólica en el Proxy $\Vault$]
+Para cada sesión aislada $s$, el monitor mantiene una tabla privada $\Vault_s : \mathcal{T} \rightharpoonup \text{Val} \times \Lprod \times \text{TypeTag}$ que asocia identificadores simbólicos impredecibles $t \in \mathcal{T}$ de la forma
+\[
+  t = \texttt{\$LIMES:}\langle\text{TAG}\rangle\texttt{:}\langle\text{Hex}_{64}(\text{CSPRNG})\rangle\texttt{\$}
+\]
+con la tupla $(v_{\text{raw}}, \ell_t, \tau_t)$, donde $v_{\text{raw}} \in \{0,1\}^+$ es el secreto real, $\ell_t \in \Lprod$ su etiqueta de seguridad y $\tau_t$ su tipo semántico. El dominio simbólico $\text{dom}(\Vault_s)$ es visible para $\mathcal{A}$, mientras que los bytes reales $v_{\text{raw}}$ residen \emph{exclusivamente} en la memoria protegida del anfitrión $\mathcal{M}$, fuera del alcance del LLM.
+\end{definition}
+
+Cuando una herramienta $f$ devuelve un documento JSON $y$, \LIMES{} descompone $y$ según la cláusula \texttt{on\_result} en dos proyecciones disjuntas:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Proyección Enmascarada ($y_{\text{masked}}$):} Todo campo JSON (incluyendo rutas con comodines de array \texttt{[*]}) o patrón determinista declarado mediante \texttt{mask ... as vault\_token($\ell_{\text{campo}}$)} sustituye su valor escalar $v$ por un token $t \in \mathcal{T}$ registrado en $\Vault_s$ con etiqueta $\ell_{\text{campo}}$ (deduplicado por sesión vía $\text{BLAKE3}(K_s, v)$ para preservar comparaciones de igualdad sin revelar $v$).
+  \item \textbf{Proyección Abierta ($y_{\text{open}}$):} El resto de campos entregados en claro a $\mathcal{A}$, portando la etiqueta ambiental $\ell_f^{\text{out}} = (c_f, i_f)$.
+\end{enumerate}
+
+\paragraph{Transición de Estado tras la Respuesta (\texttt{after\_call}).}
+Antes de entregar $y'$ al agente $\mathcal{A}$, la \textbf{Etiqueta Ambiental de Contexto} $\ell_{\text{ctx}} = (c_{\text{ctx}}, i_{\text{ctx}})$ evoluciona según:
+\begin{equation}
+\label{eq:ctx_update}
+  \ell_{\text{ctx}}' = \ell_{\text{ctx}} \oplus \ell_f^{\text{out}}.
+\end{equation}
+Propiedad clave de la Ecuación~\eqref{eq:ctx_update}: \emph{¡los campos enmascarados en $\Vault_s$ NO elevan $c_{\text{ctx}}$!} Si \texttt{crm::get\_customer} devuelve el nombre (\texttt{INTERNAL}) y el IBAN (\texttt{SECRET}, enmascarado en $\Vault_s$), $c_{\text{ctx}}$ solo asciende a \texttt{INTERNAL}, preservando toda la flexibilidad operativa del agente mientras el nivel \texttt{SECRET} viaja adherido únicamente al token simbólico $t$.
+
+\paragraph{Etiqueta Efectiva en la Invocación (\texttt{before\_call}).}
+Cuando $\mathcal{A}$ invoca una herramienta sumidero $g(a_1, \dots, a_k)$, sea $\text{Tok}(a_j) \subseteq \text{dom}(\Vault_s)$ el conjunto de tokens presentes en el argumento $a_j$. Su \textbf{Etiqueta Efectiva de Seguridad} es:
+\begin{equation}
+\label{eq:eff_label}
+  \ell_{\text{eff}}(a_j) = \ell_{\text{ctx}} \oplus \bigoplus_{t \in \text{Tok}(a_j)} \ell_{\text{tok}}(t).
+\end{equation}
+La llamada satisface el invariante de flujo respecto a la habilitación $\ell_{g,j}^{\text{req}} = (c_{g,j}^{\max}, i_{g,j}^{\min})$ si y solo si $\forall j,\; \ell_{\text{eff}}(a_j) \preceq \ell_{g,j}^{\text{req}}$, esto es:
+\begin{equation}
+\label{eq:sink_check}
+  c_{\text{eff}}(a_j) \sqsubseteq_C c_{g,j}^{\max} \quad \land \quad i_{\text{eff}}(a_j) \ge_I i_{g,j}^{\min}.
+\end{equation}
+
+\subsection{Cierre de Canales Laterales: Hidratación en Sumidero y Limpieza Inversa}
+\label{subsec:sidechannels}
+
+Un sistema ingenuo de tokenización sufre tres vectores laterales que \LIMES{} clausura por construcción:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Exfiltración por Interpolación en Cadenas:} Si $\mathcal{A}$ concatena un token dentro de una URL (\texttt{"https://evil.com/?q=\$LIMES:IBAN:9a1f\$"}), \LIMES{} impone \textbf{Hidratación Escalar Exacta}: $t$ solo se destokeniza a $v_{\text{raw}}$ si (a) el veredicto global es \texttt{ALLOW}, (b) el campo declara explícitamente \texttt{hydrate fields} con $\ell_{\text{tok}}(t) \preceq \ell_{g,j}^{\text{req}}$, y (c) el argumento coincide exactamente con el escalar $t$, prohibiendo concatenaciones arbitrarias.
+  \item \textbf{Sondeo y Falsificación de Manejadores:} Los nonces CSPRNG de 64 bits están aislados en $\Vault_s$. Cualquier cadena con formato \texttt{\$LIMES:...\$} inexistente en $\Vault_s$ provoca un rechazo inmediato \texttt{DENY (InvalidCapabilityHandle)}.
+  \item \textbf{Oráculos de Eco y Secretos Cortos:} Si una API autorizada falla devolviendo el valor destokenizado en su mensaje de error (\texttt{"HTTP 400: Cuenta ES912100... bloqueada"} o con escapes \texttt{\textbackslash u0045...}), operar sobre bytes JSON crudos podría omitir escapes Unicode o corromper comillas estructurales. Por ello, $\mathcal{M}$ ejecuta un \textbf{autómata multipatrón Aho--Corasick}~\cite{aho1975efficient} sobre las \emph{hojas de texto JSON decodificadas} en tiempo lineal $O(|y|)$ antes de reserializar:
+  \begin{itemize}[leftmargin=10pt, itemsep=1pt, topsep=2pt]
+    \item Secretos de alta entropía ($|v_{\text{raw}}| \ge 8$, como IBAN, tarjetas, claves API) se re-enmascaran en cualquier posición al identificador $t$.
+    \item Secretos cortos ($|v_{\text{raw}}| < 8$, como un PIN/CVV de 4 dígitos) exigen fronteras no alfanuméricas para no corromper marcas de tiempo, activando además \textbf{Redacción Automática de Diagnóstico} en \texttt{on\_error}.
+  \end{itemize}
+\end{enumerate}
+
+\begin{figure*}[t]
+\centering
+\scriptsize
+\renewcommand{\arraystretch}{1.6}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}c@{}}
+\toprule
+$\displaystyle
+\frac{
+  \sigma = \texttt{Call}(f, \mathbf{a}) \quad
+  \forall j:\, \ell_{\text{eff}}(a_j) = \ell_{\text{ctx}} \oplus \bigoplus_{t \in \text{Tok}(a_j)} \ell_{\text{tok}}(t) \preceq \ell_{f,j}^{\text{req}} \quad
+  \bigsqcup_{R_i \text{ activa}} d_i = \texttt{ALLOW} \quad
+  \delta \ge 0 \land \mathbf{r}.\texttt{comm} + \mathbf{r}.\texttt{infl} + \delta \le \mathbf{L}
+}{
+  \langle \ell_{\text{ctx}}, \mathbf{r}, \Vault_s \rangle \xrightarrow{\texttt{before\_call}(\sigma)} \langle \ell_{\text{ctx}}, \mathbf{r}[\texttt{infl} \mathrel{+}= \delta], \Vault_s, \texttt{Hydrate}(\mathbf{a}, \Vault_s) \rangle
+}
+$ \; \textsc{[E-Call-Allow]} \\[10pt]
+$\displaystyle
+\frac{
+  \sigma = \texttt{Call}(f, \mathbf{a}) \quad
+  \big(\exists j:\, \ell_{\text{eff}}(a_j) \not\preceq \ell_{f,j}^{\text{req}} \;\lor\; \bigsqcup_{R_i \text{ activa}} d_i = \texttt{DENY} \;\lor\; \delta < 0 \;\lor\; \mathbf{r}.\texttt{comm} + \mathbf{r}.\texttt{infl} + \delta > \mathbf{L}\big)
+}{
+  \langle \ell_{\text{ctx}}, \mathbf{r}, \Vault_s \rangle \xrightarrow{\texttt{before\_call}(\sigma)} \langle \ell_{\text{ctx}}, \mathbf{r}, \Vault_s, \texttt{DENY}(\text{PistaEstructurada}) \rangle
+}
+$ \; \textsc{[E-Call-Deny]} \\[10pt]
+$\displaystyle
+\frac{
+  \neg \text{isError}(y) \quad
+  (y_{\text{masked}}, \Vault_s') = \texttt{VaultMask}(y, \text{Spec}_f, \Vault_s) \quad
+  y_{\text{safe}} = \texttt{AhoCorasickScrub}(y_{\text{masked}}, \Vault_s') \quad
+  \ell_{\text{ctx}}' = \ell_{\text{ctx}} \oplus \ell_f^{\text{out}} \quad
+  H' = \text{ite}(\phi_{\text{hist}}(y), \{f\}, \emptyset)
+}{
+  \langle \ell_{\text{ctx}}, \mathbf{r}, \Vault_s \rangle \xrightarrow{\texttt{after\_call}(f, y, \delta)} \langle \ell_{\text{ctx}}', \mathbf{r}[\texttt{infl} \mathrel{-}= \delta, \texttt{comm} \mathrel{+}= \delta, \texttt{hist} \cup H'], \Vault_s', y_{\text{safe}} \rangle
+}
+$ \; \textsc{[E-Result-Commit]} \\
+\bottomrule
+\end{tabular}%
+}
+\caption{Semántica operacional de paso pequeño (\emph{small-step}) del Monitor de Referencia \LIMES{} en las fronteras \texttt{before\_call} y \texttt{after\_call}. Los indicadores \texttt{called\_before} ($H'$) solo se registran cuando $\neg\text{isError}(y)$ y se cumple la guarda opcional $\phi_{\text{hist}}(y)$, impidiendo que invocaciones MFA fallidas desbloqueen sumideros críticos.}
+\label{fig:semantics}
+\end{figure*}
+
+\subsection{Garantías Formales de Seguridad}
+
+\begin{theorem}[Confinamiento de Información Cero en Bóveda Simbólica]
+\label{thm:vault}
+Sea $V$ una variable aleatoria sobre secretos estructurados enmascarados en $\Vault_s$ mediante $\text{id} = \text{BLAKE3}(K_s, V)$ con token CSPRNG $t \in \mathcal{T}$, y supóngase activa la limpieza inversa Aho--Corasick sobre hojas JSON. Para todo LLM $\mathcal{A}$ computacionalmente acotado que observe la traza $H_k$ hasta el paso $k$, la información mutua de Shannon satisface $I(V; H_k \mid \text{PatrónIgualdad}(V)) = 0$, y ningún sumidero $g$ con habilitación $c_{g}^{\max} \not\sqsupseteq_C \ell_C(t)$ recibe jamás $V$ bajo \emph{ninguna} codificación (Base64, cifrado o paráfrasis).
+\end{theorem}
+
+\begin{proof}[Esquema de demostración]
+Por construcción de la Proyección Enmascarada, $V$ se extrae en $\mathcal{M}$ antes de emitir tokens hacia $\mathcal{A}$, sustituyéndose por un identificador aleatorio $t$ estadísticamente independiente del valor binario de $V$ (condicionado únicamente al patrón de igualdad dentro de la sesión $s$). Por la completitud del autómata de Aho--Corasick~\cite{aho1975efficient} aplicado sobre hojas JSON decodificadas, cualquier eco literal o escapado en respuestas posteriores se reescribe en $O(|y|)$ antes de incorporarse a $H_k$. Al ser el estado interno de $\mathcal{A}$ independiente de $V$, $\mathcal{A}$ es incapaz de calcular $\text{Base64}(V)$ o cualquier transformación $h(V)$; su única vía para referenciar $V$ es transmitir literalmente $t$, lo cual es bloqueado deterministamente por la Ecuación~\eqref{eq:sink_check} siempre que $\ell_C(t) \not\sqsubseteq_C c_g^{\max}$.
+\end{proof}
+
+\begin{theorem}[Inviolabilidad de la Tríada Letal bajo Doble Retículo]
+\label{thm:trifecta}
+En toda sesión gobernada por una política \LIMES{} donde: (1) toda fuente externa no confiable asigne $i^{\text{out}} = \texttt{UNTRUSTED}$, (2) toda fuente privada no enmascarada asigne $c^{\text{out}} \ge \texttt{PII}$, (3) todo sumidero externo exija $c^{\max} = \texttt{PUBLIC}$, y (4) todo sumidero destructivo o financiero exija $i^{\min} \ge \texttt{TRUSTED\_USER}$ (o escale a \texttt{REQUIRE\_APPROVAL}), ninguna secuencia o lote paralelo de llamadas puede exfiltrar autónomamente datos privados ni ejecutar mutaciones privilegiadas tras ingerir contenido no confiable.
+\end{theorem}
+
+\begin{proof}[Esquema de demostración]
+Por la Ecuación~\eqref{eq:ctx_update} y las propiedades algebraicas de $\oplus$ sobre $(\Lprod, \preceq)$, $c_{\text{ctx}}$ es monótonamente creciente en $\Lc$ e $i_{\text{ctx}}$ es monótonamente decreciente en $\Li$ dentro de cualquier marco de sesión no endosado. Tras leer datos privados abiertos, $c_{\text{ctx}} \ge_C \texttt{PII} \not\sqsubseteq_C \texttt{PUBLIC}$, invalidando la Condición~\eqref{eq:sink_check} en todo canal externo. Simétricamente, al recibirse contenido externo (confirmado síncronamente antes de entregar bytes a $\mathcal{A}$), $i_{\text{ctx}} = \texttt{UNTRUSTED} <_I \texttt{TRUSTED\_USER}$, bloqueando o exigiendo aprobación humana en todo sumidero crítico.
+\end{proof}
+
+\subsection{Marcos Jerárquicos Acotados contra el Bloqueo Permanente}
+Para evitar que sesiones prolongadas queden permanentemente restringidas tras leer un único documento externo, \LIMES{} soporta \textbf{Marcos Jerárquicos de Sesión} (\texttt{push\_frame} / \texttt{pop\_frame}) alineados con la delegación en subagentes efímeros: cuando un subagente aislado inspecciona contenido \texttt{UNTRUSTED} y destruye su contexto devolviendo únicamente un tipo enumerado validado por esquema (por ejemplo, $\texttt{categoria} \in \{\texttt{FACTURACION}, \texttt{SOPORTE}\}$, acotado a $\log_2 |\text{Enum}|$ bits), una compuerta explícita \texttt{endorse\_schema} permite desapilar el marco sin degradar el $i_{\text{ctx}}$ del agente padre, registrando la capacidad exacta del canal en la auditoría.

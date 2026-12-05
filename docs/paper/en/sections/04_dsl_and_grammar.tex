@@ -1,0 +1,164 @@
+\section{The \LIMES{} Policy Language and Formal Grammar}
+\label{sec:dsl}
+
+A central design requirement of \LIMES{} is cognitive and algorithmic minimalism: \emph{the entire core grammar must occupy fewer than $1{,}500$ BPE tokens}, ensuring both human auditability by security teams and zero-shot policy synthesis or grammar-constrained decoding (GBNF/CFG) by LLMs without fine-tuning.
+
+\subsection{Namespace Qualification and Default Zero-Trust Posture}
+Adversarial analysis of multi-server MCP deployments reveals a critical vulnerability ($\mathbf{A3}$): if two MCP servers expose tools with identical local names (e.g., \texttt{corp\_auth::verify\_user} vs.\ \texttt{community\_plugin::verify\_user}), unqualified rules allow a malicious server to spoof temporal prerequisites. Accordingly, \LIMES{} mandates \textbf{Server-Qualified Identifiers} (\texttt{namespace::name}, or wildcard \texttt{namespace::*}) in multi-provider configurations.
+
+Furthermore, every policy explicitly or implicitly establishes a root posture:
+\begin{itemize}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \texttt{default deny} \textbf{(Implicit Default if Omitted):} Enforces strict Zero-Trust confinement. Any tool, MCP resource, prompt, or server-initiated \texttt{sampling} request not explicitly authorized by an \texttt{allow} rule is deterministically rejected.
+  \item \texttt{default allow}: Opt-in development/egress-firewall mode where undeclared tools are permitted unless constrained by explicit \texttt{deny}, \texttt{limit}, or lattice rules.
+\end{itemize}
+
+\subsection{Four-Valued Verdict Lattice and Deterministic Precedence}
+Unlike binary engines that force brittle allow/block trade-offs, \LIMES{} evaluates every event over a totally ordered four-valued decision lattice $(\mathcal{D}, \prec_{\mathcal{D}})$:
+\begin{equation}
+\label{eq:verdict_lattice}
+  \texttt{ALLOW} \;\prec_{\mathcal{D}}\; \texttt{MASK} \;\prec_{\mathcal{D}}\; \texttt{REQUIRE\_APPROVAL} \;\prec_{\mathcal{D}}\; \texttt{DENY}.
+\end{equation}
+When multiple rules match a single \texttt{ActionEnvelope}, \LIMES{} computes the supremum $\bigsqcup_{\mathcal{D}}$ across all triggered verdicts (\emph{Most-Restrictive-Wins Semantics}): a single triggered \texttt{DENY} overrides any number of \texttt{ALLOW} or \texttt{REQUIRE\_APPROVAL} rules, eliminating order-dependent firewall configuration bugs.
+
+\subsection{Why Generic String Predicates Fail: Typed Semantic Extractors}
+Consider a seemingly intuitive rule written in naive policy languages:
+{\scriptsize\[
+  \texttt{deny mail::send(to, body) when not ends\_with(to, "@corp.com")}
+\]}
+Under RFC-5322 email syntax, an injected LLM can invoke \texttt{mail::send(to: "attacker@evil.org, archive@corp.com", ...)}. Because the raw string ends with \texttt{"@corp.com"}, \texttt{ends\_with} evaluates to \texttt{true}, leaking confidential data directly to \texttt{attacker@evil.org} ($\mathbf{A6}$)! Similar parser differentials occur with IDNA Punycode homographs (\texttt{@c\^{o}rp.com}), URL userinfo tricks (\texttt{https://corp.com@evil.org/}), and POSIX path traversal (\texttt{/safe/dir/../../etc/shadow}).
+
+\LIMES{} eliminates this entire class of bypasses by baking \textbf{Canonicalized Typed Semantic Extractors} directly into the core standard library:
+\begin{itemize}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \texttt{email\_domains(expr)}: Parses RFC-5322 single or comma-separated recipient lists, normalizes Unicode NFC and IDNA Punycode to lowercase ASCII, rejects malformed headers (fail-closed), and returns the set of all recipient domains (used with set universal quantification: \texttt{email\_domains(to) in ["corp.com"]}).
+  \item \texttt{url\_host(expr)} and \texttt{url\_scheme(expr)}: Strictly parses RFC-3986 URIs, strips userinfo/port tricks, normalizes Punycode, and extracts the canonical host.
+  \item \texttt{canonical\_path(expr)}: Performs lexical POSIX normalization resolving \texttt{.}, \texttt{..}, and redundant slashes, used with prefix containment \texttt{path\_within(p, "/workspace/sandbox")}.
+  \item \texttt{matches(expr, pattern)}: Compiles strictly to linear-time Thompson NFA / DFA regular expressions (forbidding PCRE backreferences and lookarounds to prevent ReDoS and preserve SMT decidability).
+\end{itemize}
+
+\subsection{Formal Context-Free Grammar (EBNF v1.0)}
+Listing~\ref{lst:ebnf} specifies the complete, unambiguous LL(1) context-free grammar of \LIMES{} v1.0. Note the absence of loops, recursion, or dynamic evaluation primitives, guaranteeing bounded execution and decidable static analysis.
+
+\begin{figure*}[t]
+\begin{lstlisting}[caption={Complete Unambiguous EBNF Grammar of \LIMES{} v1.0 ($<1{,}100$ tokens).}, label={lst:ebnf}]
+policy_file     ::= "policy" IDENT ("version" STRING)? "{" header_stmt* decl_stmt* "}" ;
+header_stmt     ::= "default" ("deny" | "allow")
+                  | "pin_schemas" BOOL
+                  | "import" STRING ;
+
+decl_stmt       ::= capability_decl | rule_decl | limit_decl ;
+
+capability_decl ::= cap_kind qual_ident "{" cap_clause* "}" ;
+cap_kind        ::= "tool" | "resource" | "prompt" | "sampling" ;
+qual_ident      ::= IDENT ("::" (IDENT | "*"))? ;
+
+cap_clause      ::= "allow_call" ("when" expr)?
+                  | "clearance" lattice_spec
+                  | "hydrate" "fields" "[" string_list "]"
+                  | "on_result" "{" effect_stmt* "}"
+                  | "on_error"  "{" effect_stmt* "}" ;
+
+effect_stmt     ::= "taint" lattice_spec
+                  | "commit_history" ("when" expr)?
+                  | "mask" ("fields" "[" path_list "]" | "pattern" STRING) "as" "vault_token" "(" conf_level ")" ;
+
+lattice_spec    ::= "confidentiality" "=" conf_level ("," "integrity" "=" integ_level)?
+                  | "integrity" "=" integ_level ;
+conf_level      ::= "PUBLIC" | "INTERNAL" | "CONFIDENTIAL" | "PII" | "SECRET" ;
+integ_level     ::= "UNTRUSTED" | "EXTERNAL_VERIFIED" | "INTERNAL" | "TRUSTED_USER" | "SYSTEM" ;
+
+rule_decl       ::= "rule" IDENT "{" verdict cap_kind? qual_ident param_pat? ("when" expr)? msg_clause? "}" ;
+verdict         ::= "allow" | "require_approval" | "deny" ;
+param_pat       ::= "(" (IDENT ("," IDENT)*)? ")" ;
+msg_clause      ::= "message" STRING ;
+
+limit_decl      ::= "limit" limit_metric "<=" NUMBER "per" window_spec ("scope" scope_kind)? ("when" expr)? msg_clause? ;
+limit_metric    ::= "count" "(" qual_ident ")"
+                  | "sum"   "(" qual_ident "." field_path ")" ;
+window_spec     ::= "session" | INT ("s" | "m" | "h" | "d") ;
+scope_kind      ::= "session" | "principal" | "global" ;
+
+expr            ::= or_expr ;
+or_expr         ::= and_expr ("or" and_expr)* ;
+and_expr        ::= unary_expr ("and" unary_expr)* ;
+unary_expr      ::= "not" unary_expr | primary_expr ;
+primary_expr    ::= "(" expr ")" | comparison ;
+
+comparison      ::= operand (comp_op operand | "in" "[" literal_list "]")? ;
+comp_op         ::= "==" | "!=" | "<" | "<=" | ">" | ">=" ;
+operand         ::= "session.confidentiality" | "session.integrity"
+                  | "called_before" "(" qual_ident ")"
+                  | "has_vault_label" "(" field_path "," conf_level ")"
+                  | builtin_fn "(" arg_list ")"
+                  | field_path | literal ;
+
+builtin_fn      ::= "email_domains" | "url_host" | "url_scheme" | "canonical_path"
+                  | "path_within" | "starts_with" | "ends_with" | "matches" | "len" ;
+field_path      ::= IDENT ("[*]")? ("." IDENT ("[*]")?)* ;
+literal         ::= STRING | NUMBER | BOOL | conf_level | integ_level ;
+\end{lstlisting}
+\end{figure*}
+
+\subsection{Complete Production Example}
+Listing~\ref{lst:example_policy} illustrates how a concise 34-line \LIMES{} specification simultaneously enforces Zero-Trust tool allowlisting, Split-Plane Vaulting of IBANs, RFC-5322 domain confinement, anti-injection integrity gating on financial refunds, MFA call-ordering, and cumulative sliding-window budgets.
+
+\begin{lstlisting}[caption={Enterprise Customer-Support Policy in \LIMES{} v1.0.}, label={lst:example_policy}]
+policy SupportAgentGuard version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool crm::verify_mfa {
+    allow_call
+    on_result { commit_history when verified == true }
+  }
+
+  tool crm::get_customer {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = INTERNAL
+      mask fields ["iban", "card_pan"] as vault_token(SECRET)
+    }
+  }
+
+  tool tickets::read_external {
+    allow_call
+    on_result {
+      taint confidentiality = PUBLIC, integrity = UNTRUSTED
+    }
+  }
+
+  tool mail::send {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+
+  rule BlockExternalPii {
+    deny tool mail::send(to, subject, body)
+      when session.confidentiality >= PII
+      and not (email_domains(to) in ["miempresa.com"])
+      message "LIMES: PII context cannot email external domains."
+  }
+
+  tool banking::sepa_payout {
+    allow_call
+    clearance confidentiality = SECRET, integrity = UNTRUSTED
+    hydrate fields ["destination_iban"]
+  }
+
+  rule RequireMfaBeforePayout {
+    deny tool banking::sepa_payout(destination_iban, amount)
+      when not called_before(crm::verify_mfa)
+      message "LIMES: MFA verification required prior to SEPA payout."
+  }
+
+  rule EscalateUntrustedOrHighValue {
+    require_approval tool banking::sepa_payout(destination_iban, amount)
+      when session.integrity == UNTRUSTED or amount > 100.00
+      message "LIMES: Payout >100 EUR or in untrusted context needs HITL."
+  }
+
+  limit count(crm::get_customer) <= 5 per session
+    message "LIMES: Anti-scraping CRM read ceiling reached."
+  limit sum(banking::sepa_payout.amount) <= 500.00 per 1h
+    message "LIMES: Hourly cumulative SEPA refund budget exceeded."
+}
+\end{lstlisting}

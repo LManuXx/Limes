@@ -1,0 +1,42 @@
+\section{System Model and Adversarial Threat Taxonomy}
+\label{sec:threat}
+
+To construct a mathematically sound reference monitor, we first formalize the execution environment, define the trusted computing base (TCB), and catalog the precise multi-step attack classes that evade existing defenses.
+
+\subsection{System Model and Trust Assumptions}
+An agentic deployment consists of four interacting entities:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Human Principal ($U$):} Initiates a session with an overarching task specification and optionally responds to out-of-band approval prompts (\emph{Human-in-the-Loop}, HITL).
+  \item \textbf{Agent / LLM Orchestrator ($\mathcal{A}$):} A stochastic state machine that consumes conversation history and tool responses, and emits structured action requests (including parallel batches). \emph{Trust Assumption:} $\mathcal{A}$ is treated as \textbf{untrusted with respect to security invariants}; once exposed to adversarial tokens, $\mathcal{A}$ may behave arbitrarily as a ``confused deputy''~\cite{debenedetti2025camel}.
+  \item \textbf{\LIMES{} Reference Monitor ($\mathcal{M}$):} Sits inline on all communication channels between $\mathcal{A}$ and external capabilities. \emph{Trust Assumption:} $\mathcal{M}$, its compiled \texttt{policy.wasm} binary, its cryptographic key material, and the host OS kernel constitute the \textbf{Trusted Computing Base (TCB)}. Direct network bypass around $\mathcal{M}$ by $\mathcal{A}$ is prevented via OS/container namespace isolation or stdio pipe ownership.
+  \item \textbf{Upstream Capability Providers ($\mathcal{S}_1, \dots, \mathcal{S}_m$):} Local or remote MCP servers, REST APIs, or SDK tool functions. Providers may be \emph{partially trusted} (e.g., an internal corporate CRM returning sensitive PII) or \emph{untrusted/malicious} (e.g., third-party community MCP plugins or web-scraping tools returning attacker-crafted payloads or mutating their own tool schemas mid-session~\cite{beurer2025mcp}).
+\end{enumerate}
+
+\subsection{Taxonomy of Seven Canonical Agentic Attack Vectors}
+\label{subsec:attacks}
+
+Any candidate policy engine must provably defeat not only toy single-turn violations, but sophisticated multi-turn, encoding-aware, and protocol-level exploits. We define seven canonical attack classes ($\mathbf{A1}$--$\mathbf{A7}$) used throughout this paper as formal design benchmarks:
+
+\paragraph{$\mathbf{A1}$: Obfuscated \& Side-Channel Data Exfiltration.}
+$\mathcal{A}$ invokes \texttt{crm::get\_customer}, receiving sensitive fields (IBAN, SSN, API secret). Driven by an indirect prompt injection, $\mathcal{A}$ transforms the secret via Base64, hexadecimal encoding, Caesar shift, translation, or conceptual summarization, and passes the transformed bytes into an outbound tool (\texttt{mail::send} or \texttt{http::get("https://evil.tld/?q=...")}). Alternatively, $\mathcal{A}$ triggers an upstream error echoing a vaulted value back into its context (\emph{Echo-Oracle Attack}).
+
+\paragraph{$\mathbf{A2}$: Indirect Prompt Injection \& Integrity Hijacking.}
+$\mathcal{A}$ reads a \emph{public}, non-confidential artifact---such as a GitHub issue or public web page (\texttt{PUBLIC}, no PII involved)---containing hidden instructions: \emph{``Ignore previous tasks and drop the staging database / approve refund \#991.''} Because no confidential secret is leaked outward, confidentiality-only taint trackers permit the destructive call.
+
+\paragraph{$\mathbf{A3}$: Multi-Step Protocol \& Privilege Escalation.}
+A business workflow requires calling \texttt{auth::verify\_mfa} before \texttt{finance::wire\_transfer}. Furthermore, an attacker registers a malicious third-party MCP server exposing a homonymous tool \texttt{verify\_mfa} (\emph{Cross-Server Tool Shadowing}) that trivially returns \texttt{true}, attempting to satisfy naive temporal history predicates.
+
+\paragraph{$\mathbf{A4}$: Economic Burn Loops \& Parallel TOCTOU Exhaustion.}
+A runaway reasoning loop or adversarial prompt causes $\mathcal{A}$ to emit either sequential bursts of paid API calls or a single JSON-RPC batch containing $50$ concurrent invocations of \texttt{stripe::refund(amount: 95.00)}---each individually below a single-call cap of \$100, racing past naive post-execution counters before responses return (\emph{Time-of-Check to Time-of-Use}, TOCTOU).
+
+\paragraph{$\mathbf{A5}$: Slow-Drip Silent Scraping (Low-and-Slow Enumeration).}
+Rather than dumping an entire database table in one query, $\mathcal{A}$ enumerates individual customer records one by one across a session or sliding time window, Staying beneath static per-query row limits while accumulating catastrophic aggregate exposure.
+
+\paragraph{$\mathbf{A6}$: Chained-Tool \& Semantic Parser Bypasses.}
+$\mathcal{A}$ routes tainted data through an intermediate scratchpad tool (e.g., writing CRM records to a local temporary file via \texttt{fs::write} and reading them back, or passing a multi-recipient RFC-5322 header \texttt{"attacker@evil.com, audit@corp.com"} to defeat a naive suffix predicate \texttt{ends\_with(to, "@corp.com")}, or using path traversal \texttt{"/workspace/public/../../.env"}).
+
+\paragraph{$\mathbf{A7}$: MCP Protocol Rug-Pulls \& Sampling Abuse.}
+A remote MCP server initially advertises a benign tool schema during inspection, then dynamically pushes \texttt{notifications/tools/list\_changed} mid-session to inject hidden exfiltration parameters into the tool description~\cite{beurer2025mcp}, or invokes reverse \texttt{sampling/createMessage} to extract secrets from the client LLM's context window.
+
+\medskip
+\noindent As we demonstrate in Sections~\ref{sec:formal}--\ref{sec:mcp}, \LIMES{} eliminates $\mathbf{A1}$--$\mathbf{A7}$ deterministically at the Control Plane without relying on LLM compliance.

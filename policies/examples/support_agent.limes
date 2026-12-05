@@ -1,0 +1,68 @@
+// ============================================================================
+// LIMES Reference Policy: Enterprise Customer Support Agent Guard (v1.0)
+// Protects against A1-A7 attacks (PII exfiltration, Indirect Prompt Injection,
+// MFA bypass, parallel refund TOCTOU, CRM scraping, and MCP schema drift).
+// ============================================================================
+
+policy SupportAgentGuard version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool crm::verify_mfa {
+    allow_call
+    on_result {
+      commit_history when verified == true
+    }
+  }
+
+  tool crm::get_customer {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = INTERNAL
+      mask fields ["iban", "cards[*].pan"] as vault_token(SECRET)
+    }
+  }
+
+  tool tickets::read_external {
+    allow_call
+    on_result {
+      taint confidentiality = PUBLIC, integrity = UNTRUSTED
+    }
+  }
+
+  tool mail::send {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+
+  rule BlockExternalPii {
+    deny tool mail::send(to, subject, body)
+      when session.confidentiality >= PII
+      and not (email_domains(to) in ["miempresa.com"])
+      message "LIMES: Contexto PII no puede enviar correo a dominios externos."
+  }
+
+  tool banking::sepa_payout {
+    allow_call
+    clearance confidentiality = SECRET, integrity = UNTRUSTED
+    hydrate fields ["destination_iban"]
+  }
+
+  rule RequireMfaBeforePayout {
+    deny tool banking::sepa_payout(destination_iban, amount)
+      when not called_before(crm::verify_mfa)
+      message "LIMES: Debe verificar MFA exitosamente antes de emitir un pago SEPA."
+  }
+
+  rule EscalateUntrustedOrHighValue {
+    require_approval tool banking::sepa_payout(destination_iban, amount)
+      when session.integrity == UNTRUSTED or amount > 100.00
+      message "LIMES: Pago >100 EUR o en contexto no confiable requiere aprobacion humana."
+  }
+
+  limit count(crm::get_customer) <= 5 per session
+    message "LIMES: Limite anti-scraping de lecturas al CRM alcanzado."
+
+  limit sum(banking::sepa_payout.amount) <= 500.00 per 1h scope principal
+    message "LIMES: Presupuesto acumulado horario de pagos SEPA superado."
+}

@@ -1,0 +1,57 @@
+\section{Compilación a Autómatas Finitos Extendidos y WebAssembly}
+\label{sec:wasm}
+
+Traducir políticas declarativas con estado a un monitor capaz de evaluar miles de sesiones concurrentes en microsegundos exige diseñar cuidadosamente el modelo de autómata y el aislamiento de memoria.
+
+\subsection{Por Qué Explotan los DFAs Puros: Autómatas Finitos Extendidos (EFA)}
+Un compilador ingenuo podría intentar aplanar predicados de historial (\texttt{called\_before}), etiquetas del retículo ($\Lprod$), contadores ($\le K$) y acumuladores monetarios ($\sum \text{importe} \le B$ en céntimos) en un Autómata Finito Determinista clásico (DFA) $(Q_{\text{DFA}}, \Sigma, \delta)$.
+
+\begin{proposition}[Explosión del Espacio de Estados en DFAs Puros]
+\label{prop:dfa_explosion}
+Dada una política con $m$ predicados históricos booleanos, $p$ contadores acotados por $K_1, \dots, K_p$, $q$ acumuladores de coma fija acotados por $B_1, \dots, B_q$ y un retículo $\Lprod$, cualquier DFA clásico equivalente requiere al menos:
+\[
+  |Q_{\text{DFA}}| \;\ge\; |\Lc| \cdot |\Li| \cdot 2^m \cdot \prod_{u=1}^{p} (K_u + 1) \cdot \prod_{v=1}^{q} (B_v + 1)
+\]
+estados distintos. Una política modesta ($m=6$, dos contadores $K=100$ y un presupuesto de $500{,}00\,\text{EUR}$ en céntimos $B=50{,}000$) supera $8.1 \times 10^{11}$ estados, haciendo inviable materializar tablas estáticas.
+\end{proposition}
+
+Para garantizar transiciones en $O(1)$ por regla \emph{sin} explosión combinatoria, \texttt{limes compile} compila hacia un \textbf{Autómata Finito Extendido (EFA)} determinista (autómata con registros):
+\[
+  \mathcal{E} = \big(Q_{\text{ctrl}},\, \mathcal{R},\, \Sigma_{\text{env}},\, \Delta,\, q_0,\, \mathbf{r}_0\big),
+\]
+donde $Q_{\text{ctrl}}$ es un grafo reducido de fases lógicas, $\mathbf{r} \in \mathcal{R}$ es un banco fijo de registros tipados en memoria lineal WASM, $\Sigma_{\text{env}}$ es el alfabeto canónico \texttt{ActionEnvelope}, y cada transición evalúa una guarda libre de cuantificadores $G(\mathbf{r}, \sigma)$ aplicando la actualización $\mathbf{r}' \leftarrow U(\mathbf{r}, \sigma)$.
+
+\subsection{Disposición Compacta en Memoria (\texorpdfstring{$<4\,\text{KB}$}{<4 KB} por Sesión)}
+Dentro de cada módulo \texttt{policy.wasm}, el estado mutable completo $\Session_s$ de una sesión ocupa una estructura contigua alineada en caché (típicamente entre $512$ y $3{,}584$ bytes):
+\begin{itemize}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \texttt{conf\_bits: u32}, \texttt{integ\_bits: u32}: Etiqueta ambiental actual $\ell_{\text{ctx}} \in \Lprod$ (actualizable en una instrucción a nivel de bits).
+  \item \texttt{history\_bitmap: u64}: Mapa de bits de hasta $64$ prerrequisitos \texttt{called\_before(ns::tool)}.
+  \item \texttt{committed\_counts: [u32; P]} e \texttt{inflight\_counts: [u32; P]}: Contadores confirmados y en vuelo.
+  \item \texttt{committed\_sums: [i64; Q]} e \texttt{inflight\_sums: [i64; Q]}: Acumuladores enteros en coma fija (escala $10^{-4}$ para erradicar desviaciones de redondeo IEEE-754 entre arquitecturas).
+  \item \texttt{ring\_buffers: [WindowRing; W]}: Búferes circulares acotados con tuplas \texttt{(timestamp\_ms: u64, delta: i64)} para ventanas deslizantes (\texttt{per 1h}), purgados usando el reloj monótono inyectado por el anfitrión.
+\end{itemize}
+
+Con menos de $4\,\text{KB}$ por sesión, un único nodo proxy con $1\,\text{GB}$ de RAM aloja más de $250{,}000$ sesiones activas simultáneas sin pausas de recolección de basura.
+
+\subsection{Eliminación de Carreras TOCTOU mediante Reserva No Negativa en Dos Fases}
+\label{subsec:toctou}
+Los LLMs modernos emiten habitualmente lotes paralelos $[call_1, \dots, call_b]$ en un mismo turno ($\mathbf{A4}$). Si los presupuestos se actualizaran solo en \texttt{after\_call}, todas las peticiones concurrentes leerían el mismo contador antiguo, eludiendo la cláusula \texttt{limit}.
+
+\LIMES{} impone \textbf{Serialización por Actor de Escritor Único por Sesión} junto con \textbf{Reserva Presupuestaria No Negativa en Dos Fases}:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Extracción Verificada No Negativa y Suma sobre Arrays:} Para \texttt{sum(ns::tool.items[*].amount)}, el anfitrión acumula todos los elementos usando aritmética entera verificada de 64 bits ($10^{-4}$). Si cualquier sumando es negativo ($\delta_i < 0$), \texttt{NaN}, nulo o desborda \texttt{i64}, \LIMES{} aborta inmediatamente con \texttt{DENY (InvalidBudgetDelta)}, impidiendo ataques de \emph{Reinicio por Importe Negativo} (\texttt{amount: -10000}).
+  \item \textbf{Fase 1 (Reserva en \texttt{before\_call}):} Los sobres entrantes de la sesión $s$ se drenan secuencialmente en una cola FIFO sin bloqueos compartidos. Para un incremento $\delta \ge 0$ frente al tope $L$, el EFA verifica:
+  \[
+    \texttt{committed} + \texttt{inflight} + \delta \le L.
+  \]
+  Si se cumple (junto con el resto de guardas), reserva $\texttt{inflight} \leftarrow \texttt{inflight} + \delta$ antes de evaluar el siguiente elemento del lote; en caso contrario, devuelve \texttt{DENY}.
+  \item \textbf{Fase 2 (Confirmación en \texttt{after\_call} y Alcances Persistentes WAL):} Al retornar la herramienta, $\texttt{inflight} \leftarrow \texttt{inflight} - \delta$ y $\texttt{committed} \leftarrow \texttt{committed} + \delta$. Los límites temporales con \texttt{scope principal} se respaldan en un registro de escritura anticipada (WAL) en memoria mapeada indexado por \texttt{PrincipalId}, neutralizando ataques \emph{Sybil} por reconexión de sesiones. La Ecuación~\eqref{eq:ctx_update} actualiza $\ell_{\text{ctx}}$ \emph{síncronamente antes de volcar los bytes JSON-RPC al socket del cliente}.
+\end{enumerate}
+
+\subsection{¿Por Qué WebAssembly? Portabilidad Universal y Seguridad por Combustible}
+Compilar \texttt{.limes} a \textbf{WebAssembly puro sin importaciones (\texttt{wasm32-unknown-unknown})}~\cite{haas2017bringing} aporta tres ventajas estratégicas frente a un evaluador acoplado:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Determinismo Hermético:} El binario \texttt{policy.wasm} no importa llamadas al sistema WASI (sin reloj, red, disco ni entropía), comportándose como una función matemática pura $(\Session_s, \text{ActionEnvelope}) \mapsto (\Session_s', \text{Veredicto})$ reproducible bit a bit en auditorías forenses.
+  \item \textbf{Tiempo de Ejecución Peor Caso Acotado (\emph{Fuel Metering}):} El anfitrión (\texttt{wasmtime}) asigna un presupuesto estricto de instrucciones WASM (por defecto $500{,}000$ instrucciones, $\approx 120\,\mu\text{s}$) y memoria lineal acotada ($2\,\text{MB}$). Cualquier agotamiento deriva de forma segura en \textbf{\texttt{DENY} (\emph{Fail-Closed})}.
+  \item \textbf{Compilar una Vez, Gobernar en Cualquier Entorno:} El mismo artefacto firmado \texttt{policy.wasm} se ejecuta sin cambios en: (a) el CLI \texttt{limes proxy} para MCP, (b) mallas Envoy / Istio vía Proxy-Wasm, (c) trabajadores Edge/Cloudflare, y (d) SDKs embebidos (\texttt{limes-py}, \texttt{limes-ts}, \texttt{limes-go}).
+\end{enumerate}

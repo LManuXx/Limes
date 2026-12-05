@@ -1,0 +1,18 @@
+[package]
+name = "limes-types"
+description = "Core mathematical primitives for LIMES: Dual Lattice (C x I), FixedI64 (10^-4), Verdict lattice, and ActionEnvelope."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

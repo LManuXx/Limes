@@ -1,0 +1,138 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+% --- Codificación, Fuentes y Microtipografía ---
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+
+% --- Geometría de Página (Estilo Preprint USENIX / arXiv Doble Columna) ---
+\usepackage[margin=0.78in, top=0.85in, bottom=0.9in, columnsep=0.28in]{geometry}
+
+% --- Matemáticas y Teoremas ---
+\usepackage{amsmath,amssymb,amsfonts,amsthm,mathtools}
+
+% --- Tablas, Listas, Gráficos y Diagramas ---
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc,backgrounds}
+
+% --- Listados de Código y Gramática ---
+\usepackage{listings}
+
+% --- Hipervínculos ---
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=green!45!black,urlcolor=blue!70!black]{hyperref}
+
+% --- Localización Académica al Español (sin activar caracteres de TikZ) ---
+\renewcommand{\abstractname}{Resumen}
+\renewcommand{\refname}{Referencias}
+\renewcommand{\figurename}{Figura}
+\renewcommand{\tablename}{Tabla}
+\renewcommand{\lstlistingname}{Listado}
+\renewcommand{\proofname}{Demostración}
+
+% --- Espaciado de Secciones ---
+\usepackage{titlesec}
+\titlespacing*{\section}{0pt}{2.2ex plus 0.6ex minus 0.2ex}{1.0ex plus 0.2ex}
+\titlespacing*{\subsection}{0pt}{1.6ex plus 0.4ex minus 0.2ex}{0.7ex plus 0.2ex}
+\titlespacing*{\subsubsection}{0pt}{1.2ex plus 0.3ex minus 0.1ex}{0.5ex plus 0.1ex}
+
+% --- Entornos Formales ---
+\theoremstyle{definition}
+\newtheorem{definition}{Definición}[section]
+\newtheorem{example}{Ejemplo}[section]
+\newtheorem{property}{Propiedad}[section]
+
+\theoremstyle{plain}
+\newtheorem{theorem}{Teorema}[section]
+\newtheorem{lemma}[theorem]{Lema}
+\newtheorem{proposition}[theorem]{Proposición}
+\newtheorem{corollary}[theorem]{Corolario}
+
+\theoremstyle{remark}
+\newtheorem{remark}{Observación}[section]
+
+% --- Colores y Configuración de Listings ---
+\definecolor{codebg}{RGB}{248,249,251}
+\definecolor{codeframe}{RGB}{215,220,228}
+\definecolor{kwcolor}{RGB}{0,72,153}
+\definecolor{typecolor}{RGB}{128,0,96}
+\definecolor{strcolor}{RGB}{20,110,50}
+\definecolor{cmtcolor}{RGB}{105,112,120}
+
+\lstdefinelanguage{Limes}{
+  keywords=[1]{policy,version,default,allow,deny,require_approval,mask,tool,resource,prompt,sampling,on_call,on_result,on_error,rule,when,and,or,not,in,limit,per,scope,sum,count,message,as,fields,hydrate},
+  keywords=[2]{PUBLIC,INTERNAL,CONFIDENTIAL,PII,SECRET,UNTRUSTED,EXTERNAL_VERIFIED,TRUSTED_USER,SYSTEM,session,principal,global,confidentiality,integrity,vault_token,called_before,email_domains,url_host,canonical_path,ends_with,starts_with,matches},
+  sensitive=true,
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]"
+}
+
+\lstset{
+  language=Limes,
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeframe},
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=[1]\bfseries\color{kwcolor},
+  keywordstyle=[2]\color{typecolor},
+  commentstyle=\itshape\color{cmtcolor},
+  stringstyle=\color{strcolor},
+  breaklines=true,
+  breakatwhitespace=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  literate={á}{{\'a}}1 {é}{{\'e}}1 {í}{{\'\i}}1 {ó}{{\'o}}1 {ú}{{\'u}}1 {ñ}{{\~n}}1 {€}{{EUR}}3,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=6pt,
+  belowskip=6pt
+}
+
+% --- Macros Personalizadas ---
+\newcommand{\LIMES}{\textsc{Limes}}
+\newcommand{\Lc}{\mathcal{L}_C}
+\newcommand{\Li}{\mathcal{L}_I}
+\newcommand{\Lprod}{\mathcal{L}_{CI}}
+\newcommand{\Vault}{\mathcal{V}}
+\newcommand{\Session}{\Sigma}
+
+% --- Título y Autoría ---
+\title{\Large \textbf{\LIMES{}: Aplicación Determinista de Políticas con Estado y Control de Flujo de Información de Plano Dividido para Agentes Autónomos de IA}}
+
+\author{
+  \textbf{Manuel Neto Romero}\\
+  \small Proyecto de Investigación \LIMES{}\\
+  \small Especificación Formal de Arquitectura Open-Core y Preprint Científico (v1.0)\\
+  \small Licencia: Apache-2.0 (\texttt{limes-core})
+}
+
+\date{Diciembre de 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Los agentes autónomos de inteligencia artificial interactúan de forma creciente con bases de datos en producción, infraestructura en la nube, pasarelas financieras y canales de comunicación externa mediante protocolos estandarizados de herramientas como el \emph{Model Context Protocol} (MCP). Sin embargo, asegurar la ejecución agéntica se enfrenta a una incompatibilidad arquitectónica fundamental. Los motores de autorización tradicionales ---incluyendo OAuth, IAM, Open Policy Agent (OPA) y AWS Cedar--- carecen de estado (\emph{stateless}): evalúan cada invocación de herramienta de forma aislada, permaneciendo ciegos ante trayectorias de ataque multipaso, flujos de información entre herramientas y consumo acumulado de recursos. En el extremo opuesto, los \emph{guardrails} basados en modelos de lenguaje secundarios son lentos, costosos, probabilísticos y vulnerables a las mismas inyecciones indirectas de \emph{prompts} que intentan mitigar, resultando inválidos como garantías de cumplimiento normativo (como el Reglamento Europeo de IA / EU AI Act).
+
+Presentamos \textbf{\LIMES{}} (\emph{Deterministic Boundaries for Autonomous Agents}), un lenguaje específico de dominio (DSL) declarativo, verificador estático formal y monitor de referencia en WebAssembly (WASM) que separa estrictamente el \emph{Plano de Datos} probabilístico (el LLM) de un \emph{Plano de Control} determinista con latencia inferior al milisegundo. \LIMES{} introduce tres contribuciones científicas y de sistemas: (1) \textbf{Control de Flujo de Información (IFC) de Plano Dividido sobre Doble Retículo}, que combina un retículo producto ambiental de Confidencialidad $\times$ Integridad con \textbf{Bóveda Simbólica en el Proxy (\emph{Symbolic Proxy Vaulting})} ---garantizando información mutua de Shannon nula entre secretos estructurados y el contexto del LLM, junto con limpieza inversa Aho--Corasick en tiempo lineal frente a oráculos de eco---; (2) compilación de restricciones temporales, relacionales y presupuestarias a \textbf{Autómatas Finitos Extendidos (EFA)} ejecutados en entornos WASM con medición de combustible (\emph{fuel}) en menos de $250\,\mu\text{s}$ sin explosión exponencial de estados; y (3) \textbf{verificación estática decidible} (\texttt{limes verify}) mediante reducción a aritmética lineal y lenguajes regulares libres de cuantificadores (\texttt{QF\_SLIA}), sintetizando trazas concretas de ataque en tiempo de compilación. Demostramos teoremas formales de no interferencia, terminación y concurrencia libre de condiciones de carrera (TOCTOU), neutralizando siete clases de ataques reales sobre MCP y SDKs sin modificar el código interno del agente.
+\end{abstract}
+
+\input{sections/01_introduccion}
+\input{sections/02_modelo_amenazas}
+\input{sections/03_modelo_formal}
+\input{sections/04_dsl_y_gramatica}
+\input{sections/05_compilador_y_wasm}
+\input{sections/06_verificacion_estatica}
+\input{sections/07_protocolo_mcp_y_auditoria}
+\input{sections/08_evaluacion_y_trabajo_relacionado}
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

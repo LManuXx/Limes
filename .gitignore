@@ -1,0 +1,31 @@
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+
+# Fuzzing & benchmark local outputs
+/tests/fuzz/corpus/
+/tests/fuzz/artifacts/
+
+# LaTeX auxiliary files (keep compiled PDFs tracked in docs/paper/)
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.toc
+*.xdv
+
+# OS & Editor files
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+
+# Ephemeral runtime files
+*.wal
+*.shm
+.limes-runtime/

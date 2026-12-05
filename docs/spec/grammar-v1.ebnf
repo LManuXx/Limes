@@ -1,0 +1,97 @@
+(* ========================================================================== *)
+(* LIMES Formal Policy Language — Canonical EBNF Grammar Specification v1.0   *)
+(* Author: Manuel Neto Romero                                                 *)
+(* License: Apache-2.0                                                        *)
+(* Guarantees: Unambiguous LL(1), Loop-Free, Decidable Regular-Linear Guards  *)
+(* ========================================================================== *)
+
+policy_file     ::= "policy" IDENT ("version" STRING)? "{" header_stmt* decl_stmt* "}" ;
+
+header_stmt     ::= "default" ("deny" | "allow")
+                  | "pin_schemas" BOOL
+                  | "import" STRING ;
+
+decl_stmt       ::= capability_decl
+                  | rule_decl
+                  | limit_decl ;
+
+(* --- 1. Capability Declarations (Tools, Resources, Prompts, Sampling) --- *)
+capability_decl ::= cap_kind qual_ident "{" cap_clause* "}" ;
+cap_kind        ::= "tool" | "resource" | "prompt" | "sampling" ;
+qual_ident      ::= IDENT ("::" (IDENT | "*"))? ;
+
+cap_clause      ::= "allow_call" ("when" expr)?
+                  | "clearance" lattice_spec
+                  | "hydrate" "fields" "[" string_list "]"
+                  | "on_result" "{" effect_stmt* "}"
+                  | "on_error"  "{" effect_stmt* "}" ;
+
+effect_stmt     ::= "taint" lattice_spec
+                  | "commit_history" ("when" expr)?
+                  | "mask" mask_selector "as" "vault_token" "(" conf_level ")" ;
+
+mask_selector   ::= "fields" "[" path_list "]"
+                  | "pattern" STRING ;
+
+(* --- 2. Dual Product Lattice Specification (Confidentiality x Integrity) --- *)
+lattice_spec    ::= "confidentiality" "=" conf_level ("," "integrity" "=" integ_level)?
+                  | "integrity" "=" integ_level ;
+
+conf_level      ::= "PUBLIC" | "INTERNAL" | "CONFIDENTIAL" | "PII" | "SECRET" ;
+integ_level     ::= "UNTRUSTED" | "EXTERNAL_VERIFIED" | "INTERNAL" | "TRUSTED_USER" | "SYSTEM" ;
+
+(* --- 3. Conditional Stateful Rules --- *)
+rule_decl       ::= "rule" IDENT "{" verdict cap_kind? qual_ident param_pat? ("when" expr)? msg_clause? "}" ;
+verdict         ::= "allow" | "require_approval" | "deny" ;
+param_pat       ::= "(" (IDENT ("," IDENT)*)? ")" ;
+msg_clause      ::= "message" STRING ;
+
+(* --- 4. Two-Phase Stateful Budgets & Sliding Windows --- *)
+limit_decl      ::= "limit" limit_metric "<=" NUMBER "per" window_spec ("scope" scope_kind)? ("when" expr)? msg_clause? ;
+limit_metric    ::= "count" "(" qual_ident ")"
+                  | "sum"   "(" qual_ident "." field_path ")" ;
+window_spec     ::= "session" | INT ("s" | "m" | "h" | "d") ;
+scope_kind      ::= "session" | "principal" | "global" ;
+
+(* --- 5. Total Loop-Free Guard Expressions --- *)
+expr            ::= or_expr ;
+or_expr         ::= and_expr ("or" and_expr)* ;
+and_expr        ::= unary_expr ("and" unary_expr)* ;
+unary_expr      ::= "not" unary_expr | primary_expr ;
+primary_expr    ::= "(" expr ")" | comparison ;
+
+comparison      ::= operand (comp_op operand | "in" "[" literal_list "]")? ;
+comp_op         ::= "==" | "!=" | "<" | "<=" | ">" | ">=" ;
+
+operand         ::= "session.confidentiality"
+                  | "session.integrity"
+                  | "called_before" "(" qual_ident ")"
+                  | "has_vault_label" "(" field_path "," conf_level ")"
+                  | builtin_fn "(" arg_list? ")"
+                  | field_path
+                  | literal ;
+
+builtin_fn      ::= "email_domains"
+                  | "url_host"
+                  | "url_scheme"
+                  | "canonical_path"
+                  | "path_within"
+                  | "starts_with"
+                  | "ends_with"
+                  | "matches"
+                  | "len" ;
+
+field_path      ::= IDENT ("[*]")? ("." IDENT ("[*]")?)* ;
+path_list       ::= field_path ("," field_path)* ;
+string_list     ::= STRING ("," STRING)* ;
+literal_list    ::= literal ("," literal)* ;
+arg_list        ::= expr ("," expr)* ;
+
+literal         ::= STRING | NUMBER | BOOL | conf_level | integ_level ;
+
+(* --- Lexical Terminals --- *)
+IDENT           ::= [A-Za-z_][A-Za-z0-9_-]* ;
+INT             ::= [0-9]+ ;
+NUMBER          ::= "-"? [0-9]+ ("." [0-9]{1,4})? ;
+BOOL            ::= "true" | "false" ;
+STRING          ::= '"' ( [^"\\\n\r] | '\\' ["\\nrt] )* '"' ;

@@ -1,0 +1,91 @@
+\section{Introducción}
+\label{sec:intro}
+
+La evolución de los Grandes Modelos de Lenguaje (LLMs) desde interfaces conversacionales pasivas hacia agentes autónomos con capacidad de acción constituye un cambio de paradigma en la ingeniería de sistemas distribuidos. En lugar de limitarse a emitir texto para consumo humano, los agentes contemporáneos operan en bucles cerrados de \emph{percepción--razonamiento--acción}: consultan sistemas corporativos de gestión de clientes (CRM), inspeccionan recursos web externos, modifican infraestructura en la nube, ejecutan transacciones económicas y envían correo electrónico. Los protocolos estandarizados de conexión a herramientas ---especialmente el \emph{Model Context Protocol} (MCP)~\cite{mcp2025spec} junto con los SDKs nativos de agentes--- han acelerado esta adopción al exponer capacidades heterogéneas bajo interfaces JSON-RPC uniformes.
+
+No obstante, esta componibilidad introduce una crisis estructural de seguridad. En la ingeniería de software clásica, el flujo de control y el flujo de datos vienen fijados por código fuente escrito por desarrolladores confiables, mientras que las entradas externas no confiables quedan confinadas en búferes tipados (por ejemplo, consultas SQL parametrizadas). En un agente gobernado por un LLM, en cambio, \emph{las instrucciones del sistema, la intención del usuario, los registros privados de la empresa y el contenido externo no confiable se concatenan en una única secuencia indiferenciada de tokens}. Al carecer la arquitectura \emph{transformer} de una frontera física o de tipos entre ``instrucción'' y ``dato'', cualquier documento externo leído por el agente puede incrustar órdenes maliciosas ---un ataque de \emph{Inyección Indirecta de Prompts}~\cite{greshake2023not,debenedetti2024agentdojo}--- capaz de secuestrar las llamadas posteriores a herramientas legítimas.
+
+\subsection{La Tríada Letal y el Fracaso de los Enfoques Actuales}
+Tal como formuló Willison~\cite{willison2025lethal}, un agente autónomo se vuelve sistemáticamente explotable en cuanto reúne simultáneamente tres capacidades en una misma sesión ---la denominada \emph{Tríada Letal} (\emph{Lethal Trifecta}):
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Acceso a Datos Privados:} Lectura de activos confidenciales (datos personales PII, código fuente, credenciales, registros financieros).
+  \item \textbf{Exposición a Contenido No Confiable:} Ingesta de entradas controladas por terceros (tickets de soporte entrantes, \emph{issues} públicos en GitHub, páginas web, correos externos).
+  \item \textbf{Comunicación Externa o Mutación de Estado:} Invocación de sumideros (\emph{sinks}) capaces de transmitir información al exterior o alterar estado privilegiado (webhooks HTTP, envío de correo, borrado en bases de datos, reembolsos bancarios).
+\end{enumerate}
+
+Los mecanismos actuales de seguridad empresarial fracasan al intentar romper esta tríada por dos razones simétricas:
+
+\paragraph{1. Los Motores de Autorización Sin Estado Ignoran las Trayectorias.}
+Sistemas consolidados como OAuth 2.0, IAM en la nube, Open Policy Agent (OPA/Rego) o AWS Cedar~\cite{cutler2024cedar} evalúan predicados aislados $\text{Allow}(\text{sujeto}, \text{acción}, \text{recurso}, \text{contexto})$. Sin embargo, en un flujo agéntico cada llamada individual es legítima por separado: un agente de soporte \emph{debe} tener permiso para invocar \texttt{crm::get\_customer} y \emph{debe} tener permiso para invocar \texttt{mail::send}. La vulnerabilidad emerge exclusivamente de la \emph{composición causal y temporal} entre turnos: leer datos privados tras procesar un ticket externo malicioso y redirigir dichos datos hacia un destinatario externo. Los motores \emph{stateless} no modelan linaje dinámico de datos ni presupuestos acumulados por sesión.
+
+\paragraph{2. Los Guardrails Probabilísticos Incumplen el Modelo de Monitor de Referencia.}
+Como paliativo, la industria ha desplegado clasificadores neuronales secundarios (\emph{LLM-as-a-judge}). Evaluados frente a los tres axiomas clásicos del \emph{Monitor de Referencia} de Anderson (1972) ---ser \emph{inviolable}, \emph{ineludible} y \emph{suficientemente pequeño para admitir verificación completa}---, los guardrails basados en LLMs fallan en todas las dimensiones:
+\begin{itemize}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{No determinismo y evasión:} Son vulnerables a ofuscación multilingüe, codificación en Base64/hexadecimal y fragmentación de carga útil a lo largo de varios turnos.
+  \item \textbf{Penalización de latencia y coste:} Invocar un modelo secundario en cada llamada añade entre $150$ y $1{,}500\,\text{ms}$ de latencia y multiplica el gasto operativo en inferencia.
+  \item \textbf{Invalidez ante auditorías regulatorias:} Normativas como el Reglamento Europeo de IA (EU AI Act), SOC2 o PCI-DSS exigen garantías reproducibles y verificables sobre invariantes de seguridad, no puntuaciones estadísticas de confianza.
+\end{itemize}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+    font=\scriptsize\sffamily,
+    node distance=0.8cm and 1.1cm,
+    box/.style={draw=black!75, rounded corners=3pt, thick, align=center, minimum height=0.95cm, inner sep=5pt},
+    plane/.style={draw=black!40, dashed, rounded corners=5pt, inner sep=8pt},
+    arr/.style={-{Stealth[length=2.2mm,width=1.6mm]}, thick}
+]
+  \node[box, fill=orange!10, minimum width=2.7cm] (agent) {\textbf{Agente IA / LLM}\\(Plano de Datos Probabilístico)\\Claude, Cursor, SDKs};
+
+  \node[box, fill=blue!8, right=1.4cm of agent, minimum width=2.8cm] (intercept) {\textbf{Normalizador Protocolo}\\JSON-RPC 2.0 / SDK\\\texttt{ActionEnvelope} Canónico};
+
+  \node[box, fill=cyan!10, right=0.9cm of intercept, minimum width=3.3cm] (wasm) {\textbf{Runtime WASM (EFA)}\\$\bullet$ Doble Retículo $(\Lc \times \Li)$\\$\bullet$ Presupuestos en 2 Fases\\$\bullet$ Medición Fuel ($<250\,\mu\text{s}$)};
+
+  \node[box, fill=purple!10, below=0.65cm of wasm, minimum width=3.3cm] (vault) {\textbf{Bóveda Simbólica Proxy}\\$\bullet$ Capacidades Efímeras\\$\bullet$ Hidratación en Sumidero\\$\bullet$ Filtro Aho--Corasick};
+
+  \node[box, fill=green!10, below=0.65cm of intercept, minimum width=2.8cm] (audit) {\textbf{Auditoría Criptográfica}\\Cadena Hash BLAKE3\\+ Firmas Ed25519};
+
+  \node[box, fill=gray!12, right=1.3cm of wasm, minimum width=2.6cm] (tools) {\textbf{Herramientas Reales}\\Servidores MCP, BDs,\\APIs REST, Cloud};
+
+  \node[box, fill=yellow!14, above=0.65cm of wasm, minimum width=3.3cm] (compiler) {\textbf{Toolchain Estático}\\$\texttt{.limes} \xrightarrow{\text{Z3 SMT}} \texttt{policy.wasm}$\\(\texttt{limes verify \& compile})};
+
+  \begin{scope}[on background layer]
+    \node[plane, fill=gray!4, fit=(intercept)(wasm)(vault)(audit), label={[font=\scriptsize\bfseries\sffamily, text=blue!60!black]above:PLANO DE CONTROL DETERMINISTA LIMES (Monitor de Referencia Fail-Closed)}] (limesbox) {};
+  \end{scope}
+
+  \draw[arr] ([yshift=4pt]agent.east) -- node[above] {\texttt{tools/call}} ([yshift=4pt]intercept.west);
+  \draw[arr] ([yshift=-4pt]intercept.west) -- node[below] {Resultado / Violación} ([yshift=-4pt]agent.east);
+
+  \draw[arr] ([yshift=4pt]intercept.east) -- node[above] {Evaluar} ([yshift=4pt]wasm.west);
+  \draw[arr] ([yshift=-4pt]wasm.west) -- node[below] {Veredicto $\in \mathcal{D}$} ([yshift=-4pt]intercept.east);
+
+  \draw[arr, <->] (wasm.south) -- node[right] {Tokens} (vault.north);
+  \draw[arr] (intercept.south) -- node[left] {Registro} (audit.north);
+  \draw[arr, dashed] (compiler.south) -- node[right] {Artefacto Firmado} (wasm.north);
+
+  \draw[arr] ([yshift=4pt]wasm.east) -- node[above] {Llamada Hidratada} ([yshift=4pt]tools.west);
+  \draw[arr] ([yshift=-4pt]tools.west) -- node[below] {Salida Cruda} ([yshift=-4pt]wasm.east);
+\end{tikzpicture}
+\caption{Arquitectura general de \LIMES{}. El Plano de Datos probabilístico (LLM) queda desacoplado de las herramientas reales mediante un Plano de Control determinista en WebAssembly que integra Control de Flujo de Información sobre Doble Retículo, Bóveda Simbólica en el Proxy, Autómatas Finitos Extendidos (EFA) y verificación estática SMT previa al despliegue.}
+\label{fig:architecture}
+\end{figure*}
+
+\subsection{¿Por qué \LIMES{}? Identidad Etimológica y Filosofía}
+El nombre \textbf{\LIMES{}} sintetiza tres estratos históricos, matemáticos y de ingeniería:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Raíz Histórica (La Frontera Inteligente):} En la ingeniería romana, el \emph{limes} no era un muro ciego e impermeable, sino un sistema fronterizo fortificado con torres de vigilancia, aduanas y normas explícitas de paso que permitían el comercio legítimo bloqueando incursiones hostiles. De igual forma, \LIMES{} gobierna la frontera entre la creatividad probabilística del modelo y las acciones irreversibles del mundo exterior.
+  \item \textbf{Raíz Matemática (Acotación Formal):} En análisis matemático, el operador límite ($\lim$) define la cota estricta a la que converge una función sin desbordarse. \LIMES{} acota formalmente el espacio de estados alcanzable por un agente estocástico.
+  \item \textbf{Ergonomía de Producto:} Conciso, internacional y natural en entornos de desarrollo: especificaciones \texttt{agent.limes}, verificación \texttt{limes verify}, compilación \texttt{limes compile} e intercepción \texttt{limes proxy}.
+\end{enumerate}
+
+A diferencia de propuestas académicas invasivas como CaMeL~\cite{debenedetti2025camel}, que exigen rediseñar el planificador interno del agente mediante intérpretes Python ad hoc y arquitecturas de doble LLM, \LIMES{} opera \emph{de forma transparente en la frontera de herramientas} (Figura~\ref{fig:architecture}), protegiendo cualquier cliente MCP o SDK existente sin tocar una línea del agente.
+
+\subsection{Contribuciones Principales}
+Este artículo establece el diseño teórico y de sistemas completo de \LIMES{} previo a su codificación:
+\begin{itemize}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{IFC de Plano Dividido sobre Doble Retículo y Bóveda Simbólica (\S\ref{sec:formal}):} Resolvemos el ``Problema de Ofuscación de Caja Negra del LLM'' dividiendo el seguimiento de información en dos planos: un \emph{Retículo Ambiental de Contexto} ($\Lc \times \Li$) que modela Confidencialidad e Integridad simultáneamente, y una \emph{Bóveda Simbólica en el Proxy} que reemplaza secretos estructurados por manejadores criptográficos opacos antes de entrar al LLM, complementada con un filtro inverso Aho--Corasick en $O(n)$ contra fugas por eco de errores.
+  \item \textbf{DSL Minimalista con Extractores Semánticos Tipados (\S\ref{sec:dsl}):} Diseñamos una gramática LL(1) sin ambigüedades inferior a $1{,}500$ tokens, con espacios de nombres cualificados por servidor, retículo de cuatro veredictos (\texttt{ALLOW}, \texttt{MASK}, \texttt{REQUIRE\_APPROVAL}, \texttt{DENY}) y extractores canónicos (\texttt{email\_domains}, \texttt{url\_host}, \texttt{canonical\_path}) que neutralizan evasiones RFC-5322 multipropósito y homógrafos Punycode.
+  \item \textbf{Compilación EFA a WASM y Concurrencia sin TOCTOU (\S\ref{sec:wasm}):} Demostramos la explosión exponencial de los DFAs puros ante presupuestos numéricos y compilamos las políticas en \emph{Autómatas Finitos Extendidos (EFA)} con menos de $4\,\text{KB}$ por sesión en módulos WASM puros con límite de combustible (\emph{fuel}) y reserva presupuestaria en dos fases.
+  \item \textbf{Verificación Estática Decidible vía SMT (\S\ref{sec:verify}):} Reducimos la detección de reglas muertas, contradicciones y rutas multipaso de exfiltración a la teoría decidible \texttt{QF\_SLIA} en Z3, generando contraejemplos ejecutables en milisegundos.
+  \item \textbf{Blindaje Integral MCP y Auditoría Criptográfica (\S\ref{sec:mcp}):} Extendemos la protección a \texttt{tools}, \texttt{resources}, \texttt{prompts} y \texttt{sampling}, fijamos esquemas mediante \texttt{limes.lock} contra ataques \emph{Rug-Pull} y definimos un registro inmutable encadenado con BLAKE3 y firmas Ed25519.
+\end{itemize}

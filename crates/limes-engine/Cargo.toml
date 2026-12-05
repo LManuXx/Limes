@@ -1,0 +1,27 @@
+[package]
+name = "limes-engine"
+description = "Fuel-metered WASM runtime orchestrator, per-session actor serialization, and two-phase TOCTOU-free budget coordinator."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+limes-types.workspace = true
+limes-extractors.workspace = true
+limes-hir.workspace = true
+limes-efa.workspace = true
+limes-codegen-wasm.workspace = true
+limes-vault.workspace = true
+limes-audit.workspace = true
+serde_json.workspace = true
+wasmtime.workspace = true
+blake3.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

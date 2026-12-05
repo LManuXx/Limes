@@ -9,7 +9,7 @@ El análisis estático sobre lenguajes Turing-completos o expresiones regulares 
   \item \textbf{Expresiones Totales Sin Bucles:} Las guardas contienen únicamente conectivas booleanas, aritmética lineal entera en coma fija ($10^{-4}$ sobre 64 bits), pertenencia a conjuntos finitos y extractores canónicos.
   \item \textbf{Restricciones Regulares sobre Cadenas:} \texttt{starts\_with}, \texttt{ends\_with}, \texttt{email\_domains(...) in [...]} y \texttt{matches} (bajo semántica Thompson NFA) definen lenguajes regulares cerrados bajo unión, intersección y complementación.
   \item \textbf{Producto Finito de Control y Retículo:} El espacio simbólico de fases y etiquetas $Q_{\text{ctrl}} \times \Lc \times \Li \times \{0,1\}^m$ es estrictamente finito.
-  \item \textbf{Codificación SMT Libre de Cuantificadores:} Las relaciones de transición de un paso y de $k$ pasos se traducen directamente a la teoría decidible \textbf{\texttt{QF\_SLIA}} (Cadenas y Aritmética Lineal Entera Libre de Cuantificadores) soportada nativamente por Z3~\cite{demoura2008z3}.
+  \item \textbf{Fragmento Decidible sin Cuantificadores:} Las relaciones de un paso y de $k$ pasos permanecen en aritmética lineal y restricciones regulares de Thompson. La implementación es un solver DPLL($\mathcal{T}$) en Rust puro dentro de \texttt{limes-verify}; no llama a Z3~\cite{demoura2008z3}. La cita nombra el fragmento decidible, no una dependencia de compilación.
 \end{enumerate}
 
 \subsection{Tres Pasadas Automatizadas en Tiempo de Compilación}
@@ -19,7 +19,7 @@ Sean $R_1, \dots, R_n$ las reglas aplicables a una capacidad $f$ con guardas $\p
 \begin{equation}
   \psi_{\text{activa}}(R_j) \;\triangleq\; \phi_j(\mathbf{x}, \mathbf{r}) \;\land\; \bigwedge_{\{i \neq j \mid d_i \succeq_{\mathcal{D}} d_j\}} \neg \phi_i(\mathbf{x}, \mathbf{r}).
 \end{equation}
-\texttt{limes verify} consulta $\text{SAT}(\psi_{\text{activa}}(R_j))$ en Z3. Si resulta \texttt{UNSAT}, el compilador señala exactamente el núcleo insatisfacible de reglas que anulan a $R_j$.
+\texttt{limes verify} pregunta al solver interno si $\psi_{\text{activa}}(R_j)$ es satisfacible. Si no lo es, el compilador señala las reglas que anulan a $R_j$.
 
 \paragraph{Pasada 2: Análisis de Contradicciones y Autorizaciones Vacuas.}
 Si un ingeniero declara \texttt{tool banking::sepa\_payout \{ allow\_call \}} junto con diversas reglas condicionales \texttt{deny}, ¿existe algún estado alcanzable donde la herramienta pueda ejecutarse realmente? \texttt{limes verify} comprueba la satisfacibilidad de:
@@ -35,7 +35,7 @@ Un resultado \texttt{UNSAT} revela una contradicción directa de diseño (capaci
   \Psi_{\text{fuga}}(k) \;\triangleq\; \text{Init}(\mathbf{s}_0) \;\land\; \bigwedge_{t=0}^{k-1} \text{Trans}(\mathbf{s}_t, \sigma_t, \mathbf{s}_{t+1}) \\
   \land\; \text{Violacion}(\mathbf{s}_k, \sigma_k).
 \end{multline*}
-Si $\text{SAT}(\Psi_{\text{fuga}}(k))$ se cumple, Z3 sintetiza un \textbf{testigo concreto de ataque multipaso}:
+Si $\Psi_{\text{fuga}}(k)$ es satisfacible, el solver sintetiza un \textbf{testigo concreto de ataque multipaso}:
 \begin{quote}
 \scriptsize\ttfamily
 [CONTRAEJEMPLO EN 14ms] Fuga PII en 2 pasos:\\

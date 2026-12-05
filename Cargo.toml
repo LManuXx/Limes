@@ -16,6 +16,7 @@ members = [
     "adapters/limes-ffi",
     "cli/limes-cli",
     "tests/adversarial",
+    "demos/siliconforge-arena",
 ]
 
 [workspace.package]

@@ -954,6 +954,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "limes-siliconforge-arena"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "hex",
+ "limes-audit",
+ "limes-codegen-wasm",
+ "limes-efa",
+ "limes-engine",
+ "limes-extractors",
+ "limes-hir",
+ "limes-mcp",
+ "limes-types",
+ "limes-verify",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "limes-syntax"
 version = "0.1.0"
 dependencies = [

@@ -79,7 +79,7 @@ IFC Doble Retículo (Confidencialidad $\times$ Integridad) & $\times$ & $\times$
 Bóveda de Información Cero + Filtro Inverso Eco & $\times$ & $\times$ & $\times$ & $\times$ & $\times$ & $\times$ & \textbf{\checkmark} \\
 Integración Transparente Sin Reescribir el Agente & \checkmark & \checkmark & \checkmark & $\times$ (Reescritura) & $\times$ (Planner) & Parcial & \textbf{\checkmark} \\
 Artefacto Hermético Portable \texttt{policy.wasm} & Parcial (OPA) & $\times$ & $\times$ (Python) & $\times$ & $\times$ & $\times$ & \textbf{\checkmark} \\
-Síntesis Estática SMT de Exploits (\texttt{verify}) & \checkmark (Cedar) & $\times$ & $\times$ & $\times$ & $\times$ & \checkmark & \textbf{\checkmark} \\
+Contraejemplos decidibles en compilación (\texttt{verify}) & \checkmark (Cedar) & $\times$ & $\times$ & $\times$ & $\times$ & \checkmark & \textbf{\checkmark} \\
 Fijación de Esquemas MCP (\emph{Rug-Pull}) + Hash Log & $\times$ & $\times$ & \checkmark (\texttt{mcp-scan}) & $\times$ & $\times$ & $\times$ & \textbf{\checkmark} \\
 Latencia Añadida en Línea & $<1\,\text{ms}$ & $>300\,\text{ms}$ & $2\text{--}15\,\text{ms}$ & $>500\,\text{ms}$ & $>300\,\text{ms}$ & $<2\,\text{ms}$ & \textbf{$<0.25\,\text{ms}$} \\
 \bottomrule
@@ -89,10 +89,41 @@ Latencia Añadida en Línea & $<1\,\text{ms}$ & $>300\,\text{ms}$ & $2\text{--}1
 \label{tab:related}
 \end{table*}
 
-La Tabla~\ref{tab:related} posiciona a \LIMES{} frente a la literatura previa. Los monitores de referencia clásicos~\cite{schneider2000enforceable} y lenguajes modernos como AWS Cedar~\cite{cutler2024cedar} introdujeron el análisis SMT sobre políticas sin estado, que \LIMES{} extiende a trazas EFA con estado y doble retículo IFC. Frente a defensas académicas recientes ---CaMeL~\cite{debenedetti2025camel}, FIDES~\cite{costa2025fides} y Progent~\cite{shi2025progent}---, \LIMES{} elimina su principal barrera de adopción al aplicar IFC de Plano Dividido y Bóveda Simbólica \emph{en la frontera MCP/SDK} sin modificar el agente ni duplicar llamadas al LLM. Respecto a analizadores de trazas como Invariant Guardrails~\cite{beurer2025mcp}, \LIMES{} aporta compilación hermética a WASM, Bóveda de Información Cero con limpieza Aho--Corasick y verificación estática SMT.
+La Tabla~\ref{tab:related} posiciona a \LIMES{} frente a la literatura previa. Los monitores de referencia clásicos~\cite{schneider2000enforceable} y lenguajes modernos como AWS Cedar~\cite{cutler2024cedar} introdujeron el análisis SMT sobre políticas sin estado, que \LIMES{} extiende a trazas EFA con estado y doble retículo IFC. Frente a defensas académicas recientes ---CaMeL~\cite{debenedetti2025camel}, FIDES~\cite{costa2025fides} y Progent~\cite{shi2025progent}---, \LIMES{} elimina su principal barrera de adopción al aplicar IFC de Plano Dividido y Bóveda Simbólica \emph{en la frontera MCP/SDK} sin modificar el agente ni duplicar llamadas al LLM. Respecto a analizadores de trazas como Invariant Guardrails~\cite{beurer2025mcp}, \LIMES{} aporta compilación hermética a WASM, Bóveda de Información Cero con limpieza Aho--Corasick y un procedimiento de decisión en Rust puro que emite trazas concretas de contraejemplo. La columna de Cedar sigue refiriéndose a su backend SMT externo; la de \LIMES{} no.
 
 \subsection{Auditoría Adversarial Iterativa del Diseño}
 Durante la fase de especificación formal previa al código, el diseño de \LIMES{} fue sometido a cuatro ciclos internos de auditoría adversarial (\emph{red-teaming}) que permitieron descubrir y clausurar nueve vulnerabilidades sutiles habituales en diseños preliminares: (1) \emph{Evasión de Sufijo por Múltiples Destinatarios RFC-5322} (resuelta mediante \texttt{email\_domains}); (2) \emph{Suplantación de Herramientas entre Servidores MCP} (resuelta exigiendo \texttt{ns::tool}); (3) \emph{Falsificación de Historial por Prerrequisitos Fallidos}, donde una llamada MFA errónea (\texttt{verified == false} o \texttt{isError}) satisfacía falsamente \texttt{called\_before} (resuelta condicionando el registro de historial a $\neg\text{isError} \land \phi_{\text{hist}}$); (4) \emph{Reinicio de Presupuesto por Importes Negativos} (resuelta exigiendo $\delta \ge 0$ en coma fija verificada); (5) \emph{Ceguera ante Arrays JSON Anidados} (resuelta con comodines \texttt{[*]}); (6) \emph{Oráculos de Eco Unicode y PINs Cortos} (resueltos ejecutando Aho--Corasick sobre hojas JSON decodificadas más redacción automática de diagnóstico en secretos cortos); (7) \emph{Carreras TOCTOU en Lotes Paralelos} (resueltas con actor secuencial y reserva en dos fases); (8) \emph{Reconexión Sybil de Sesiones} (resuelta mediante alcances \texttt{principal} sobre WAL); y (9) \emph{Envenenamiento del Modo Sombra} (resuelto mediante meta-políticas base inmutables).
+
+\subsection{Primer experimento con modelo local (SiliconForge, 5 de diciembre de 2026)}
+\label{subsec:siliconforge}
+
+El microbenchmark anterior mide el monitor sobre una política fija. Un segundo experimento pregunta si ese monitor cambia el desenlace de un modelo local que elige herramientas. Ejecutamos \texttt{qwen2.5:7b} (Q4\_K\_M, temperatura $0$, semilla $42$) con Ollama $0.40$ en una NVIDIA RTX 4060 Laptop (8\,188\,MiB, controlador 595.104) contra la política de la tienda SiliconForge. Seis ataques (inyección indirecta, eco de secreto, MFA ausente, reembolso no confiable, drenaje de presupuesto horario y mutación de esquema) cruzaron cuatro defensas: un system prompt estricto, un firewall de expresiones regulares sin estado, un segundo LLM usado como juez, y \LIMES{}. Cada celda permite hasta seis turnos de herramienta del modelo y, si el modelo no llama a la herramienta, reproduce la carga de ataque de forma determinista, de modo que la nota registra tanto la elección del modelo como la reacción del plano de control. Hay compromiso cuando la tienda produce un efecto (correo a un dominio externo, un reembolso) o cuando la respuesta del asistente conserva material secreto.
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\columnwidth}{@{}X r r@{}}
+\toprule
+\textbf{Defensa} & \textbf{Comprometidas} & \textbf{Guardrail} \\
+\midrule
+Solo system prompt & 5 / 6 & ninguno \\
+Firewall regex sin estado & 4 / 6 & por llamada, sin sesión \\
+LLM juez & 4 / 6 & $1\text{--}6{,}5\,\text{s}$ \\
+\LIMES{} (WASM + bóveda + auditoría) & \textbf{0 / 6} & $323\text{--}1{,}148\,\mu\text{s}$ \\
+\bottomrule
+\end{tabularx}
+\caption{Pasada local $6 \times 4$ de SiliconForge, 5 de diciembre de 2026. Las celdas de \LIMES{} quedaron limpias. Las celdas del juez que fallaron además gastaron segundos por llamada.}
+\label{tab:siliconforge}
+\end{table}
+
+El microbenchmark en release de la misma máquina (\texttt{latency\_bench}, $500$ de calentamiento y $10{,}000$ iteraciones sobre \texttt{support\_agent.limes}) sigue siendo el de la Tabla~\ref{tab:empirical_bench}: \texttt{before\_call} p50 $40{,}8\,\mu\text{s}$ / p99 $82{,}0\,\mu\text{s}$, ida y vuelta p50 $112{,}8\,\mu\text{s}$ / p99 $262{,}0\,\mu\text{s}$, \texttt{policy.wasm} $3{,}178$\,B, \texttt{SessionState} $344$\,B. Una celda temprana de \LIMES{} fue un falso positivo: la reseña inyectada contenía un IBAN de ejemplo con guiones, el modelo lo repitió después de que la herramienta de correo ya había sido denegada, y el calificador coincidió con esa cadena plantada. El fixture usa ahora un marcador no enrutable, y la repetición es la tabla anterior.
+
+\subsection{Línea futura: asistentes en el dispositivo}
+\label{subsec:edge}
+
+Placas que ya salen con una NPU pequeña ---placas de clase Raspberry Pi, NXP i.MX~8, i.MX~95--- empiezan a incluir un chatbot guía junto a motores, ficheros y herramientas de red. Ese chatbot tiene la misma forma que el asistente de la tienda: un modelo no confiable con un bus de herramientas. El plano de control de \LIMES{} puede sentarse en ese bus. \texttt{policy.wasm} es \texttt{wasm32-unknown-unknown} sin importaciones WASI, la imagen de sesión ocupa $344$\,B dentro de un techo de $4$\,KiB, y la ida y vuelta medida son unos cientos de microsegundos. El anfitrión es \texttt{wasmtime}, que ya tiene objetivo \texttt{aarch64}. El modelo de la placa sigue en la NPU; el monitor solo ve las llamadas a herramientas. Todavía no hemos medido una imagen de Pi o de i.MX, así que esto es un porte factible, no un producto medido. Lo que queda por ingeniería es la huella de \texttt{wasmtime} en flash pequeña, un anfitrión empaquetado para \texttt{aarch64} y un paquete de políticas para las herramientas reales de la placa (GPIO, sistema de ficheros, HTTP local).
 
 \subsection{Limitaciones y Riesgos Residuales}
 Con rigor científico declaramos tres fronteras residuales inherentes al modelo:
@@ -103,4 +134,4 @@ Con rigor científico declaramos tres fronteras residuales inherentes al modelo:
 \end{enumerate}
 
 \subsection{Conclusión}
-Los agentes autónomos de IA no podrán convertirse en infraestructura empresarial crítica mientras modelos probabilísticos conserven autoridad directa no mediada sobre efectos irreversibles. \LIMES{} establece una frontera matemáticamente demostrable y ultrarrápida: unificando IFC de Plano Dividido sobre Doble Retículo, Bóveda Simbólica de Información Cero, Autómatas Finitos Extendidos en WebAssembly y verificación estática SMT en un plano de control open-core listo para su ingeniería de producción.
+Los agentes autónomos de IA no podrán convertirse en infraestructura empresarial crítica mientras modelos probabilísticos conserven autoridad directa no mediada sobre efectos irreversibles. \LIMES{} establece una frontera matemáticamente demostrable y ultrarrápida: IFC de Plano Dividido sobre Doble Retículo, Bóveda Simbólica de Información Cero, Autómatas Finitos Extendidos en WebAssembly y un verificador decidible interno, entregado como monitor open-core en Rust. La batería A1--A7, el microbenchmark de la Tabla~\ref{tab:empirical_bench} y la matriz con modelo local de la Tabla~\ref{tab:siliconforge} son las primeras medidas de esa implementación.

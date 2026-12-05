@@ -51,7 +51,7 @@ In response, industry practitioners have widely deployed secondary ``LLM-as-a-ju
   \node[box, fill=gray!12, right=1.4cm of wasm, minimum width=2.6cm] (tools) {\textbf{Upstream Tools}\\MCP Servers, DBs,\\REST APIs, Cloud};
 
   % Offline toolchain
-  \node[box, fill=yellow!14, above=0.65cm of wasm, minimum width=3.3cm] (compiler) {\textbf{Offline Toolchain}\\$\texttt{.limes} \xrightarrow{\text{Z3 SMT}} \texttt{policy.wasm}$\\(\texttt{limes verify \& compile})};
+  \node[box, fill=yellow!14, above=0.65cm of wasm, minimum width=3.3cm] (compiler) {\textbf{Offline Toolchain}\\$\texttt{.limes} \xrightarrow{\text{DPLL}(\mathcal{T})} \texttt{policy.wasm}$\\(\texttt{limes verify \& compile})};
 
   % Background box for LIMES
   \begin{scope}[on background layer]
@@ -72,7 +72,7 @@ In response, industry practitioners have widely deployed secondary ``LLM-as-a-ju
   \draw[arr] ([yshift=4pt]wasm.east) -- node[above] {Hydrated Call} ([yshift=4pt]tools.west);
   \draw[arr] ([yshift=-4pt]tools.west) -- node[below] {Raw Output} ([yshift=-4pt]wasm.east);
 \end{tikzpicture}
-\caption{High-level architecture of \LIMES{}. The untrusted, probabilistic LLM Data Plane is strictly decoupled from external side effects by a stateful, fail-closed WebAssembly Control Plane combining Dual-Lattice Information Flow Control, Symbolic Proxy Vaulting, Extended Finite Automata (EFA) budgets, and offline SMT static verification.}
+\caption{High-level architecture of \LIMES{}. The untrusted, probabilistic LLM Data Plane is strictly decoupled from external side effects by a stateful, fail-closed WebAssembly Control Plane combining Dual-Lattice Information Flow Control, Symbolic Proxy Vaulting, Extended Finite Automata (EFA) budgets, and offline decidable static verification.}
 \label{fig:architecture}
 \end{figure*}
 
@@ -87,11 +87,11 @@ The name \textbf{\LIMES{}} unifies three foundational dimensions of our architec
 Unlike invasive research architectures such as CaMeL~\cite{debenedetti2025camel}, which require rewriting the agent's internal planner to generate restricted Python code across dual LLMs, \LIMES{} operates \emph{non-invasively at the tool boundary} (Figure~\ref{fig:architecture}). Any off-the-shelf agent---Claude Code, Cursor, custom LangGraph/ADK pipelines, or enterprise microservices---gains formal safety guarantees immediately without prompt engineering or model retraining.
 
 \subsection{Summary of Contributions}
-This paper establishes the complete theoretical and systems foundation of \LIMES{} prior to implementation:
+This paper establishes the design of \LIMES{} and reports the first implemented measurements of that design:
 \begin{itemize}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
   \item \textbf{Split-Plane Dual-Lattice IFC \& Symbolic Vaulting (\S\ref{sec:formal}):} We address the ``LLM Black-Box Obfuscation Problem'' (where an LLM encodes or paraphrases sensitive strings to evade substring taint trackers) by splitting information flow into two complementary planes: an \emph{Ambient Context Lattice} ($\Lc \times \Li^{\text{op}}$) tracking both Confidentiality and Integrity across session turns, and a \emph{Symbolic Proxy Vault} that replaces structured secrets with cryptographic capability handles prior to LLM ingestion, paired with an $O(n)$ Aho--Corasick reverse scrubber that defeats error-echo side channels.
   \item \textbf{Compact DSL with Typed Semantic Extractors (\S\ref{sec:dsl}):} We design an unambiguous LL(1)/LALR(1) grammar whose specification fits under $1{,}500$ tokens (enabling zero-shot synthesis and constrained decoding), featuring server-qualified tool namespaces, four-valued conflict-free verdicts (\texttt{ALLOW}, \texttt{MASK}, \texttt{REQUIRE\_APPROVAL}, \texttt{DENY}), and canonicalized semantic extractors (\texttt{email\_domains}, \texttt{url\_host}, \texttt{canonical\_path}) that eliminate RFC-5322 multi-recipient and Punycode bypasses.
   \item \textbf{EFA-to-WASM Compilation \& TOCTOU-Free Concurrency (\S\ref{sec:wasm}):} Rather than compiling numeric budgets and time windows into pure DFAs---which we prove causes exponential state explosion---we compile policies into deterministic \emph{Extended Finite Automata (EFA)} backed by $<4\,\text{KB}$ fixed-size session register banks inside fuel-metered WebAssembly modules, enforcing two-phase budget reservations across concurrent JSON-RPC batches.
-  \item \textbf{Decidable SMT Verification (\S\ref{sec:verify}):} By restricting string predicates to Thompson regular languages and numeric guards to quantifier-free linear arithmetic (\texttt{QF\_SLIA}), \texttt{limes verify} statically detects dead rules, policy contradictions, and multi-step exfiltration paths, outputting concrete exploit traces at compile time.
+  \item \textbf{Decidable Static Verification (\S\ref{sec:verify}):} By restricting string predicates to Thompson regular languages and numeric guards to quantifier-free linear arithmetic, the in-tree pure-Rust DPLL($\mathcal{T}$) solver in \texttt{limes verify} detects dead rules, vacuous tools, and multi-step exfiltration paths, and emits a concrete witness trace at compile time. The shipped verifier does not call Z3.
   \item \textbf{Full-Surface MCP Hardening \& Tamper-Evident Auditing (\S\ref{sec:mcp}):} We extend protection across MCP \texttt{tools}, \texttt{resources}, \texttt{prompts}, and \texttt{sampling}, introduce cryptographic schema pinning (\texttt{limes.lock}) against MCP Rug-Pulls, and formalize a BLAKE3 + Ed25519 hash-chained audit trail.
 \end{itemize}

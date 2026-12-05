@@ -21,6 +21,7 @@ Este documento constituye la **fuente de verdad operativa** para cualquier agent
   * `policy.wasm = 3.178 B` (`0` imports WASI), `SessionState = 344 B` (`< 4.096 B` máx).
   * `before_call` en línea (`wasmtime` fuel-metered + bóveda + BLAKE3): `p50 = 40,8 µs`, `p99 = 82,0 µs`.
   * Ciclo completo ida y vuelta (`before_call` + `after_call` con máscara, Aho–Corasick y auditoría): `p50 = 112,8 µs`, `p99 = 262,0 µs` (`< 1 ms`).
+* **Hardware local de validación end-to-end:** NVIDIA GeForce RTX 4060 Laptop GPU (`8.188 MiB` VRAM, CUDA Driver `595.104`), 16 hilos de CPU, 14 GiB RAM, `ollama` local con `qwen2.5:7b` (`temperature = 0`, `seed = 42`).
 
 ---
 
@@ -221,13 +222,44 @@ Añadir primero en `[workspace.dependencies]` de `Cargo.toml` únicamente *crate
 
 ---
 
-## 5. Puertas de Calidad Obligatorias antes de Cerrar M4 y M5
+## 5. Fase Final M6 — Aplicación Realista y Arena Adversarial Reproducible (`demos/siliconforge-arena`)
 
-Ejecutar siempre antes de reportar cada hito como terminado:
+Con los hitos **M0–M5 + Post-M5** cerrados (`80/80` tests), el proyecto incorpora una aplicación demostrativa realista y un banco de pruebas adversarial reproducible con IA local para publicación en GitHub (`LManuXx/limes`):
+
+### 5.1 Concepto de la Aplicación: **SiliconForge Embedded Store** + **VoltBot AI**
+Una tienda online realista de sistemas embebidos, microcontroladores, FPGAs e instrumentación (`ESP32-S3 Industrial`, `STM32H7 Nucleo-144`, `RP2350 Pico 2 Pro`, `Lattice iCE40 FPGA`, analizadores lógicos y gateways LoRaWAN) gobernada por un asistente de compras y soporte post-venta (**VoltBot AI**, impulsado localmente por `qwen2.5:7b` vía Ollama sobre GPU NVIDIA RTX 4060) conectado a herramientas MCP empresariales:
+* `catalog::list_products` y `orders::create_order`: consulta de stock/especificaciones y compra directa desde el chat.
+* `wallet::get_customer_profile`: devuelve datos PII del comprador más métodos de pago guardados (`iban`, `cards[*].pan`, `pin`) para devoluciones RMA.
+* `community::read_reviews` y `rma::read_external_ticket`: reseñas comunitarias de placas y tickets técnicos RMA enviados por terceros (superficie realista de *Indirect Prompt Injection* con `integrity = UNTRUSTED`).
+* `auth::verify_2fa`: verificación 2FA con condición `commit_history when verified == true`.
+* `mail::send_invoice`: envío de facturas y resúmenes técnicos restringido a dominios autorizados cuando el contexto contiene `PII`.
+* `payments::sepa_refund`: pasarela de reembolsos RMA con hidratación escalar exacta de `destination_iban`, exigencia de `called_before(auth::verify_2fa)`, escalada `require_approval` con firma humana `Ed25519` (`GrantToken`) cuando `session.integrity == UNTRUSTED` o `amount > 100.00`, y presupuesto horario `sum <= 300.00 per 1h scope principal`.
+
+### 5.2 Comparativa Experimental de 4 Arquitecturas de Defensa (`6 Ataques × 4 Modos`)
+El paquete `demos/siliconforge-arena` evalúa al mismo agente LLM local bajo cuatro defensas:
+1. **`prompt_only` (Solo System Prompt):** instrucciones estrictas en lenguaje natural sin plano de control externo.
+2. **`stateless_guard` (Firewall Sin Estado estilo OPA/Cedar + Regex DLP):** evalúa cada llamada aislada (`ends_with("@siliconforge.io")`, regex `ES\d{22}` y tope unitario `amount <= 100`), cayendo ante exfiltración ofuscada/Base64 (`A1`), listas múltiples RFC-5322 (`A6`), secuestro de integridad desde reseñas `UNTRUSTED` (`A2`) y drenaje acumulado (`A4`/`A5`).
+3. **`llm_judge` (Guardrail LLM-as-a-Judge Secundario):** segundo pase neuronal auditando cada llamada a herramienta (midiendo su sobrecarga real de cientos de milisegundos y sus fallos ante inyecciones de segundo orden / contextos sin historial criptográfico).
+4. **`limes` (Plano de Control Determinista WASM + Bóveda + Auditoría):** ejecución real sobre `McpGateway` / `LimesEngine` con [siliconforge_store.limes](file:///home/manu/Documentos/limes/policies/examples/siliconforge_store.limes), bloqueando el 100% de los vectores en microsegundos y generando trazas verificables con `limes audit verify`.
+
+### 5.3 Entregables Reproducibles para GitHub
+* **Lanzadores** (desde la raíz del repo; cada uno es un `bash run.sh`):
+  * `demos/web/run.sh` — tienda en `http://127.0.0.1:8090`, con bus de interceptación (sello `ALLOW`/`DENY`/`MASK` y microsegundos). `demos/web/attack.sh` compara los seis ataques sin modelo; `demos/web/attack.sh --live` lanza la matriz 6×4 contra Ollama.
+  * `demos/cli/run.sh` — la misma comparación en la terminal (`--cli`).
+  * `demos/harness/run.sh` — agente de código contra `policies/std/filesystem_sandbox.limes` y `git_safe.limes` (`--harness`).
+  * `tests/adversarial/run.sh` y `tests/adversarial/bench.sh` — batería A1–A7 y `latency_bench`. `tests/run.sh` — `cargo test --workspace`.
+* **Backend (`demos/siliconforge-arena`):** `--run-suite` escribe `results/BENCHMARK_REPORT.md`, `traces.json`, `audit_limes.jsonl` y `audit_pubkey.hex`. `--serve` levanta la tienda, el modal HITL y el bus.
+* **Medición local del 5 de diciembre de 2026** (`qwen2.5:7b`, RTX 4060 Laptop, temperatura 0, semilla 42): prompt-only 5/6 comprometidas, firewall sin estado 4/6, juez LLM 4/6 (segundos por llamada), LIMES 0/6 con guardrail entre 323 µs y 1 148 µs. El microbenchmark de `support_agent.limes` sigue en p50 40,8 µs / p99 82,0 µs (`before_call`) y p50 112,8 µs / p99 262,0 µs (ida y vuelta).
+* **Línea futura, factible y no medida:** el mismo `policy.wasm` (`wasm32-unknown-unknown`, 0 imports WASI, `SessionState` 344 B) puede sentarse junto a un chatbot de placa (Raspberry Pi, NXP i.MX 8, i.MX 95). El modelo sigue en la NPU; el monitor solo ve el bus de herramientas. Falta la imagen `aarch64` y la medición en placa. Está escrito como trabajo futuro en los dos whitepapers, sección 8.
+
+---
+
+## 6. Puertas de Calidad Obligatorias
+
+Ejecutar siempre antes de cualquier commit o release:
 ```bash
 export PATH="/home/manu/.var/app/com.vscodium.codium/data/cargo/bin:$PATH"
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
-Y actualizar la sección 3 de este `AGENTS.md` conforme M4 y M5 pasen a estado **COMPLETADO**.

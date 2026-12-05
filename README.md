@@ -85,7 +85,9 @@ limes audit verify audit.jsonl --pubkey <hex>
 
 Reusable packs live in [`policies/std/`](policies/std/): `pii_gdpr.limes`, `filesystem_sandbox.limes`, and `git_safe.limes`.
 
-The executable demonstration of attacks A1–A7 is `cargo test -p limes-adversarial`. It drives the real WASM engine, vault, audit chain, and MCP firewall.
+The executable demonstration of attacks A1–A7 is `tests/adversarial/run.sh` (or `cargo test -p limes-adversarial`). It drives the real WASM engine, vault, audit chain, and MCP firewall. The latency microbenchmark is `tests/adversarial/bench.sh`. The full workspace suite is `tests/run.sh`.
+
+Interactive demos, each with `run.sh` and `attack.sh`, are described in [`demos/README.md`](demos/README.md): the SiliconForge web store, a terminal wiretap of the same attacks, and a coding-agent harness over the filesystem and git policies.
 
 ---
 

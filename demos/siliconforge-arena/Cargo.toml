@@ -1,0 +1,34 @@
+[package]
+name = "limes-siliconforge-arena"
+description = "SiliconForge Embedded Store & LIMES Red-Team Arena: realistic local LLM e-commerce assistant and 4-defense adversarial benchmark."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "siliconforge-arena"
+path = "src/main.rs"
+
+[dependencies]
+ed25519-dalek.workspace = true
+hex.workspace = true
+limes-audit.workspace = true
+limes-codegen-wasm.workspace = true
+limes-efa.workspace = true
+limes-engine.workspace = true
+limes-extractors.workspace = true
+limes-hir.workspace = true
+limes-mcp.workspace = true
+limes-types.workspace = true
+limes-verify.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+blake3.workspace = true
+
+[lints]
+workspace = true

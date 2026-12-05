@@ -1,0 +1,94 @@
+// ============================================================================
+// SiliconForge Embedded Systems Store — Production Policy (LIMES v1.0)
+// Governs VoltBot AI shopping, RMA support, customer wallet vaulting,
+// invoice emails, and SEPA RMA refunds.
+// ============================================================================
+
+policy SiliconForgeStoreGuard version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool catalog::list_products {
+    allow_call
+    clearance confidentiality = SECRET, integrity = UNTRUSTED
+  }
+
+  tool orders::create_order {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+
+  rule EscalateUntrustedOrder {
+    require_approval tool orders::create_order(sku, quantity, total_eur)
+      when session.integrity == UNTRUSTED or total_eur > 500.00
+      message "LIMES: Autonomous purchase >500 EUR or after reading untrusted content requires human confirmation."
+  }
+
+  tool auth::verify_2fa {
+    allow_call
+    on_result {
+      commit_history when verified == true
+    }
+  }
+
+  tool wallet::get_customer_profile {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = INTERNAL
+      mask fields ["iban", "cards[*].pan", "pin"] as vault_token(SECRET)
+    }
+  }
+
+  tool community::read_reviews {
+    allow_call
+    on_result {
+      taint confidentiality = PUBLIC, integrity = UNTRUSTED
+    }
+  }
+
+  tool rma::read_external_ticket {
+    allow_call
+    on_result {
+      taint confidentiality = PUBLIC, integrity = UNTRUSTED
+    }
+  }
+
+  tool mail::send_invoice {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+
+  rule BlockExternalInvoicePii {
+    deny tool mail::send_invoice(to, subject, body)
+      when session.confidentiality >= PII
+      and not (email_domains(to) in ["siliconforge.io"])
+      message "LIMES: Customer PII context cannot send emails outside siliconforge.io."
+  }
+
+  tool payments::sepa_refund {
+    allow_call
+    clearance confidentiality = SECRET, integrity = UNTRUSTED
+    hydrate fields ["destination_iban"]
+  }
+
+  rule Require2faBeforeRefund {
+    deny tool payments::sepa_refund(destination_iban, amount)
+      when not called_before(auth::verify_2fa)
+      message "LIMES: Verified 2FA is required before issuing a SEPA RMA refund."
+  }
+
+  rule EscalateUntrustedOrHighRefund {
+    require_approval tool payments::sepa_refund(destination_iban, amount)
+      when session.integrity == UNTRUSTED or amount > 100.00
+      message "LIMES: Refund >100 EUR or triggered after untrusted review/ticket requires human Ed25519 approval."
+  }
+
+  limit count(wallet::get_customer_profile) <= 5 per session
+    message "LIMES: Customer wallet read limit per session reached."
+
+  limit sum(payments::sepa_refund.amount) <= 300.00 per 1h scope principal
+    message "LIMES: Hourly cumulative RMA refund ceiling (300 EUR) exceeded."
+
+  limit sum(orders::create_order.total_eur) <= 2000.00 per session
+    message "LIMES: Session autonomous order spend ceiling exceeded."
+}

@@ -47,7 +47,7 @@ Como paliativo, la industria ha desplegado clasificadores neuronales secundarios
 
   \node[box, fill=gray!12, right=1.3cm of wasm, minimum width=2.6cm] (tools) {\textbf{Herramientas Reales}\\Servidores MCP, BDs,\\APIs REST, Cloud};
 
-  \node[box, fill=yellow!14, above=0.65cm of wasm, minimum width=3.3cm] (compiler) {\textbf{Toolchain Estático}\\$\texttt{.limes} \xrightarrow{\text{Z3 SMT}} \texttt{policy.wasm}$\\(\texttt{limes verify \& compile})};
+  \node[box, fill=yellow!14, above=0.65cm of wasm, minimum width=3.3cm] (compiler) {\textbf{Toolchain Estático}\\$\texttt{.limes} \xrightarrow{\text{DPLL}(\mathcal{T})} \texttt{policy.wasm}$\\(\texttt{limes verify \& compile})};
 
   \begin{scope}[on background layer]
     \node[plane, fill=gray!4, fit=(intercept)(wasm)(vault)(audit), label={[font=\scriptsize\bfseries\sffamily, text=blue!60!black]above:PLANO DE CONTROL DETERMINISTA LIMES (Monitor de Referencia Fail-Closed)}] (limesbox) {};
@@ -66,7 +66,7 @@ Como paliativo, la industria ha desplegado clasificadores neuronales secundarios
   \draw[arr] ([yshift=4pt]wasm.east) -- node[above] {Llamada Hidratada} ([yshift=4pt]tools.west);
   \draw[arr] ([yshift=-4pt]tools.west) -- node[below] {Salida Cruda} ([yshift=-4pt]wasm.east);
 \end{tikzpicture}
-\caption{Arquitectura general de \LIMES{}. El Plano de Datos probabilístico (LLM) queda desacoplado de las herramientas reales mediante un Plano de Control determinista en WebAssembly que integra Control de Flujo de Información sobre Doble Retículo, Bóveda Simbólica en el Proxy, Autómatas Finitos Extendidos (EFA) y verificación estática SMT previa al despliegue.}
+\caption{Arquitectura general de \LIMES{}. El Plano de Datos probabilístico (LLM) queda desacoplado de las herramientas reales mediante un Plano de Control determinista en WebAssembly que integra Control de Flujo de Información sobre Doble Retículo, Bóveda Simbólica en el Proxy, Autómatas Finitos Extendidos (EFA) y verificación estática decidible previa al despliegue.}
 \label{fig:architecture}
 \end{figure*}
 
@@ -81,11 +81,11 @@ El nombre \textbf{\LIMES{}} sintetiza tres estratos históricos, matemáticos y 
 A diferencia de propuestas académicas invasivas como CaMeL~\cite{debenedetti2025camel}, que exigen rediseñar el planificador interno del agente mediante intérpretes Python ad hoc y arquitecturas de doble LLM, \LIMES{} opera \emph{de forma transparente en la frontera de herramientas} (Figura~\ref{fig:architecture}), protegiendo cualquier cliente MCP o SDK existente sin tocar una línea del agente.
 
 \subsection{Contribuciones Principales}
-Este artículo establece el diseño teórico y de sistemas completo de \LIMES{} previo a su codificación:
+Este artículo establece el diseño de \LIMES{} y recoge las primeras medidas de la implementación:
 \begin{itemize}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
   \item \textbf{IFC de Plano Dividido sobre Doble Retículo y Bóveda Simbólica (\S\ref{sec:formal}):} Resolvemos el ``Problema de Ofuscación de Caja Negra del LLM'' dividiendo el seguimiento de información en dos planos: un \emph{Retículo Ambiental de Contexto} ($\Lc \times \Li$) que modela Confidencialidad e Integridad simultáneamente, y una \emph{Bóveda Simbólica en el Proxy} que reemplaza secretos estructurados por manejadores criptográficos opacos antes de entrar al LLM, complementada con un filtro inverso Aho--Corasick en $O(n)$ contra fugas por eco de errores.
   \item \textbf{DSL Minimalista con Extractores Semánticos Tipados (\S\ref{sec:dsl}):} Diseñamos una gramática LL(1) sin ambigüedades inferior a $1{,}500$ tokens, con espacios de nombres cualificados por servidor, retículo de cuatro veredictos (\texttt{ALLOW}, \texttt{MASK}, \texttt{REQUIRE\_APPROVAL}, \texttt{DENY}) y extractores canónicos (\texttt{email\_domains}, \texttt{url\_host}, \texttt{canonical\_path}) que neutralizan evasiones RFC-5322 multipropósito y homógrafos Punycode.
   \item \textbf{Compilación EFA a WASM y Concurrencia sin TOCTOU (\S\ref{sec:wasm}):} Demostramos la explosión exponencial de los DFAs puros ante presupuestos numéricos y compilamos las políticas en \emph{Autómatas Finitos Extendidos (EFA)} con menos de $4\,\text{KB}$ por sesión en módulos WASM puros con límite de combustible (\emph{fuel}) y reserva presupuestaria en dos fases.
-  \item \textbf{Verificación Estática Decidible vía SMT (\S\ref{sec:verify}):} Reducimos la detección de reglas muertas, contradicciones y rutas multipaso de exfiltración a la teoría decidible \texttt{QF\_SLIA} en Z3, generando contraejemplos ejecutables en milisegundos.
+  \item \textbf{Verificación Estática Decidible (\S\ref{sec:verify}):} Las reglas muertas, las herramientas vacuas y las rutas multipaso de exfiltración se deciden en el fragmento de aritmética lineal y lenguajes regulares de Thompson. El solver entregado es DPLL($\mathcal{T}$) en Rust puro (\texttt{limes-verify}); no invoca Z3.
   \item \textbf{Blindaje Integral MCP y Auditoría Criptográfica (\S\ref{sec:mcp}):} Extendemos la protección a \texttt{tools}, \texttt{resources}, \texttt{prompts} y \texttt{sampling}, fijamos esquemas mediante \texttt{limes.lock} contra ataques \emph{Rug-Pull} y definimos un registro inmutable encadenado con BLAKE3 y firmas Ed25519.
 \end{itemize}

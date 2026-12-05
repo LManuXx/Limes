@@ -9,7 +9,7 @@ Static analysis of arbitrary Turing-complete languages (or languages permitting 
   \item \textbf{Loop-Free Total Expressions:} Guards contain only boolean connectives, fixed-point linear comparisons ($10^{-4}$-scaled 64-bit integers), finite set membership, and canonical extractors.
   \item \textbf{Regular String Constraints:} \texttt{starts\_with}, \texttt{ends\_with}, \texttt{email\_domains(...) in [...]}, and Thompson-NFA \texttt{matches} define regular languages closed under union, intersection, and complement.
   \item \textbf{Finite Control \& Lattice Product:} The symbolic state space of control phases and security labels $Q_{\text{ctrl}} \times \Lc \times \Li \times \{0,1\}^m$ is strictly finite.
-  \item \textbf{Quantifier-Free SMT Encoding:} Single-step and bounded $k$-step transition relations translate directly into the decidable \textbf{Quantifier-Free Strings and Linear Integer Arithmetic (\texttt{QF\_SLIA})} theory supported by Z3~\cite{demoura2008z3}.
+  \item \textbf{Quantifier-Free Decidable Fragment:} Single-step and bounded $k$-step relations stay inside quantifier-free linear arithmetic and Thompson regular constraints. The implementation is an in-tree pure-Rust DPLL($\mathcal{T}$) solver (\texttt{limes-verify}); it does not shell out to Z3~\cite{demoura2008z3}. The citation records the decidable fragment, not a build dependency.
 \end{enumerate}
 
 \subsection{Three Automated Compile-Time Verification Passes}
@@ -19,7 +19,7 @@ Let $R_1, \dots, R_n$ be rules applicable to capability $f$ with guards $\phi_1,
 \begin{equation}
   \psi_{\text{active}}(R_j) \;\triangleq\; \phi_j(\mathbf{x}, \mathbf{r}) \;\land\; \bigwedge_{\{i \neq j \mid d_i \succeq_{\mathcal{D}} d_j\}} \neg \phi_i(\mathbf{x}, \mathbf{r}).
 \end{equation}
-\texttt{limes verify} queries Z3 for $\text{SAT}(\psi_{\text{active}}(R_j))$. If \texttt{UNSAT}, the compiler emits a static error pinpointing the exact shadowing rule subset (an unsat core).
+\texttt{limes verify} asks the in-tree solver whether $\psi_{\text{active}}(R_j)$ is satisfiable. If it is not, the compiler emits a static error naming the shadowing rules.
 
 \paragraph{Pass 2: Policy Contradiction and Vacuous Authorization Analysis.}
 Suppose a developer declares \texttt{tool banking::sepa\_payout \{ allow\_call \}} alongside multiple conditional \texttt{deny} rules. Is there \emph{any} reachable session state in which \texttt{banking::sepa\_payout} can actually succeed? \texttt{limes verify} checks satisfiability of:
@@ -35,7 +35,7 @@ Most powerfully, \texttt{limes verify} performs symbolic reachability analysis o
   \Psi_{\text{leak}}(k) \;\triangleq\; \text{Init}(\mathbf{s}_0) \;\land\; \bigwedge_{t=0}^{k-1} \text{Trans}(\mathbf{s}_t, \sigma_t, \mathbf{s}_{t+1}) \\
   \land\; \text{Bad}(\mathbf{s}_k, \sigma_k).
 \end{multline*}
-Whenever $\text{SAT}(\Psi_{\text{leak}}(k))$ holds, Z3 extracts a \textbf{concrete multi-step exploit witness}:
+Whenever $\Psi_{\text{leak}}(k)$ is satisfiable, the solver extracts a \textbf{concrete multi-step exploit witness}:
 \begin{quote}
 \scriptsize\ttfamily
 [COUNTEREXAMPLE in 14ms] PII leak in 2 steps:\\

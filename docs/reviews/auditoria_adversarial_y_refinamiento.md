@@ -83,6 +83,6 @@ Antes de escribir una sola línea de código de producción, el modelo matemáti
 ## Dictamen Final de Madurez Teórica
 
 Tras las cuatro iteraciones anteriores:
-1. Las **dos ediciones del paper científico** ([limes-paper-en.pdf](file:///home/manu/Documentos/limes/docs/paper/limes-paper-en.pdf) y [limes-paper-es.pdf](file:///home/manu/Documentos/limes/docs/paper/limes-paper-es.pdf)) compilan con **cero errores y cero desbordamientos tipográficos**, manteniendo correspondencia matemática exacta 1:1.
+1. Las **dos ediciones del paper científico** ([limes-paper-en.pdf](../paper/limes-paper-en.pdf) y [limes-paper-es.pdf](../paper/limes-paper-es.pdf)) compilan con **cero errores y cero desbordamientos tipográficos**, manteniendo correspondencia matemática exacta 1:1.
 2. Los **7 escenarios de ataque ($\mathbf{A1}$–$\mathbf{A7}$)** y las **9 sub-vulnerabilidades adversariales** tienen contramedidas deterministas demostradas formalmente.
 3. No quedan contradicciones entre expresividad del DSL, decidibilidad estática SMT (`QF_SLIA`) y presupuesto de latencia en ejecución ($<250\,\mu\text{s}$). El diseño está **cerrado y listo para pasar a estructuración de repositorio e implementación**.

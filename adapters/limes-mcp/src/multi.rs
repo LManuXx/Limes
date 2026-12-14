@@ -11,7 +11,7 @@ use crate::stdio::StdioUpstream;
 
 /// One upstream entry registered in [`MultiUpstreamRouter`].
 struct UpstreamSlot {
-    upstream: Box<dyn McpUpstream>,
+    upstream: Box<dyn McpUpstream + Send>,
     strip_namespace: bool,
 }
 
@@ -48,7 +48,7 @@ impl MultiUpstreamRouter {
     pub fn add_upstream(
         &mut self,
         namespace: impl Into<String>,
-        upstream: Box<dyn McpUpstream>,
+        upstream: Box<dyn McpUpstream + Send>,
         strip_namespace: bool,
     ) -> Result<(), GatewayError> {
         let ns = namespace.into();
@@ -455,7 +455,7 @@ impl GatewayTopology {
     pub fn build_router(&self) -> Result<MultiUpstreamRouter, GatewayError> {
         let mut router = MultiUpstreamRouter::new();
         for spec in &self.upstreams {
-            let backend: Box<dyn McpUpstream> = match &spec.endpoint {
+            let backend: Box<dyn McpUpstream + Send> = match &spec.endpoint {
                 UpstreamEndpoint::Stdio { command } => Box::new(StdioUpstream::spawn(command)?),
                 UpstreamEndpoint::Http { url } => Box::new(HttpUpstream::parse_url(url)?),
             };

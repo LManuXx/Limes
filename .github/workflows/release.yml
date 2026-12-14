@@ -19,14 +19,27 @@ jobs:
             target: x86_64-unknown-linux-gnu
             ext: ""
             lib: liblimes_cabi.so
+            wheel_plat: manylinux_2_28_x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: ""
+            lib: liblimes_cabi.so
+            wheel_plat: manylinux_2_28_aarch64
           - os: macos-14
             target: aarch64-apple-darwin
             ext: ""
             lib: liblimes_cabi.dylib
+            wheel_plat: macosx_11_0_arm64
+          - os: macos-13
+            target: x86_64-apple-darwin
+            ext: ""
+            lib: liblimes_cabi.dylib
+            wheel_plat: macosx_10_15_x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: ".exe"
             lib: limes_cabi.dll
+            wheel_plat: win_amd64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -46,10 +59,41 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.lib }}" dist/
           tar -czf "limes-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C dist .
 
+      - name: Build Python wheel with bundled native liblimes_cabi
+        shell: bash
+        run: |
+          python3 -m pip install --upgrade build wheel
+          mkdir -p bindings/python/limes_guard/_native
+          cp "target/${{ matrix.target }}/release/${{ matrix.lib }}" bindings/python/limes_guard/_native/
+          python3 -m build --wheel bindings/python --outdir wheels
+          for whl in wheels/*.whl; do
+            base="$(basename "$whl" -py3-none-any.whl)"
+            mv "$whl" "wheels/${base}-py3-none-${{ matrix.wheel_plat }}.whl"
+          done
+
       - uses: actions/upload-artifact@v4
         with:
           name: limes-${{ matrix.target }}
-          path: limes-*.tar.gz
+          path: |
+            limes-*.tar.gz
+            wheels/*.whl
+
+  package-node-sdk:
+    name: Package @limes-guard/sdk npm tarball
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Pack npm tarball
+        run: |
+          cd bindings/node
+          npm pack --pack-destination ../../
+      - uses: actions/upload-artifact@v4
+        with:
+          name: limes-node-sdk
+          path: limes-guard-sdk-*.tgz
 
   build-envoy-wasm:
     name: Build Envoy Proxy-Wasm Filter
@@ -70,7 +114,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [build-binaries, build-envoy-wasm]
+    needs: [build-binaries, build-envoy-wasm, package-node-sdk]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

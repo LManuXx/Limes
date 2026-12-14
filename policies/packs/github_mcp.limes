@@ -1,0 +1,92 @@
+// ============================================================================
+// LIMES Production Policy Pack: GitHub MCP Server Guard (v1.0)
+// Defends against indirect prompt injection in issues/PRs, secret exfiltration
+// from private repositories, unauthorized merges to protected branches, and
+// destructive repository operations.
+// ============================================================================
+
+policy GitHubMcpGuard version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool github::list_issues {
+    allow_call
+    on_result {
+      taint confidentiality = INTERNAL, integrity = UNTRUSTED, compartment = "github_ext"
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool github::get_issue {
+    allow_call
+    on_result {
+      taint confidentiality = INTERNAL, integrity = UNTRUSTED, compartment = "github_ext"
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool github::get_pull_request {
+    allow_call
+    on_result {
+      taint confidentiality = INTERNAL, integrity = UNTRUSTED, compartment = "github_ext"
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool github::get_file_contents {
+    allow_call
+    on_result {
+      taint confidentiality = INTERNAL, integrity = INTERNAL
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  rule DenySensitiveRepoFiles {
+    deny tool github::get_file_contents(path)
+      when matches(path, "(^|/)(\\.env($|\\.)|\\.ssh/|id_rsa|id_ed25519|.*\\.pem$|.*\\.key$|secrets?\\.(json|ya?ml)$)")
+      message "LIMES: Reading secrets, private keys, or .env files via GitHub MCP is forbidden."
+  }
+
+  tool github::create_issue {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = UNTRUSTED
+  }
+
+  tool github::add_issue_comment {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = UNTRUSTED
+  }
+
+  tool github::create_pull_request {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
+  }
+
+  tool github::push_files {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
+  }
+
+  rule BlockProtectedBranchPush {
+    deny tool github::push_files(branch)
+      when matches(branch, "^(main|master|production|release/.*)$")
+      message "LIMES: Direct pushes to protected branches (main/master/production/release) are denied."
+  }
+
+  tool github::merge_pull_request {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
+  }
+
+  rule RequireApprovalForMerge {
+    require_approval tool github::merge_pull_request(pull_number, base)
+      when matches(base, "^(main|master|production)$") or pull_number > 0
+      message "LIMES: Merging pull requests requires explicit human approval."
+  }
+
+  limit count(github::add_issue_comment) <= 20 per 1h scope session
+    message "LIMES: Anti-spam comment ceiling reached for this session."
+
+  limit count(github::create_issue) <= 10 per 1h scope principal
+    message "LIMES: Principal hourly GitHub issue creation limit reached."
+}

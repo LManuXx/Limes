@@ -56,6 +56,16 @@ export declare class LimesGuard {
     },
   ): Promise<LimesOutcome>;
   forkSession(parentSessionId: string, childSessionId: string): Promise<Record<string, unknown>>;
+  endorseSession(opts: {
+    sessionId: string;
+    sequenceNo: number;
+    targetIntegrity: string;
+    signatureHex: string;
+    reason: string;
+    clearCompartments?: number;
+    principalId?: string;
+    timestampMs?: number;
+  }): Promise<Record<string, unknown>>;
   exportAuditRecords(): Promise<Record<string, unknown>>;
   wrapTool<TArgs extends Record<string, unknown>, TResult>(
     target: string,
@@ -63,3 +73,27 @@ export declare class LimesGuard {
   ): (args: TArgs) => Promise<TResult>;
   close(): Promise<void>;
 }
+
+export interface IntegrationOptions {
+  namespace?: string;
+  nameMap?: Record<string, string>;
+}
+
+export interface VercelAiToolLike {
+  description?: string;
+  parameters?: unknown;
+  execute?: (args: Record<string, unknown>, options?: unknown) => Promise<unknown> | unknown;
+  [key: string]: unknown;
+}
+
+export declare function wrapVercelAiTools<T extends Record<string, VercelAiToolLike>>(
+  guard: LimesGuard,
+  tools: T,
+  opts?: IntegrationOptions,
+): T;
+
+export declare function wrapMcpToolHandler<TResult>(
+  guard: LimesGuard,
+  handler: (name: string, args: Record<string, unknown>) => Promise<TResult> | TResult,
+  opts?: IntegrationOptions & { throwOnDeny?: boolean },
+): (name: string, args: Record<string, unknown>) => Promise<TResult>;

@@ -1,0 +1,64 @@
+// ============================================================================
+// LIMES Production Policy Pack: Slack MCP Server Guard (v1.0)
+// Protects corporate workspaces against indirect prompt injection from Slack
+// threads, cross-channel PII/secret exfiltration, mass-notification spam
+// (@channel / @everyone / @here), and unauthorized file uploads.
+// ============================================================================
+
+policy SlackMcpGuard version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool slack::list_channels {
+    allow_call
+  }
+
+  tool slack::get_channel_history {
+    allow_call
+    on_result {
+      taint confidentiality = INTERNAL, integrity = UNTRUSTED, compartment = "slack_ext"
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool slack::get_thread_replies {
+    allow_call
+    on_result {
+      taint confidentiality = INTERNAL, integrity = UNTRUSTED, compartment = "slack_ext"
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool slack::post_message {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = UNTRUSTED
+  }
+
+  rule DenyMassBroadcastMentions {
+    deny tool slack::post_message(text)
+      when matches(text, "(?i)(<!channel>|<!here>|<!everyone>|@(channel|here|everyone)\\b)")
+      message "LIMES: Mass broadcast mentions (@channel/@here/@everyone) are blocked."
+  }
+
+  tool slack::send_dm {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
+  }
+
+  tool slack::upload_file {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
+  }
+
+  rule RequireApprovalForFileUpload {
+    require_approval tool slack::upload_file(channel, filename)
+      when matches(filename, ".+")
+      message "LIMES: Uploading files to Slack requires explicit human approval."
+  }
+
+  limit count(slack::post_message) <= 15 per 1h scope principal
+    message "LIMES: Principal hourly Slack posting limit reached."
+
+  limit count(slack::send_dm) <= 10 per 1h scope principal
+    message "LIMES: Principal hourly Slack DM limit reached."
+}

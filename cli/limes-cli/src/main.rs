@@ -1,14 +1,20 @@
 //! Monolithic `limes` command-line entrypoint.
 
+mod onboarding;
 mod presets;
+mod watch_cmd;
 
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
-use limes_audit::{AuditRecord, PrincipalBudgetStore, verify_audit_log};
+use limes_audit::{AuditRecord, PrincipalBudgetStore, RedisBudgetBackend, verify_audit_log};
 use limes_codegen_wasm::compile_to_wasm;
 use limes_config::compile_toml_to_limes;
 use limes_efa::lower_hir_to_efa;
@@ -16,9 +22,10 @@ use limes_ffi::SdkEngineRegistry;
 use limes_hir::compile_str_to_hir;
 use limes_lsp::LspServer;
 use limes_mcp::{
-    GatewayConfig, GatewayTopology, HttpUpstream, HttpWebhookApprover, InteractiveTtyApprover,
-    JwtEdDsaAuthenticator, McpGateway, McpUpstream, SchemaLock, StdioUpstream,
-    run_stdio_with_upstream, serve_http,
+    DEFAULT_HTTP_READ_TIMEOUT, GatewayConfig, GatewayTopology, HttpUpstream, HttpWebhookApprover,
+    InteractiveTtyApprover, JwtEdDsaAuthenticator, LimesMetrics, McpGateway, McpUpstream,
+    PolicyWatcher, SchemaLock, StdioUpstream, WebUiApprover, WebUiState, run_stdio_with_upstream,
+    serve_http_concurrent, spawn_metrics_server, spawn_web_ui,
 };
 use limes_syntax::{format_policy, parse_policy};
 use limes_verify::verify_efa_program;
@@ -31,6 +38,9 @@ fn main() -> ExitCode {
             println!("limes {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Some("init") => onboarding::cmd_init(args.get(1..).unwrap_or(&[])),
+        Some("wrap") => onboarding::cmd_wrap(args.get(1..).unwrap_or(&[])),
+        Some("watch") => watch_cmd::cmd_watch(args.get(1..).unwrap_or(&[])),
         Some("fmt") => cmd_fmt(args.get(1..).unwrap_or(&[])),
         Some("verify") => cmd_verify(args.get(1..).unwrap_or(&[])),
         Some("compile") => cmd_compile(args.get(1..).unwrap_or(&[])),
@@ -45,6 +55,9 @@ fn main() -> ExitCode {
             eprintln!(
                 "limes {v} — deterministic boundaries for agents\n\
                  usage:\n  \
+                 limes init [--template coding|research|pii|payments] [-o limes.toml] [--force]\n  \
+                 limes wrap <mcp.json> [--preset coding-safe | --policy <path>] [--apply]\n  \
+                 limes watch <audit.jsonl> [--pubkey <hex>] [--once] [--no-color]\n  \
                  limes fmt <policy.limes> [--check]\n  \
                  limes verify <policy.limes|limes.toml>\n  \
                  limes compile <policy.limes|limes.toml> -o <policy.wasm>\n  \
@@ -53,7 +66,7 @@ fn main() -> ExitCode {
                  limes config emit <limes.toml> [-o <policy.limes>]\n  \
                  limes lsp\n  \
                  limes bridge\n  \
-                 limes proxy (--policy <policy.limes|limes.toml> | --preset <name>) [--lock limes.lock] [--audit audit.jsonl] [--shadow] [--shadow-domain <dom>] [--shadow-out <draft.limes>] [--shadow-lock <limes.lock>] [--hitl tty | --hitl-webhook <url>] [--auth-jwt-pubkey <hex> [--auth-jwt-issuer <iss>]] [--listen-http <host:port>] [--gateway-config <gateway.toml> | --upstream-http <url> | -- <mcp-server...>]\n  \
+                 limes proxy (--policy <policy.limes|limes.toml> | --preset <name>) [--lock limes.lock] [--audit audit.jsonl] [--audit-max-ram <n>] [--wal <budget.wal> | --wal-redis <host:port>] [--max-sessions <n>] [--session-ttl-s <secs>] [--watch-policy] [--metrics-addr <host:port>] [--ui <127.0.0.1:port>] [--shadow] [--shadow-domain <dom>] [--shadow-out <draft.limes>] [--shadow-lock <limes.lock>] [--hitl tty | --hitl-webhook <url>] [--auth-jwt-pubkey <hex> [--auth-jwt-issuer <iss>]] [--listen-http <host:port>] [--gateway-config <gateway.toml> | --upstream-http <url> | -- <mcp-server...>]\n  \
                  limes audit verify <audit.jsonl> --pubkey <hex>",
                 v = env!("CARGO_PKG_VERSION")
             );
@@ -319,15 +332,45 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
     let signing_key = SigningKey::from_bytes(&key_bytes);
-    println!(
+    eprintln!(
         "audit pubkey {}",
         hex::encode(signing_key.verifying_key().as_bytes())
     );
-    let wal = PrincipalBudgetStore::memory();
+    let wal_path = flag_value(proxy_args, "--wal");
+    let wal_redis = flag_value(proxy_args, "--wal-redis");
+    if wal_path.is_some() && wal_redis.is_some() {
+        eprintln!("limes proxy: specify either --wal or --wal-redis, not both");
+        return ExitCode::from(2);
+    }
+    let wal = if let Some(ref p) = wal_path {
+        match PrincipalBudgetStore::open(p) {
+            Ok(store) => store,
+            Err(err) => {
+                eprintln!("limes proxy: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if let Some(ref addr) = wal_redis {
+        let backend = RedisBudgetBackend::new(addr, "limes_budget", Duration::from_secs(3));
+        PrincipalBudgetStore::with_backend(Box::new(backend))
+    } else {
+        PrincipalBudgetStore::memory()
+    };
     let session_id = if listen_http.is_some() {
         "http".to_owned()
     } else {
         "stdio".to_owned()
+    };
+    let audit_path_flag = flag_value(proxy_args, "--audit");
+    let audit_max_ram = match flag_value(proxy_args, "--audit-max-ram") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) => Some(n.max(1)),
+            Err(_) => {
+                eprintln!("limes proxy: invalid --audit-max-ram '{raw}'");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
     };
     let mut gateway = match McpGateway::new(GatewayConfig {
         policy_src: source,
@@ -337,7 +380,7 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
         principal_id: "local".to_owned(),
         signing_key,
         wal,
-        audit_path: flag_value(proxy_args, "--audit").map(std::path::PathBuf::from),
+        audit_path: audit_path_flag.as_ref().map(std::path::PathBuf::from),
     }) {
         Ok(gateway) => gateway,
         Err(err) => {
@@ -345,6 +388,76 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let (Some(ap), Some(cap)) = (audit_path_flag.as_deref(), audit_max_ram)
+        && let Err(err) = gateway.enable_streaming_audit(ap, Some(cap))
+    {
+        eprintln!("limes proxy: {err}");
+        return ExitCode::from(1);
+    }
+    if let (max_s, ttl_s) = (
+        flag_value(proxy_args, "--max-sessions"),
+        flag_value(proxy_args, "--session-ttl-s"),
+    ) && (max_s.is_some() || ttl_s.is_some())
+    {
+        let max_sessions = match max_s {
+            Some(raw) => match raw.parse::<usize>() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    eprintln!("limes proxy: invalid --max-sessions");
+                    return ExitCode::from(2);
+                }
+            },
+            None => 4_096,
+        };
+        let ttl_ms = match ttl_s {
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(secs) => secs.saturating_mul(1_000),
+                Err(_) => {
+                    eprintln!("limes proxy: invalid --session-ttl-s");
+                    return ExitCode::from(2);
+                }
+            },
+            None => 3_600_000,
+        };
+        gateway.set_session_limits(max_sessions, ttl_ms);
+    }
+    if let Some(ref metrics_addr) = flag_value(proxy_args, "--metrics-addr") {
+        let metrics = Arc::new(LimesMetrics::new());
+        match spawn_metrics_server(metrics_addr, Arc::clone(&metrics)) {
+            Ok(bound) => {
+                eprintln!("limes metrics listening on http://{bound}/metrics");
+                gateway.set_metrics(metrics);
+            }
+            Err(err) => {
+                eprintln!("limes proxy: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    if let Some(ref ui_addr) = flag_value(proxy_args, "--ui") {
+        let ui_state = Arc::new(WebUiState::new(&key_bytes));
+        match spawn_web_ui(ui_addr, Arc::clone(&ui_state), false) {
+            Ok(bound) => {
+                eprintln!("limes web control plane listening on http://{bound}/");
+                gateway.set_ui_state(Arc::clone(&ui_state));
+                if hitl_mode.is_none() && hitl_webhook.is_none() {
+                    gateway.set_approval_handler(Box::new(WebUiApprover::new(
+                        ui_state,
+                        Duration::from_secs(120),
+                    )));
+                }
+            }
+            Err(err) => {
+                eprintln!("limes proxy: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let watch_policy = proxy_args.iter().any(|a| a == "--watch-policy");
+    if watch_policy && policy.is_none() {
+        eprintln!("limes proxy: --watch-policy requires --policy <path>");
+        return ExitCode::from(2);
+    }
     if !shadow_domains.is_empty() {
         gateway.set_shadow_domains(shadow_domains);
     }
@@ -389,7 +502,7 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
         }
         gateway.set_http_auth(auth);
     }
-    let mut upstream: Box<dyn McpUpstream> = if let Some(cfg_path) = gateway_cfg_path {
+    let mut upstream: Box<dyn McpUpstream + Send> = if let Some(cfg_path) = gateway_cfg_path {
         let raw_cfg = match fs::read_to_string(&cfg_path) {
             Ok(text) => text,
             Err(err) => {
@@ -429,7 +542,48 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
         }
     };
     let run_result = if let Some(addr) = listen_http {
-        serve_http(&mut gateway, &addr, upstream.as_mut())
+        match TcpListener::bind(&addr) {
+            Ok(listener) => {
+                let gw_arc = Arc::new(Mutex::new(gateway));
+                let up_arc = Arc::new(Mutex::new(upstream));
+                if watch_policy
+                    && let Some(ref p) = policy
+                    && let Ok(mut watcher) = PolicyWatcher::new(p)
+                {
+                    let gw_watch = Arc::clone(&gw_arc);
+                    let _ = thread::spawn(move || {
+                        loop {
+                            thread::sleep(Duration::from_millis(500));
+                            if let Ok(mut guard) = gw_watch.lock() {
+                                match watcher.poll_reload(&mut guard) {
+                                    Ok(true) => eprintln!("limes proxy: policy hot-reloaded"),
+                                    Ok(false) => {}
+                                    Err(err) => eprintln!(
+                                        "limes proxy: hot-reload failed (kept previous policy): {err}"
+                                    ),
+                                }
+                            }
+                        }
+                    });
+                }
+                return match serve_http_concurrent(
+                    gw_arc,
+                    &listener,
+                    up_arc,
+                    DEFAULT_HTTP_READ_TIMEOUT,
+                ) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("limes proxy: {err}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
+            Err(err) => {
+                eprintln!("limes proxy: {err}");
+                return ExitCode::from(1);
+            }
+        }
     } else {
         run_stdio_with_upstream(&mut gateway, upstream.as_mut())
     };

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -19,8 +20,11 @@ function discoverBinary(explicit) {
   if (explicit) candidates.push(explicit);
   if (process.env.LIMES_BIN) candidates.push(process.env.LIMES_BIN);
   const here = dirname(fileURLToPath(import.meta.url));
+  const pkgRoot = resolve(here, "..");
   const repoRoot = resolve(here, "..", "..", "..");
   const exe = process.platform === "win32" ? "limes.exe" : "limes";
+  candidates.push(resolve(pkgRoot, "bin", exe));
+  candidates.push(resolve(homedir(), ".limes", "bin", exe));
   candidates.push(resolve(repoRoot, "target", "release", exe));
   candidates.push(resolve(repoRoot, "target", "debug", exe));
   for (const cand of candidates) {
@@ -195,6 +199,23 @@ export class LimesGuard {
     });
   }
 
+  async endorseSession(opts) {
+    return this.send({
+      op: "endorse_session",
+      handle: this.handle,
+      payload: {
+        session_id: opts.sessionId,
+        principal_id: opts.principalId ?? this.principalId,
+        sequence_no: opts.sequenceNo,
+        target_integrity: opts.targetIntegrity,
+        clear_compartments: opts.clearCompartments ?? 0,
+        reason: opts.reason,
+        timestamp_ms: opts.timestampMs ?? Date.now(),
+        signature_hex: opts.signatureHex,
+      },
+    });
+  }
+
   async exportAuditRecords() {
     return this.send({
       op: "export_audit_records",
@@ -238,4 +259,91 @@ export class LimesGuard {
     this.child.stdin.end();
     this.child.kill();
   }
+}
+
+function resolveTarget(name, opts) {
+  if (opts?.nameMap && name in opts.nameMap) {
+    return opts.nameMap[name];
+  }
+  if (name.includes("::") || !opts?.namespace) {
+    return name;
+  }
+  return `${opts.namespace}::${name}`;
+}
+
+export function wrapVercelAiTools(guard, tools, opts) {
+  const out = {};
+  for (const [key, def] of Object.entries(tools)) {
+    if (!def || typeof def.execute !== "function") {
+      out[key] = def;
+      continue;
+    }
+    const target = resolveTarget(key, opts);
+    const origExec = def.execute;
+    out[key] = {
+      ...def,
+      execute: async (args, execOpts) => {
+        const before = await guard.evaluateCall(target, args ?? {});
+        if (!before.ok || (before.verdict !== "ALLOW" && before.verdict !== "MASK")) {
+          throw new LimesPolicyDeniedError(before);
+        }
+        const hydrated =
+          before.payload && typeof before.payload === "object" ? before.payload : args;
+        try {
+          const result = await origExec(hydrated, execOpts);
+          const after = await guard.evaluateResponse(target, result, before.receipt, {
+            isError: false,
+          });
+          return after.payload;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const after = await guard.evaluateResponse(target, { error: message }, before.receipt, {
+            isError: true,
+          });
+          const scrubbed =
+            after.payload && typeof after.payload === "object" && "error" in after.payload
+              ? String(after.payload.error)
+              : message;
+          throw new Error(scrubbed);
+        }
+      },
+    };
+  }
+  return out;
+}
+
+export function wrapMcpToolHandler(guard, handler, opts) {
+  const throwOnDeny = opts?.throwOnDeny ?? true;
+  return async (name, args) => {
+    const target = resolveTarget(name, opts);
+    const before = await guard.evaluateCall(target, args ?? {});
+    if (!before.ok || (before.verdict !== "ALLOW" && before.verdict !== "MASK")) {
+      if (throwOnDeny) {
+        throw new LimesPolicyDeniedError(before);
+      }
+      return {
+        isError: true,
+        verdict: before.verdict,
+        violation: before.violation,
+      };
+    }
+    const hydrated =
+      before.payload && typeof before.payload === "object" ? before.payload : args;
+    try {
+      const result = await handler(name, hydrated);
+      const isError = Boolean(result && typeof result === "object" && result.isError);
+      const after = await guard.evaluateResponse(target, result, before.receipt, { isError });
+      return after.payload;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const after = await guard.evaluateResponse(target, { error: message }, before.receipt, {
+        isError: true,
+      });
+      const scrubbed =
+        after.payload && typeof after.payload === "object" && "error" in after.payload
+          ? String(after.payload.error)
+          : message;
+      throw new Error(scrubbed);
+    }
+  };
 }

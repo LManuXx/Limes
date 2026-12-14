@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use limes_audit::{AuditEvent, AuditLogger};
-use limes_mcp::{GatewayConfig, McpGateway, McpUpstream, serve_http};
+use limes_mcp::{GatewayConfig, McpGateway, McpUpstream, serve_http_listener};
 use serde_json::Value;
 
 fn bin() -> Command {
@@ -285,26 +285,26 @@ done"#;
 
 #[test]
 fn proxy_listen_http_and_upstream_http_handle_session_id_and_sse() {
-    let backend_addr = free_addr();
+    let backend_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap().to_string();
     let proxy_addr = free_addr();
     let policy_src =
         "policy HttpCli {\n  default deny\n  tool crm::read {\n    allow_call\n  }\n}\n";
 
-    let backend_bind = backend_addr.clone();
+    let mut backend_gw = McpGateway::new(GatewayConfig {
+        policy_src: policy_src.to_owned(),
+        lock: None,
+        shadow: false,
+        session_id: "backend".to_owned(),
+        principal_id: "p-backend".to_owned(),
+        signing_key: SigningKey::from_bytes(&[5_u8; 32]),
+        wal: limes_audit::PrincipalBudgetStore::memory(),
+        audit_path: None,
+    })
+    .unwrap();
     thread::spawn(move || {
-        let mut backend_gw = McpGateway::new(GatewayConfig {
-            policy_src: policy_src.to_owned(),
-            lock: None,
-            shadow: false,
-            session_id: "backend".to_owned(),
-            principal_id: "p-backend".to_owned(),
-            signing_key: SigningKey::from_bytes(&[5_u8; 32]),
-            wal: limes_audit::PrincipalBudgetStore::memory(),
-            audit_path: None,
-        })
-        .unwrap();
         let mut stub = StubUpstream;
-        let _ = serve_http(&mut backend_gw, &backend_bind, &mut stub);
+        let _ = serve_http_listener(&mut backend_gw, &backend_listener, &mut stub);
     });
 
     let policy = temp("http-cli-policy.limes");
@@ -552,4 +552,273 @@ per = "session"
     let _ = fs::remove_file(&toml_path);
     let _ = fs::remove_file(&emitted_path);
     let _ = fs::remove_file(&wasm_path);
+}
+
+#[test]
+fn init_scaffolds_and_verifies_all_four_templates() {
+    let pid = std::process::id();
+    for template in ["coding", "research", "pii", "payments"] {
+        let out_path = std::env::temp_dir().join(format!("limes-cli-{pid}-init-{template}.toml"));
+        let _ = fs::remove_file(&out_path);
+
+        let st = bin()
+            .args([
+                "init",
+                "--template",
+                template,
+                "-o",
+                out_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            st.status.success(),
+            "init {template} failed: {}",
+            String::from_utf8_lossy(&st.stderr)
+        );
+        assert!(out_path.is_file());
+
+        // Refuses overwrite without --force:
+        let dup = bin()
+            .args([
+                "init",
+                "--template",
+                template,
+                "-o",
+                out_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(!dup.success());
+
+        // Overwrites cleanly with --force:
+        let forced = bin()
+            .args([
+                "init",
+                "--template",
+                template,
+                "-o",
+                out_path.to_str().unwrap(),
+                "--force",
+            ])
+            .status()
+            .unwrap();
+        assert!(forced.success());
+
+        // Generated limes.toml must pass `limes verify` cleanly:
+        let ver = bin()
+            .args(["verify", out_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            ver.status.success(),
+            "verify {template} failed: {}",
+            String::from_utf8_lossy(&ver.stderr)
+        );
+
+        let _ = fs::remove_file(&out_path);
+    }
+}
+
+#[test]
+fn wrap_mcp_config_dry_run_apply_backup_and_idempotency() {
+    let cfg_path = temp("claude-desktop-config.json");
+    let bak_path = std::path::PathBuf::from(format!("{}.bak", cfg_path.display()));
+    let _ = fs::remove_file(&cfg_path);
+    let _ = fs::remove_file(&bak_path);
+
+    let initial = serde_json::json!({
+        "mcpServers": {
+            "filesystem": {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+            },
+            "remote_sse": {
+                "url": "https://example.com/mcp"
+            },
+            "github": {
+                "command": "docker",
+                "args": ["run", "-i", "--rm", "ghcr.io/github/github-mcp-server"]
+            }
+        }
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+    // Dry-run prints preview without touching disk:
+    let dry = bin()
+        .args([
+            "wrap",
+            cfg_path.to_str().unwrap(),
+            "--preset",
+            "coding-safe",
+            "--limes-bin",
+            "/usr/local/bin/limes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_stdout.contains("/usr/local/bin/limes"));
+    assert!(!bak_path.exists());
+
+    // Apply writes .bak and wraps both stdio entries while skipping remote_sse:
+    let applied = bin()
+        .args([
+            "wrap",
+            cfg_path.to_str().unwrap(),
+            "--preset",
+            "coding-safe",
+            "--limes-bin",
+            "/usr/local/bin/limes",
+            "--audit",
+            "/tmp/limes-wrap-audit.jsonl",
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert!(bak_path.is_file());
+
+    let updated: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        updated["mcpServers"]["filesystem"]["command"],
+        "/usr/local/bin/limes"
+    );
+    let fs_args = updated["mcpServers"]["filesystem"]["args"]
+        .as_array()
+        .unwrap();
+    assert_eq!(fs_args[0], "proxy");
+    assert_eq!(fs_args[1], "--preset");
+    assert_eq!(fs_args[2], "coding-safe");
+    assert!(fs_args.iter().any(|v| v == "--"));
+    assert!(fs_args.iter().any(|v| v == "npx"));
+    // Remote URL entry stays untouched:
+    assert_eq!(
+        updated["mcpServers"]["remote_sse"]["url"],
+        "https://example.com/mcp"
+    );
+
+    // Second `--apply` must be idempotent (no double-wrapping!):
+    let second = bin()
+        .args([
+            "wrap",
+            cfg_path.to_str().unwrap(),
+            "--preset",
+            "coding-safe",
+            "--limes-bin",
+            "/usr/local/bin/limes",
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(second.status.success());
+    let second_stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        second_stdout.contains("wrapped 0 MCP server(s)") && second_stdout.contains("3 skipped"),
+        "{second_stdout}"
+    );
+
+    let _ = fs::remove_file(&cfg_path);
+    let _ = fs::remove_file(&bak_path);
+}
+
+#[test]
+fn watch_verifies_audit_chain_and_detects_tamper() {
+    let policy = temp("watch-policy.limes");
+    let audit = temp("watch-audit.jsonl");
+    let _ = fs::remove_file(&audit);
+
+    fs::write(
+        &policy,
+        "policy WatchTest {\n  default deny\n  tool fs::read { allow_call }\n}\n",
+    )
+    .unwrap();
+
+    // Run a short stdio proxy session using a python one-liner mock upstream to emit a real audit log:
+    let mut child = bin()
+        .args([
+            "proxy",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--audit",
+            audit.to_str().unwrap(),
+            "--audit-max-ram",
+            "16",
+            "--max-sessions",
+            "32",
+            "--session-ttl-s",
+            "60",
+            "--",
+            "python3",
+            "-u",
+            "-c",
+            "import sys,json\nfor line in sys.stdin:\n req=json.loads(line)\n print(json.dumps({'jsonrpc':'2.0','id':req.get('id'),'result':{'content':[{'type':'text','text':'ok'}]}}), flush=True)\n",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"fs::read","arguments":{{"path":"/workspace/a.txt"}}}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"shell::exec","arguments":{{"command":"id"}}}}}}"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "proxy failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(audit.is_file());
+
+    // `limes watch --once --no-color` succeeds and prints ALLOW + DENY events:
+    let watch_ok = bin()
+        .args(["watch", audit.to_str().unwrap(), "--once", "--no-color"])
+        .output()
+        .unwrap();
+    assert!(
+        watch_ok.status.success(),
+        "watch failed: {}",
+        String::from_utf8_lossy(&watch_ok.stderr)
+    );
+    let watch_stdout = String::from_utf8_lossy(&watch_ok.stdout);
+    assert!(watch_stdout.contains("fs::read"), "{watch_stdout}");
+    assert!(watch_stdout.contains("shell::exec"), "{watch_stdout}");
+    assert!(watch_stdout.contains("DENY"), "{watch_stdout}");
+
+    // Tamper with audit.jsonl -> `limes watch --once` MUST fail with non-zero exit:
+    let raw = fs::read_to_string(&audit).unwrap();
+    let tampered = raw.replacen("shell::exec", "fs::read", 1);
+    fs::write(&audit, tampered).unwrap();
+
+    let watch_bad = bin()
+        .args(["watch", audit.to_str().unwrap(), "--once", "--no-color"])
+        .output()
+        .unwrap();
+    assert!(!watch_bad.status.success());
+    let bad_stderr = String::from_utf8_lossy(&watch_bad.stderr);
+    assert!(bad_stderr.contains("AUDIT TAMPER"), "{bad_stderr}");
+
+    let _ = fs::remove_file(&policy);
+    let _ = fs::remove_file(&audit);
 }

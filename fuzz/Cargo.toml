@@ -1,0 +1,38 @@
+[package]
+name = "limes-fuzz"
+version = "0.1.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+limes-config = { path = "../crates/limes-config" }
+limes-extractors = { path = "../crates/limes-extractors" }
+limes-hir = { path = "../crates/limes-hir" }
+limes-mcp = { path = "../adapters/limes-mcp" }
+limes-syntax = { path = "../crates/limes-syntax" }
+limes-types = { path = "../crates/limes-types" }
+limes-vault = { path = "../crates/limes-vault" }
+
+[[bin]]
+name = "fuzz_parser"
+path = "fuzz_targets/fuzz_parser.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_shell_ast"
+path = "fuzz_targets/fuzz_shell_ast.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_extractors"
+path = "fuzz_targets/fuzz_extractors.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_http"
+path = "fuzz_targets/fuzz_http.rs"
+doc = false

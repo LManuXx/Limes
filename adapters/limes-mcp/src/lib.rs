@@ -5,10 +5,13 @@ mod gateway;
 mod hitl;
 mod http;
 mod lockfile;
+mod metrics;
 mod multi;
 mod protocol;
 mod shadow;
 mod stdio;
+mod ui;
+mod watch;
 
 pub use auth::{AuthError, JwtEdDsaAuthenticator, VerifiedPrincipal, sign_jwt_eddsa};
 pub use gateway::{
@@ -17,8 +20,14 @@ pub use gateway::{
 pub use hitl::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, HttpWebhookApprover, InteractiveTtyApprover,
 };
-pub use http::{HttpUpstream, handle_http_body, http_roundtrip, serve_http, serve_http_listener};
+pub use http::{
+    DEFAULT_HTTP_READ_TIMEOUT, DEFAULT_HTTP_WRITE_TIMEOUT, HttpUpstream, MAX_CONCURRENT_HTTP,
+    handle_http_body, http_roundtrip, serve_http, serve_http_concurrent, serve_http_listener,
+};
 pub use lockfile::{LockError, SchemaLock, fingerprint_tool};
+pub use metrics::{LimesMetrics, spawn_metrics_server};
 pub use multi::{GatewayTopology, MultiUpstreamRouter, UpstreamEndpoint, UpstreamSpec};
 pub use protocol::{CapabilityCall, Inbound, classify, split_inbound};
 pub use stdio::{StdioUpstream, run_stdio_proxy, run_stdio_with_upstream};
+pub use ui::{PendingApproval, UiEvent, WebUiApprover, WebUiState, spawn_web_ui};
+pub use watch::PolicyWatcher;

@@ -13,3 +13,6 @@ authors = [{ name = "Manuel Neto Romero" }]
 
 [tool.setuptools.packages.find]
 include = ["limes_guard*"]
+
+[tool.setuptools.package-data]
+limes_guard = ["_native/*.so", "_native/*.dylib", "_native/*.dll"]

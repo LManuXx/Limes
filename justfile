@@ -23,9 +23,18 @@ doc:
 bench:
     cargo run --release -p limes-adversarial --example latency_bench
 
-# Run extreme adversarial, chaos, fuzz, and 50k-call soak test bench (X1-X11)
+# Run extreme adversarial, chaos, fuzz, and 50k-call soak test bench (X1-X16)
 extreme:
     bash tests/adversarial/extreme.sh
+
+# Formally verify all production MCP policy packs (GitHub, Postgres, Slack, Stripe)
+verify-packs:
+    cargo build --release -p limes-cli
+    for f in policies/packs/*.limes; do ./target/release/limes verify "$f" || exit 1; done
+
+# Run 30-second Coding-Agent Shield demo (init + wrap + coding-safe + watch)
+demo-coding:
+    bash demos/coding-shield/run.sh
 
 # Build deployable Envoy Proxy-Wasm v0.2.1 filter (wasm32-unknown-unknown)
 envoy-wasm:

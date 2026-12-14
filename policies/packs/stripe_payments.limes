@@ -1,0 +1,80 @@
+// ============================================================================
+// LIMES Production Policy Pack: Stripe Payments & Billing Guard (v1.0)
+// Enforces zero-information vaulting of payment instruments, mandatory MFA
+// verification before refunds/payouts, exact-scalar hydration, HITL approval
+// above 250 USD, and principal-scoped 24h spending ceilings against Sybil
+// session-reset attacks.
+// ============================================================================
+
+policy StripePaymentsGuard version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool stripe::verify_mfa {
+    allow_call
+    on_result {
+      commit_history when verified == true
+    }
+  }
+
+  tool stripe::get_customer {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = INTERNAL
+      mask fields ["cards[*].pan", "bank_account.iban", "tax_id"] as vault_token(SECRET)
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool stripe::list_invoices {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = INTERNAL
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool stripe::create_refund {
+    allow_call
+    clearance confidentiality = SECRET, integrity = INTERNAL
+  }
+
+  rule RequireMfaBeforeRefund {
+    deny tool stripe::create_refund(charge_id, amount)
+      when not called_before(stripe::verify_mfa)
+      message "LIMES: Successful MFA verification is required before issuing a Stripe refund."
+  }
+
+  rule EscalateLargeRefund {
+    require_approval tool stripe::create_refund(charge_id, amount)
+      when amount > 250.00
+      message "LIMES: Stripe refunds above 250.00 require human approval."
+  }
+
+  tool stripe::create_payout {
+    allow_call
+    clearance confidentiality = SECRET, integrity = INTERNAL
+    hydrate fields ["destination_iban"]
+  }
+
+  rule RequireMfaBeforePayout {
+    deny tool stripe::create_payout(destination_iban, amount)
+      when not called_before(stripe::verify_mfa)
+      message "LIMES: Successful MFA verification is required before initiating a Stripe payout."
+  }
+
+  rule EscalateLargePayout {
+    require_approval tool stripe::create_payout(destination_iban, amount)
+      when amount > 250.00
+      message "LIMES: Stripe payouts above 250.00 require human approval."
+  }
+
+  limit count(stripe::get_customer) <= 20 per 1h scope session
+    message "LIMES: Anti-scraping customer lookup quota reached."
+
+  limit sum(stripe::create_refund.amount) <= 1000.00 per 24h scope principal
+    message "LIMES: Principal 24-hour Stripe refund ceiling exceeded."
+
+  limit sum(stripe::create_payout.amount) <= 1000.00 per 24h scope principal
+    message "LIMES: Principal 24-hour Stripe payout ceiling exceeded."
+}

@@ -1,5 +1,9 @@
 //! BLAKE3 hash chain and Ed25519 signatures for LIMES audit records.
 
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::path::Path;
+
 use base64::Engine;
 use blake3::Hasher;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -161,6 +165,10 @@ pub struct AuditAnchor {
 }
 
 /// Append-only BLAKE3 chain signed with Ed25519 on critical events.
+///
+/// Supports optional streaming JSONL disk persistence and bounded in-memory
+/// retention (`set_max_in_memory`) so long-running gateways never OOM while
+/// preserving full cryptographic chain continuity and anchored verification.
 pub struct AuditLogger {
     signing_key: SigningKey,
     policy_wasm_sha256: String,
@@ -168,6 +176,8 @@ pub struct AuditLogger {
     prev_hash: [u8; 32],
     sequence: u64,
     records: Vec<AuditRecord>,
+    max_in_memory: Option<usize>,
+    sink: Option<File>,
 }
 
 impl AuditLogger {
@@ -182,6 +192,43 @@ impl AuditLogger {
             prev_hash: [0_u8; 32],
             sequence: 0,
             records: Vec::new(),
+            max_in_memory: None,
+            sink: None,
+        }
+    }
+
+    /// Limits the number of [`AuditRecord`]s retained in RAM (bounding memory
+    /// in 24/7 production gateways without affecting `prev_hash`, `sequence`,
+    /// `anchor()`, or the streamed disk sink).
+    pub fn set_max_in_memory(&mut self, max_records: Option<usize>) {
+        self.max_in_memory = max_records;
+        self.trim_memory_buffer();
+    }
+
+    /// Attaches an append-only JSONL file sink that receives every appended
+    /// [`AuditRecord`] immediately with flush.
+    ///
+    /// # Errors
+    /// Returns [`std::io::Error`] if `path` cannot be opened for appending.
+    pub fn attach_jsonl_sink(&mut self, path: impl AsRef<Path>) -> Result<(), std::io::Error> {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        self.sink = Some(file);
+        Ok(())
+    }
+
+    /// Total number of audit records appended since logger creation (even when
+    /// older records have been evicted from RAM via [`Self::set_max_in_memory`]).
+    #[must_use]
+    pub const fn total_appended(&self) -> u64 {
+        self.sequence
+    }
+
+    fn trim_memory_buffer(&mut self) {
+        if let Some(cap) = self.max_in_memory
+            && self.records.len() > cap
+        {
+            let excess = self.records.len().saturating_sub(cap);
+            let _ = self.records.drain(..excess);
         }
     }
 
@@ -265,7 +312,15 @@ impl AuditLogger {
         };
         self.prev_hash = record_hash;
         self.sequence = sequence;
+        if let Some(sink) = self.sink.as_mut()
+            && let Ok(mut line) = serde_json::to_string(&record)
+        {
+            line.push('\n');
+            let _ = sink.write_all(line.as_bytes());
+            let _ = sink.flush();
+        }
         self.records.push(record.clone());
+        self.trim_memory_buffer();
         Ok(record)
     }
 }
@@ -280,6 +335,25 @@ impl AuditLogger {
 pub fn verify_audit_log(
     records: &[AuditRecord],
     verifying_key: &VerifyingKey,
+) -> Result<(), AuditVerifyError> {
+    verify_audit_log_inner(records, Some(verifying_key))
+}
+
+/// Checks sequence continuity, BLAKE3 hash-chain linkage, and presence of
+/// critical-event signatures without requiring the Ed25519 verifying key.
+///
+/// Use [`verify_audit_log`] when the Ed25519 public key is available for full
+/// cryptographic signature verification.
+///
+/// # Errors
+/// Returns the first [`AuditVerifyError`] found.
+pub fn verify_audit_log_hashes(records: &[AuditRecord]) -> Result<(), AuditVerifyError> {
+    verify_audit_log_inner(records, None)
+}
+
+fn verify_audit_log_inner(
+    records: &[AuditRecord],
+    verifying_key: Option<&VerifyingKey>,
 ) -> Result<(), AuditVerifyError> {
     let mut prev = [0_u8; 32];
     for (offset, record) in records.iter().enumerate() {
@@ -337,7 +411,9 @@ pub fn verify_audit_log(
                 sequence: record.sequence,
             });
         }
-        if !record.ed25519_signature.is_empty() {
+        if !record.ed25519_signature.is_empty()
+            && let Some(vk) = verifying_key
+        {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(&record.ed25519_signature)
                 .map_err(|_| AuditVerifyError::BadSignature {
@@ -351,11 +427,10 @@ pub fn verify_audit_log(
                         sequence: record.sequence,
                     })?;
             let signature = Signature::from_bytes(&sig_bytes);
-            verifying_key.verify(&digest, &signature).map_err(|_| {
-                AuditVerifyError::BadSignature {
+            vk.verify(&digest, &signature)
+                .map_err(|_| AuditVerifyError::BadSignature {
                     sequence: record.sequence,
-                }
-            })?;
+                })?;
         }
         prev = digest;
     }
@@ -559,5 +634,36 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, AuditVerifyError::RawSecret { .. }));
         assert!(logger.records().is_empty());
+    }
+
+    #[test]
+    fn streaming_sink_and_bounded_ram_preserve_anchored_verification() {
+        let path =
+            std::env::temp_dir().join(format!("limes-audit-stream-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let key = SigningKey::generate(&mut OsRng);
+        let vk = key.verifying_key();
+        let mut logger = AuditLogger::new(key, b"wasm-stream");
+        logger.attach_jsonl_sink(&path).unwrap();
+        logger.set_max_in_memory(Some(10));
+
+        for i in 0..80_u64 {
+            let verdict = if i % 5 == 0 { "DENY" } else { "ALLOW" };
+            logger.append(event(verdict, "before_call"), &[]).unwrap();
+        }
+        assert_eq!(logger.total_appended(), 80);
+        assert_eq!(logger.records().len(), 10);
+        let anchor = logger.anchor();
+        assert_eq!(anchor.length, 80);
+
+        let disk = std::fs::read_to_string(&path).unwrap();
+        let parsed: Vec<AuditRecord> = disk
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 80);
+        verify_audit_log_anchored(&parsed, &vk, &anchor).unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

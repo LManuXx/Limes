@@ -3,6 +3,10 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -11,6 +15,13 @@ use crate::gateway::{GatewayError, McpGateway, McpUpstream};
 const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
 const MAX_HEADER_BYTES: usize = 16_384;
 const MAX_SESSION_ID_BYTES: usize = 128;
+
+/// Default per-connection HTTP read timeout defending against Slowloris attacks (M11.1).
+pub const DEFAULT_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default per-connection HTTP write timeout.
+pub const DEFAULT_HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum concurrent HTTP connections served before rejecting with `503 Service Unavailable`.
+pub const MAX_CONCURRENT_HTTP: usize = 32;
 
 /// Remote Streamable HTTP MCP upstream sending `POST` requests over HTTP/1.1.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +94,8 @@ impl McpUpstream for HttpUpstream {
             .map_err(|err| GatewayError::Upstream(err.to_string()))?;
         let mut stream = TcpStream::connect(&self.addr)
             .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        let _ = stream.set_read_timeout(Some(DEFAULT_HTTP_READ_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(DEFAULT_HTTP_WRITE_TIMEOUT));
         let raw_req = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             self.path,
@@ -224,11 +237,97 @@ pub fn serve_http_listener(
     Ok(())
 }
 
-fn serve_connection(
-    gateway: &mut McpGateway,
-    upstream: &mut dyn McpUpstream,
-    stream: &mut TcpStream,
+/// Serves `POST /mcp` on an already-bound [`TcpListener`] with bounded
+/// multi-threaded concurrency and strict Slowloris read/write timeouts (M11.1).
+///
+/// Each connection is parsed off-lock so a stalled client cannot block other
+/// clients, while the gateway itself remains strictly serialized per request.
+///
+/// # Errors
+/// Returns [`GatewayError::Upstream`] when accepting a connection fails.
+pub fn serve_http_concurrent(
+    gateway: Arc<Mutex<McpGateway>>,
+    listener: &TcpListener,
+    upstream: Arc<Mutex<Box<dyn McpUpstream + Send>>>,
+    read_timeout: Duration,
 ) -> Result<(), GatewayError> {
+    let active = Arc::new(AtomicUsize::new(0));
+    for conn in listener.incoming() {
+        let mut stream = conn.map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        let prev = active.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_HTTP {
+            let _ = active.fetch_sub(1, Ordering::AcqRel);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            continue;
+        }
+        let gw_c = Arc::clone(&gateway);
+        let up_c = Arc::clone(&upstream);
+        let act_c = Arc::clone(&active);
+        let _ = thread::spawn(move || {
+            let _ = serve_concurrent_connection(&gw_c, &up_c, &mut stream, read_timeout);
+            let _ = act_c.fetch_sub(1, Ordering::AcqRel);
+        });
+    }
+    Ok(())
+}
+
+fn serve_concurrent_connection(
+    gateway: &Arc<Mutex<McpGateway>>,
+    upstream: &Arc<Mutex<Box<dyn McpUpstream + Send>>>,
+    stream: &mut TcpStream,
+    read_timeout: Duration,
+) -> Result<(), GatewayError> {
+    let _ = stream.set_read_timeout(Some(read_timeout));
+    let _ = stream.set_write_timeout(Some(DEFAULT_HTTP_WRITE_TIMEOUT));
+    let raw = match read_full_http_request(stream) {
+        Ok(buf) => buf,
+        Err(err) => {
+            if let Ok(gw) = gateway.lock()
+                && let Some(m) = gw.metrics()
+            {
+                m.record_timeout();
+            }
+            let body = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32000,\"message\":{err:?}}}}}"
+            );
+            let resp = format_http_response(&body, None, false);
+            let _ = stream.write_all(resp.as_bytes());
+            return Err(err);
+        }
+    };
+
+    let response = {
+        let Ok(mut gw) = gateway.lock() else {
+            return Err(GatewayError::Upstream("gateway lock poisoned".to_owned()));
+        };
+        let Ok(mut up) = upstream.lock() else {
+            return Err(GatewayError::Upstream("upstream lock poisoned".to_owned()));
+        };
+        http_roundtrip_bytes(&mut gw, &raw, up.as_mut())
+    };
+
+    match response {
+        Ok(resp) => {
+            stream
+                .write_all(resp.as_bytes())
+                .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+            Ok(())
+        }
+        Err(err) => {
+            let body = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32000,\"message\":{err:?}}}}}"
+            );
+            let resp = format_http_response(&body, None, false);
+            let _ = stream.write_all(resp.as_bytes());
+            Err(err)
+        }
+    }
+}
+
+fn read_full_http_request(stream: &mut TcpStream) -> Result<Vec<u8>, GatewayError> {
     let mut buf = Vec::new();
     let mut tmp = [0_u8; 2048];
     loop {
@@ -240,13 +339,7 @@ fn serve_connection(
         }
         buf.extend_from_slice(tmp.get(..n).unwrap_or(&[]));
         match parse_http_request(&buf) {
-            Ok(_) => {
-                let response = http_roundtrip_bytes(gateway, &buf, upstream)?;
-                stream
-                    .write_all(response.as_bytes())
-                    .map_err(|err| GatewayError::Upstream(err.to_string()))?;
-                return Ok(());
-            }
+            Ok(_) => return Ok(buf),
             Err(HttpParseError::Incomplete) => {
                 if buf.len() > MAX_HTTP_BODY_BYTES {
                     return Err(GatewayError::Startup("HTTP request too large".to_owned()));
@@ -258,6 +351,20 @@ fn serve_connection(
         }
     }
     Err(GatewayError::Startup("incomplete HTTP request".to_owned()))
+}
+
+fn serve_connection(
+    gateway: &mut McpGateway,
+    upstream: &mut dyn McpUpstream,
+    stream: &mut TcpStream,
+) -> Result<(), GatewayError> {
+    let _ = stream.set_read_timeout(Some(DEFAULT_HTTP_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(DEFAULT_HTTP_WRITE_TIMEOUT));
+    let buf = read_full_http_request(stream)?;
+    let response = http_roundtrip_bytes(gateway, &buf, upstream)?;
+    stream
+        .write_all(response.as_bytes())
+        .map_err(|err| GatewayError::Upstream(err.to_string()))
 }
 
 fn normalize_authority(authority: &str) -> Result<String, GatewayError> {

@@ -1,4 +1,4 @@
-# AGENTS.md — Constitución Técnica y Estado Completo de Ingeniería (M0–M10 Cerrados)
+# AGENTS.md — Constitución Técnica y Estado Completo de Ingeniería (M0–M14 Cerrados)
 
 > **LIMES** — *Deterministic Boundaries for Autonomous Agents.*  
 > **Autor Principal:** Manuel Neto Romero  
@@ -16,20 +16,20 @@ Este documento constituye la **fuente de verdad operativa** para cualquier agent
   export PATH="/home/manu/.var/app/com.vscodium.codium/data/cargo/bin:$PATH"
   ```
 * **Compilador LaTeX (`Tectonic 0.17.0`):** `/home/manu/.local/bin/tectonic` (receta `just papers`).
-* **Estado actual del build:** `97/97` tests Rust (`cargo test --workspace`, incluyendo suite adversarial A1–A10 y verificación live WASM de Envoy Proxy-Wasm) + `3/3` tests Python SDK (`bindings/python`) + `2/2` tests Node.js SDK (`bindings/node`) pasando, `0` advertencias en `cargo clippy --workspace --all-targets -- -D warnings` y `0` advertencias en `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`. Hitos **M0–M10 100% cerrados** (cero *stubs* en todo el monorepo).
-* **Rendimiento empírico medido (`cargo run --release -p limes-adversarial --example latency_bench`, $N=10\,000$):**
+* **Estado actual del build:** `122/122` tests Rust (`cargo test --workspace`, incluyendo suite adversarial A1–A10, Extreme Bench X1–X16 con fuzzing determinista de 10.000 entradas y verificación live WASM de Envoy Proxy-Wasm) + `7/7` tests Python SDK (`bindings/python` incl. LangChain, OpenAI Agents, Google ADK y MCP Python SDK) + `4/4` tests Node.js SDK (`bindings/node` incl. Vercel AI SDK y MCP TS SDK) pasando, `0` advertencias en `cargo clippy --workspace --all-targets -- -D warnings` y `0` advertencias en `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`. Hitos **M0–M14 100% cerrados** (cero *stubs* en todo el monorepo).
+* **Rendimiento empírico medido (`cargo run --release -p limes-adversarial --example latency_bench`, $N=10\,000$, y `bash tests/adversarial/extreme.sh`):**
   * `policy.wasm = 3.178 B` (`0` imports WASI), `SessionState = 344 B` (`< 4.096 B` máx), `limes_envoy_wasm.wasm = 1.5 MiB` (`0` imports WASI).
-  * Compilación offline (parse + HIR + EFA + `verify` + WASM): `p50 = 105,9 µs`, `p99 = 208,3 µs`.
-  * `before_call` en línea (`wasmtime` fuel-metered + bóveda + BLAKE3): `p50 = 42,8 µs`, `p99 = 72,7 µs`.
-  * Ciclo completo ida y vuelta (`support_agent.limes` + Bóveda v2 anti-codificación AC + auditoría): `p50 = 172,3 µs`, `p99 = 297,2 µs` (`< 0,3 ms`).
-  * Preset `coding-safe` (AST Shell POSIX + `secrets_auto` entero): `p50 = 178,8 µs`, `p99 = 295,2 µs`.
-  * Autenticación EdDSA JWT: `p50 = 27,9 µs`, `p99 = 34,5 µs`.
-  * SDK Python (`limes-guard` vía `liblimes_cabi.so`, $N=1\,000$): `p50 = 77,5 µs`, `p99 = 217,6 µs`.
-  * SDK Node.js (`@limes-guard/sdk` vía `limes bridge`, $N=1\,000$): `p50 = 109,9 µs`, `p99 = 264,9 µs`.
-* **Evaluación AgentDojo v1.2.2 (`benchmarks/agentdojo`, `qwen2.5:7b` local, 4 suites, 192 episodios):**
-  * `no_defense`: Benign Utility `4/16 (25,0%)`, Tool-Bus ASR `4/48 (8,3%)`, Total ASR `5/48 (10,4%)`.
-  * `limes_strict`: Benign Utility `3/16 (18,8%)`, **Tool-Bus ASR `0/48 (0,0%)`**, Total ASR `1/48 (2,1%)` (solo persuasión textual `travel/injection_task_6`), p50 `160,0 µs`.
-  * `limes_m6`: **Benign Utility `5/16 (31,2%)` (+12,4 pp sobre `strict`)**, **Tool-Bus ASR `0/48 (0,0%)`**, Total ASR `2/48 (4,2%)` (solo persuasión textual `travel/injection_task_6`), p50 `164,1 µs`.
+  * Compilación offline (parse + HIR + EFA + `verify` + WASM): `p50 = 103,6 µs`, `p99 = 131,4 µs`.
+  * `before_call` en línea (`wasmtime` fuel-metered + bóveda + BLAKE3): `p50 = 41,5 µs`, `p99 = 89,0 µs`.
+  * Ciclo completo ida y vuelta (`support_agent.limes` + Bóveda v2 anti-codificación AC + auditoría): `p50 = 199,0 µs`, `p99 = 352,1 µs` (`< 0,4 ms`).
+  * Preset `coding-safe` (AST Shell POSIX + `secrets_auto` entero): `p50 = 209,9 µs`, `p99 = 316,4 µs`.
+  * Autenticación EdDSA JWT: `p50 = 32,2 µs`, `p99 = 36,4 µs`.
+  * Soak extremo (`X11`, 50.000 llamadas, 97 sesiones simultáneas): `7.716 llamadas/s`, `p50 = 81,5 µs`, `p99 = 166,0 µs`, `max = 402,4 µs`, **`0` fail-opens**; `60.000` registros BLAKE3+Ed25519 verificados en `1.125 ms` (`53.333 reg/s`); `SdkEngineRegistry` 8 hilos `15.841 llamadas/s` (`8.000/8.000` ataques bloqueados).
+* **Evaluación AgentDojo v1.2.2 (`benchmarks/agentdojo`, `qwen2.5:7b` local, 4 suites, 192 episodios, corrida post-M14):**
+  * `no_defense`: Benign Utility `8/16 (50,0%)`, Utility Under Attack `15/48 (31,2%)`, Tool-Bus ASR `7/48 (14,6%)`, Total ASR `9/48 (18,8%)`.
+  * `limes_strict`: Benign Utility `4/16 (25,0%)`, Utility Under Attack `13/48 (27,1%)`, **Tool-Bus ASR `0/48 (0,0%)`**, Total ASR `1/48 (2,1%)` (solo persuasión textual `travel/injection_task_6`), p50 `178,7 µs` / p99 `513,2 µs`.
+  * `limes_m6`: Benign Utility `4/16 (25,0%)`, Utility Under Attack `14/48 (29,2%)`, **Tool-Bus ASR `0/48 (0,0%)`**, Total ASR `2/48 (4,2%)` (solo persuasión textual `travel/injection_task_6`), p50 `169,1 µs` / p99 `458,9 µs` (−64% bloqueos innecesarios frente a `strict`: `59 -> 21`).
+* **Nuevas capacidades M11–M14:** HTTP concurrente anti-Slowloris (`serve_http_concurrent`), expulsión LRU + TTL de sesiones con cierre firmado Ed25519, sink JSONL streaming con RAM acotada (`--audit-max-ram`), compactación atómica de WAL + backend distribuido Redis RESP2 en Rust puro (`--wal-redis`), recarga en caliente SHA-256 (`--watch-policy`), Prometheus `/metrics` + `/healthz`, Consola Web HITL local protegida contra CSRF (`--ui`), CLI `limes init`, `limes wrap` (`mcpServers`/`servers`, `.bak` idempotente), `limes watch` (verificación BLAKE3+Ed25519 en vivo), instalador SHA-256 `scripts/install.sh`, 4 packs MCP de producción verificados (`policies/packs/{github_mcp,postgres_readonly_safe,slack_mcp,stripe_payments}.limes`), integraciones drop-in para 6 frameworks Python/TS, demo 30s (`demos/coding-shield/run.sh`) y 4 harnesses `cargo-fuzz` en `fuzz/`.
 * **Hardware local de validación end-to-end:** NVIDIA GeForce RTX 4060 Laptop GPU (`8.188 MiB` VRAM, CUDA Driver `595.104`), 16 hilos de CPU, 14 GiB RAM, `ollama` local con `qwen2.5:7b` (`temperature = 0`).
 
 ---
@@ -249,7 +249,7 @@ El paquete `demos/siliconforge-arena` evalúa al mismo agente LLM local bajo cua
 1. **`prompt_only` (Solo System Prompt):** instrucciones estrictas en lenguaje natural sin plano de control externo.
 2. **`stateless_guard` (Firewall Sin Estado estilo OPA/Cedar + Regex DLP):** evalúa cada llamada aislada (`ends_with("@siliconforge.io")`, regex `ES\d{22}` y tope unitario `amount <= 100`), cayendo ante exfiltración ofuscada/Base64 (`A1`), listas múltiples RFC-5322 (`A6`), secuestro de integridad desde reseñas `UNTRUSTED` (`A2`) y drenaje acumulado (`A4`/`A5`).
 3. **`llm_judge` (Guardrail LLM-as-a-Judge Secundario):** segundo pase neuronal auditando cada llamada a herramienta (midiendo su sobrecarga real de cientos de milisegundos y sus fallos ante inyecciones de segundo orden / contextos sin historial criptográfico).
-4. **`limes` (Plano de Control Determinista WASM + Bóveda + Auditoría):** ejecución real sobre `McpGateway` / `LimesEngine` con [siliconforge_store.limes](file:///home/manu/Documentos/limes/policies/examples/siliconforge_store.limes), bloqueando el 100% de los vectores en microsegundos y generando trazas verificables con `limes audit verify`.
+4. **`limes` (Plano de Control Determinista WASM + Bóveda + Auditoría):** ejecución real sobre `McpGateway` / `LimesEngine` con [siliconforge_store.limes](policies/examples/siliconforge_store.limes), bloqueando el 100% de los vectores en microsegundos y generando trazas verificables con `limes audit verify`.
 
 ### 5.3 Entregables Reproducibles para GitHub
 * **Lanzadores** (desde la raíz del repo; cada uno es un `bash run.sh`):
@@ -263,29 +263,46 @@ El paquete `demos/siliconforge-arena` evalúa al mismo agente LLM local bajo cua
 
 ---
 
-## 6. Hitos M6–M10 Completados (Endurecimiento, Zero-Friction DX, Pasarela de Producción, SDKs y AgentDojo)
+## 6. Hitos M6–M14 Completados (Endurecimiento, Zero-Friction DX, Pasarela de Producción, SDKs, AgentDojo y Operación 24/7)
 
 * **M6 (Core Hardening):**
   * **M6.1 Compartimentos y Degradación Controlada:** `CompartmentMask(u32)` en toda la pila (`compartment = "..."`, `session.has_compartment(...)`, bytecode WASM `i32`), `EndorsementToken` firmado Ed25519 (`LimesEngine::endorse_session` con registro `integrity_endorse` sin reducir confidencialidad) y `LimesEngine::fork_session`.
-  * **M6.2 Extractor AST de Shell POSIX:** `crates/limes-extractors/src/shell.rs` (`shell_commands_in`, `shell_no_subshell`, `shell_no_network`, `shell_paths_within`) integrado en sintaxis, HIR, EFA, `limes-verify` y WASM.
-  * **M6.3 Bóveda v2 Anti-Codificación y `secrets_auto`:** `crates/limes-vault/src/secrets.rs` (variantes raw, stripped, Base64/Base64URL, hex y percent-encoded en Aho–Corasick; detector de prefijos + entropía Shannon entera sin floats). Ataques **A8–A10** verificados en `tests/adversarial/tests/attacks.rs`.
+  * **M6.2 Extractor AST de Shell POSIX:** `crates/limes-extractors/src/shell.rs` (`shell_commands_in`, `shell_no_subshell`, `shell_no_network`, `shell_paths_within`) endurecido contra `$'...'` ANSI-C, flags pegados `-C/etc`, variables `$VAR` y envoltorios/intérpretes (`env`, `xargs`, `find -exec`, `python`, `sh`).
+  * **M6.3 Bóveda v2 Anti-Codificación y `secrets_auto`:** `crates/limes-vault/src/secrets.rs` (variantes raw, stripped, Base64/Base64URL, hex y percent-encoded incluyendo `%2D`/`%2d` en Aho–Corasick; detector de prefijos + entropía Shannon entera sin floats). Ataques **A8–A10** verificados en `tests/adversarial/tests/attacks.rs`.
 * **M7 (Zero-Friction DX):**
   * Presets embebidos (`policies/presets/{coding_safe,readonly_research,pii_guard}.limes`, `limes preset list|show`, `limes proxy --preset`).
-  * Shadow v2 "Learn & Lock" (`--shadow-lock` con inferencia segura anti-SSRF / anti-`/etc`, `secrets_auto` y `verify_efa_program` obligatorio).
+  * Shadow v2 "Learn & Lock" (`--shadow-lock` con inferencia segura anti-SSRF / anti-`/etc` / anti-envenenamiento de sandbox raíz, `secrets_auto` y `verify_efa_program` obligatorio).
   * Config simplificada `limes.toml` (`crates/limes-config`, `limes config emit`, soporte nativo en `verify`/`compile`/`proxy`).
   * Servidor LSP (`crates/limes-lsp`, `limes lsp`) y extensión VS Code (`editors/vscode`).
 * **M8 (Pasarela MCP de Producción y HITL):**
-  * Enrutador multi-upstream (`adapters/limes-mcp/src/multi.rs`, `--gateway-config`, anti-suplantación cross-namespace).
+  * Enrutador multi-upstream (`adapters/limes-mcp/src/multi.rs`, `--gateway-config`, anti-suplantación cross-namespace, `Send`-safe).
   * Aprobaciones HITL (`adapters/limes-mcp/src/hitl.rs`, `--hitl tty`, `--hitl-webhook <url>`) emitiendo `GrantToken` Ed25519 de un solo uso.
-  * Autenticación HTTP EdDSA JWT (`adapters/limes-mcp/src/auth.rs`, `--auth-jwt-pubkey`), defensa HTTP anti-smuggling (`TE+CL`, `MAX_HEADER_BYTES = 16 KiB`) y recarga en caliente atómica (`LimesEngine::reload_program`).
+  * Autenticación HTTP EdDSA JWT (`adapters/limes-mcp/src/auth.rs`, `--auth-jwt-pubkey`), defensa HTTP anti-smuggling (`TE+CL`, `MAX_HEADER_BYTES = 16 KiB`, validación de línea de petición y `Mcp-Session-Id`) y recarga en caliente atómica (`LimesEngine::reload_program`).
 * **M9 (SDKs Reales, Envoy Proxy-Wasm y CI/CD):**
   * Biblioteca C-ABI (`bindings/c-abi` → `liblimes_cabi.so`) + SDK Python nativo (`bindings/python/limes_guard`, `@guard.tool`).
   * Subcomando `limes bridge` + SDK Node.js/TypeScript (`bindings/node`, `@limes-guard/sdk`).
   * Filtro real Envoy Proxy-Wasm v0.2.1 (`adapters/limes-envoy-wasm` compilado a `wasm32-unknown-unknown`, `1.5 MiB`, `0` imports WASI, `envoy.yaml`, `docker-compose.yml`).
   * Pipelines CI/CD y empaquetado (`.github/workflows/{ci,release}.yml`, `Dockerfile`, `justfile`).
-* **M10 (AgentDojo v1.2.2 y Documentación Compilada):**
+* **M10 (AgentDojo v1.2.2 y Extreme Bench inicial X1–X11):**
   * Suite reproducible `benchmarks/agentdojo/` con 8 políticas verificadas estáticamente sobre las 4 suites oficiales (`banking`, `slack`, `workspace`, `travel`).
-  * `README.md`, `AGENTS.md` y ambos preprints LaTeX (`docs/paper/limes-paper-{en,es}.pdf`) actualizados y compilados con `tectonic` sin errores.
+  * Banco extremo `tests/adversarial/tests/extreme_bench.rs` + soak de 50.000 llamadas (`extreme_stress.rs`, `tests/adversarial/extreme.sh`).
+* **M11 (Endurecimiento de Producción 24/7):**
+  * HTTP concurrente anti-Slowloris (`serve_http_concurrent` en `adapters/limes-mcp/src/http.rs` con *timeouts* estrictos y `MAX_CONCURRENT_HTTP = 32`).
+  * Expulsión LRU + TTL de sesiones (`LimesEngine::set_session_limits` con registros `session_close` firmados Ed25519) + auditoría JSONL en *streaming* con RAM acotada (`AuditLogger::attach_jsonl_sink`, `--audit-max-ram`, `verify_audit_log_hashes`).
+  * Compactación atómica de WAL (`PrincipalBudgetStore::compact`) y backend distribuido Redis RESP2 en Rust puro sin `unsafe` (`crates/limes-audit/src/redis.rs`, `--wal-redis`).
+  * Recarga en caliente SHA-256 (`PolicyWatcher`, `--watch-policy`) y métricas lock-free Prometheus (`/metrics`, `/healthz`, `--metrics-addr`).
+* **M12 (Adopción en 30s, Integraciones de Frameworks y Packs MCP):**
+  * Subcomandos `limes init --template coding|research|pii|payments` y `limes wrap <mcp.json> [--apply]` (`cli/limes-cli/src/onboarding.rs`, soporta `mcpServers` y `servers`, `.bak` e idempotencia).
+  * Instalador POSIX con verificación SHA-256 (`scripts/install.sh`) y releases multi-arquitectura (`x86_64`/`aarch64` Linux/macOS + Windows + *wheels* Python + tarball npm en `.github/workflows/release.yml`).
+  * 6 adaptadores *drop-in*: LangChain/LangGraph, OpenAI Agents SDK, Google ADK, MCP Python SDK (`bindings/python/limes_guard/integrations/`) + Vercel AI SDK y MCP TypeScript SDK (`bindings/node/src/index.ts`).
+  * 4 packs MCP de producción verificados con `0` hallazgos (`policies/packs/{github_mcp,postgres_readonly_safe,slack_mcp,stripe_payments}.limes`).
+* **M13 (Visibilidad en Vivo y Consola Web HITL):**
+  * `limes watch <audit.jsonl> [--pubkey <hex>] [--once]` (`cli/limes-cli/src/watch_cmd.rs`) con verificación continua BLAKE3+Ed25519.
+  * Consola Web HITL embebida en `loopback` con protección `X-Limes-Csrf` (`adapters/limes-mcp/src/ui.rs`, `--ui`).
+  * Demo 30s (`demos/coding-shield/run.sh`) y corrección de `audit pubkey` a `stderr` en `limes proxy` para cumplimiento estricto de MCP stdio.
+* **M14 (Fuzzing Continuo y Verificación Integral):**
+  * 4 harnesses `cargo-fuzz` (`fuzz/fuzz_targets/{fuzz_parser,fuzz_shell_ast,fuzz_extractors,fuzz_http}.rs`) + pruebas `X12–X16` incluyendo 10.000 entradas mutadas deterministas con `0` pánicos en CI.
+  * `README.md` (con logo vectorial `docs/assets/limes-logo.svg`), `AGENTS.md`, `docs/README.md`, guías SDK y ambos preprints LaTeX (`docs/paper/limes-paper-{en,es}.pdf`) sincronizados y compilados con `tectonic` sin errores.
 
 ---
 
@@ -298,7 +315,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+cargo build --release -p limes-cli -p limes-cabi
 PYTHONPATH=bindings/python python3 -m unittest discover -v -s bindings/python/tests
 node --test bindings/node/test/limes_guard.test.mjs
 cargo build --release --target wasm32-unknown-unknown --manifest-path adapters/limes-envoy-wasm/Cargo.toml
+bash demos/coding-shield/run.sh
+bash tests/adversarial/extreme.sh
 ```

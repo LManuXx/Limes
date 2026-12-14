@@ -85,11 +85,19 @@ pub struct EndorsementToken {
     pub signature: [u8; 64],
 }
 
+/// Default maximum number of concurrent sessions retained in RAM before LRU eviction.
+pub const DEFAULT_MAX_SESSIONS: usize = 4_096;
+
+/// Default idle session TTL in milliseconds (`1 hour`).
+pub const DEFAULT_SESSION_IDLE_TTL_MS: u64 = 3_600_000;
+
 struct SessionCtx {
     state: Vec<u8>,
     vault: limes_vault::SessionVault,
     grants: Vec<GrantToken>,
     used_short: bool,
+    last_activity_ms: u64,
+    last_principal_id: String,
 }
 
 /// Orchestrates fuel-metered WASM evaluation, vaulting, and auditing.
@@ -99,6 +107,8 @@ pub struct LimesEngine {
     module: Module,
     fuel: u64,
     sessions: BTreeMap<String, SessionCtx>,
+    max_sessions: usize,
+    session_idle_ttl_ms: u64,
     audit: AuditLogger,
     wal: PrincipalBudgetStore,
     master: [u8; 32],
@@ -147,6 +157,8 @@ impl LimesEngine {
             module,
             fuel: FUEL_PER_CALL,
             sessions: BTreeMap::new(),
+            max_sessions: DEFAULT_MAX_SESSIONS,
+            session_idle_ttl_ms: DEFAULT_SESSION_IDLE_TTL_MS,
             audit: AuditLogger::new(signing_key, &wasm),
             wal,
             master,
@@ -169,6 +181,122 @@ impl LimesEngine {
     /// Overrides the per-call fuel budget. `0` makes the next call fail closed.
     pub fn set_fuel(&mut self, fuel: u64) {
         self.fuel = fuel;
+    }
+
+    /// Configures bounded session retention (`max_sessions >= 1`) and idle
+    /// expiration TTL (`idle_ttl_ms`, `0` disables TTL-only eviction) so
+    /// long-running 24/7 gateways never leak memory (M11.2).
+    pub fn set_session_limits(&mut self, max_sessions: usize, idle_ttl_ms: u64) {
+        self.max_sessions = max_sessions.max(1);
+        self.session_idle_ttl_ms = idle_ttl_ms;
+    }
+
+    /// Number of currently live sessions held in RAM.
+    #[must_use]
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Limits the in-memory audit record ring (without affecting `anchor()` or
+    /// any attached streaming JSONL sink).
+    pub fn set_audit_max_in_memory(&mut self, max_records: Option<usize>) {
+        self.audit.set_max_in_memory(max_records);
+    }
+
+    /// Attaches a streaming append-only JSONL audit sink to disk.
+    ///
+    /// # Errors
+    /// Returns [`std::io::Error`] if `path` cannot be opened.
+    pub fn attach_audit_jsonl_sink(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<(), std::io::Error> {
+        self.audit.attach_jsonl_sink(path)
+    }
+
+    /// Total audit records appended since engine creation.
+    #[must_use]
+    pub fn total_audit_records(&self) -> u64 {
+        self.audit.total_appended()
+    }
+
+    /// Evicts idle sessions past `session_idle_ttl_ms` and, if still above
+    /// `max_sessions`, evicts oldest LRU sessions (excluding `protect_session_id`),
+    /// emitting a signed `session_close` audit record for each closed session.
+    pub fn evict_idle_sessions(&mut self, now_ms: u64, protect_session_id: Option<&str>) -> usize {
+        let mut to_evict: Vec<(String, String, u64, SecurityLabel)> = Vec::new();
+
+        if self.session_idle_ttl_ms > 0 {
+            for (sid, ctx) in &self.sessions {
+                if protect_session_id.is_some_and(|p| p == sid) {
+                    continue;
+                }
+                if ctx.last_activity_ms > 0
+                    && now_ms.saturating_sub(ctx.last_activity_ms) >= self.session_idle_ttl_ms
+                {
+                    let lbl = self
+                        .session_label(sid)
+                        .unwrap_or(SecurityLabel::CLEAN_SESSION_START);
+                    to_evict.push((
+                        sid.clone(),
+                        ctx.last_principal_id.clone(),
+                        ctx.last_activity_ms,
+                        lbl,
+                    ));
+                }
+            }
+        }
+
+        for (sid, principal, _, lbl) in &to_evict {
+            self.close_evicted_session(sid, principal, now_ms, *lbl, "IdleTtlEviction");
+        }
+
+        let mut evicted = to_evict.len();
+        while self.sessions.len() > self.max_sessions {
+            let victim = self
+                .sessions
+                .iter()
+                .filter(|(sid, _)| protect_session_id.is_none_or(|p| p != sid.as_str()))
+                .min_by_key(|(_, ctx)| ctx.last_activity_ms)
+                .map(|(sid, ctx)| (sid.clone(), ctx.last_principal_id.clone()));
+            let Some((sid, principal)) = victim else {
+                break;
+            };
+            let lbl = self
+                .session_label(&sid)
+                .unwrap_or(SecurityLabel::CLEAN_SESSION_START);
+            self.close_evicted_session(&sid, &principal, now_ms, lbl, "LruCapacityEviction");
+            evicted = evicted.saturating_add(1);
+        }
+
+        evicted
+    }
+
+    fn close_evicted_session(
+        &mut self,
+        session_id: &str,
+        principal_id: &str,
+        now_ms: u64,
+        label: SecurityLabel,
+        reason: &str,
+    ) {
+        let secrets = self
+            .sessions
+            .remove(session_id)
+            .map_or_else(Vec::new, |s| s.vault.raw_secrets());
+        let event = AuditEvent {
+            timestamp_ms: now_ms,
+            session_id: session_id.to_owned(),
+            principal_id: principal_id.to_owned(),
+            capability_kind: "session".to_owned(),
+            target: "session::close".to_owned(),
+            phase: "session_close".to_owned(),
+            confidentiality: label.confidentiality.as_str().to_owned(),
+            integrity: label.integrity.as_str().to_owned(),
+            verdict: Verdict::Allow.to_string(),
+            triggered_rules: vec![reason.to_owned()],
+        };
+        let _ = self.audit.append(event, &secrets);
     }
 
     /// Compiled policy evaluated by this engine.
@@ -275,6 +403,8 @@ impl LimesEngine {
                 vault: limes_vault::SessionVault::new(key),
                 grants: Vec::new(),
                 used_short: false,
+                last_activity_ms: 0,
+                last_principal_id: String::new(),
             });
         session.grants.push(grant);
     }
@@ -393,6 +523,11 @@ impl LimesEngine {
     #[must_use]
     pub fn evaluate_call(&mut self, envelope: ActionEnvelope) -> EngineOutcome {
         self.ensure_session(&envelope.session_id);
+        if let Some(session) = self.sessions.get_mut(&envelope.session_id) {
+            session.last_activity_ms = envelope.timestamp_ms;
+            session.last_principal_id = envelope.principal_id.clone();
+        }
+        let _ = self.evict_idle_sessions(envelope.timestamp_ms, Some(&envelope.session_id));
         self.overlay_wal(&envelope.session_id, &envelope.principal_id, false);
         let secrets = self
             .sessions
@@ -574,6 +709,8 @@ impl LimesEngine {
                 vault: limes_vault::SessionVault::new(key),
                 grants: Vec::new(),
                 used_short: false,
+                last_activity_ms: 0,
+                last_principal_id: String::new(),
             });
     }
 
@@ -1249,5 +1386,71 @@ mod tests {
         second.session_id = "s2".to_owned();
         let again = engine.evaluate_call(second);
         assert_eq!(again.verdict, Verdict::Deny);
+    }
+
+    #[test]
+    fn bounded_lru_and_ttl_session_eviction_preserves_wal_and_signed_audit() {
+        let src = r#"
+            policy Evict {
+              default deny
+              tool pay::send { allow_call }
+              limit sum(pay::send.amount) <= 10.00 per session scope principal
+            }
+        "#;
+        let key = SigningKey::from_bytes(&[9_u8; 32]);
+        let hir = compile_str_to_hir(src).unwrap();
+        let mut engine = LimesEngine::from_hir(&hir, key, PrincipalBudgetStore::memory()).unwrap();
+        engine.set_session_limits(4, 1_000);
+
+        for i in 0..12_u64 {
+            let mut call = env(
+                1,
+                "pay::send",
+                EnvelopePhase::BeforeCall,
+                json!({"amount": 1}),
+                "ada",
+            );
+            call.session_id = format!("sess-{i}");
+            call.timestamp_ms = 10_000 + i * 200;
+            let out = engine.evaluate_call(call.clone());
+            if out.verdict.is_permitted_inline() {
+                let mut after = call;
+                after.phase = EnvelopePhase::AfterCall;
+                after.sequence_no = 2;
+                after.payload = json!({});
+                let _ = engine.evaluate_response(after, out.receipt);
+            }
+            assert!(
+                engine.active_session_count() <= 4,
+                "active sessions exceeded cap: {}",
+                engine.active_session_count()
+            );
+        }
+
+        // At least 8 sessions were evicted with signed `session_close` audit entries:
+        let closes = engine
+            .audit_records()
+            .iter()
+            .filter(|r| r.phase == "session_close" && !r.ed25519_signature.is_empty())
+            .count();
+        assert!(
+            closes >= 8,
+            "expected signed session_close audit events, got {closes}"
+        );
+        limes_audit::verify_audit_log(engine.audit_records(), &engine.verifying_key()).unwrap();
+
+        // Principal WAL budget (10.00 spent across evicted sessions) is STILL enforced!
+        let mut over = env(
+            1,
+            "pay::send",
+            EnvelopePhase::BeforeCall,
+            json!({"amount": 1}),
+            "ada",
+        );
+        over.session_id = "sess-fresh-after-evict".to_owned();
+        over.timestamp_ms = 50_000;
+        assert_eq!(engine.evaluate_call(over).verdict, Verdict::Deny);
+        // Also TTL evicted all old sessions (50_000 - 12_200 > 1_000):
+        assert_eq!(engine.active_session_count(), 1);
     }
 }

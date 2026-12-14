@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { createInterface, type Interface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -52,8 +53,11 @@ function discoverBinary(explicit?: string): string {
   if (explicit) candidates.push(explicit);
   if (process.env.LIMES_BIN) candidates.push(process.env.LIMES_BIN);
   const here = dirname(fileURLToPath(import.meta.url));
+  const pkgRoot = resolve(here, "..");
   const repoRoot = resolve(here, "..", "..", "..");
   const exe = process.platform === "win32" ? "limes.exe" : "limes";
+  candidates.push(resolve(pkgRoot, "bin", exe));
+  candidates.push(resolve(homedir(), ".limes", "bin", exe));
   candidates.push(resolve(repoRoot, "target", "release", exe));
   candidates.push(resolve(repoRoot, "target", "debug", exe));
   for (const cand of candidates) {
@@ -259,6 +263,32 @@ export class LimesGuard {
     });
   }
 
+  async endorseSession(opts: {
+    sessionId: string;
+    sequenceNo: number;
+    targetIntegrity: string;
+    signatureHex: string;
+    reason: string;
+    clearCompartments?: number;
+    principalId?: string;
+    timestampMs?: number;
+  }): Promise<Record<string, unknown>> {
+    return this.send({
+      op: "endorse_session",
+      handle: this.handle,
+      payload: {
+        session_id: opts.sessionId,
+        principal_id: opts.principalId ?? this.principalId,
+        sequence_no: opts.sequenceNo,
+        target_integrity: opts.targetIntegrity,
+        clear_compartments: opts.clearCompartments ?? 0,
+        reason: opts.reason,
+        timestamp_ms: opts.timestampMs ?? Date.now(),
+        signature_hex: opts.signatureHex,
+      },
+    });
+  }
+
   async exportAuditRecords(): Promise<Record<string, unknown>> {
     return this.send({
       op: "export_audit_records",
@@ -304,4 +334,124 @@ export class LimesGuard {
     this.child.stdin.end();
     this.child.kill();
   }
+}
+
+export interface IntegrationOptions {
+  namespace?: string;
+  nameMap?: Record<string, string>;
+}
+
+function resolveTarget(name: string, opts?: IntegrationOptions): string {
+  if (opts?.nameMap && name in opts.nameMap) {
+    return opts.nameMap[name]!;
+  }
+  if (name.includes("::") || !opts?.namespace) {
+    return name;
+  }
+  return `${opts.namespace}::${name}`;
+}
+
+export interface VercelAiToolLike {
+  description?: string;
+  parameters?: unknown;
+  execute?: (args: Record<string, unknown>, options?: unknown) => Promise<unknown> | unknown;
+  [key: string]: unknown;
+}
+
+/**
+ * Wraps a Vercel AI SDK tool map (`tools: { myTool: tool({ execute, ... }) }`)
+ * so every `execute` call passes through LIMES deterministic enforcement,
+ * vault hydration, and reverse Aho-Corasick scrubbing.
+ */
+export function wrapVercelAiTools<T extends Record<string, VercelAiToolLike>>(
+  guard: LimesGuard,
+  tools: T,
+  opts?: IntegrationOptions,
+): T {
+  const out: Record<string, VercelAiToolLike> = {};
+  for (const [key, def] of Object.entries(tools)) {
+    if (!def || typeof def.execute !== "function") {
+      out[key] = def;
+      continue;
+    }
+    const target = resolveTarget(key, opts);
+    const origExec = def.execute;
+    out[key] = {
+      ...def,
+      execute: async (args: Record<string, unknown>, execOpts?: unknown) => {
+        const before = await guard.evaluateCall(target, args ?? {});
+        if (!before.ok || (before.verdict !== "ALLOW" && before.verdict !== "MASK")) {
+          throw new LimesPolicyDeniedError(before);
+        }
+        const hydrated = (
+          before.payload && typeof before.payload === "object" ? before.payload : args
+        ) as Record<string, unknown>;
+        try {
+          const result = await origExec(hydrated, execOpts);
+          const after = await guard.evaluateResponse(target, result, before.receipt, {
+            isError: false,
+          });
+          return after.payload;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const after = await guard.evaluateResponse(target, { error: message }, before.receipt, {
+            isError: true,
+          });
+          const scrubbed =
+            after.payload && typeof after.payload === "object" && "error" in after.payload
+              ? String((after.payload as { error: unknown }).error)
+              : message;
+          throw new Error(scrubbed);
+        }
+      },
+    };
+  }
+  return out as T;
+}
+
+/**
+ * Wraps an MCP TypeScript SDK `tools/call` handler (`(name, args) => Promise<res>`)
+ * with deterministic LIMES enforcement.
+ */
+export function wrapMcpToolHandler<TResult>(
+  guard: LimesGuard,
+  handler: (name: string, args: Record<string, unknown>) => Promise<TResult> | TResult,
+  opts?: IntegrationOptions & { throwOnDeny?: boolean },
+): (name: string, args: Record<string, unknown>) => Promise<TResult> {
+  const throwOnDeny = opts?.throwOnDeny ?? true;
+  return async (name: string, args: Record<string, unknown>): Promise<TResult> => {
+    const target = resolveTarget(name, opts);
+    const before = await guard.evaluateCall(target, args ?? {});
+    if (!before.ok || (before.verdict !== "ALLOW" && before.verdict !== "MASK")) {
+      if (throwOnDeny) {
+        throw new LimesPolicyDeniedError(before);
+      }
+      return {
+        isError: true,
+        verdict: before.verdict,
+        violation: before.violation,
+      } as unknown as TResult;
+    }
+    const hydrated = (
+      before.payload && typeof before.payload === "object" ? before.payload : args
+    ) as Record<string, unknown>;
+    try {
+      const result = await handler(name, hydrated);
+      const isError = Boolean(
+        result && typeof result === "object" && "isError" in result && (result as { isError?: unknown }).isError,
+      );
+      const after = await guard.evaluateResponse(target, result, before.receipt, { isError });
+      return after.payload as TResult;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const after = await guard.evaluateResponse(target, { error: message }, before.receipt, {
+        isError: true,
+      });
+      const scrubbed =
+        after.payload && typeof after.payload === "object" && "error" in after.payload
+          ? String((after.payload as { error: unknown }).error)
+          : message;
+      throw new Error(scrubbed);
+    }
+  };
 }

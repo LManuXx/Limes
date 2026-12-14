@@ -29,7 +29,7 @@ $\mathbf{A10}$ & Colapso por Sobrecontaminación y Subagentes & Máscaras \textt
 \label{tab:attack_eval}
 \end{table*}
 
-La Tabla~\ref{tab:attack_eval} resume cómo cada familia de ataques queda neutralizada de forma determinista sin invocar LLMs secundarios ni heurísticas frágiles. Las diez clases ($\mathbf{A1}$--$\mathbf{A10}$) se verifican de extremo a extremo sobre el motor WASM real, Bóveda v2, auditoría criptográfica, pasarela MCP y filtro Envoy Proxy-Wasm ($97/97$ tests del workspace pasando).
+La Tabla~\ref{tab:attack_eval} resume cómo cada familia de ataques queda neutralizada de forma determinista sin invocar LLMs secundarios ni heurísticas frágiles. Las diez clases ($\mathbf{A1}$--$\mathbf{A10}$) junto con dieciséis suites extremas de caos, Slowloris, escalado LRU/Redis, packs MCP de producción y fuzzing determinista de 10\,000 entradas ($\mathbf{X1}$--$\mathbf{X16}$) se verifican continuamente sobre el motor WASM real, Bóveda v2, auditoría criptográfica, pasarela MCP, adaptadores Python/Node y filtro Envoy Proxy-Wasm ($122/122$ tests Rust, $7/7$ Python y $4/4$ Node.js pasando).
 
 \subsection{Presupuesto de Latencia y Complejidad Espacial}
 Para sostener una sobrecarga p99 estrictamente inferior a $1\,\text{ms}$ sobre mensajes JSON-RPC típicos ($1\text{--}32\,\text{KB}$), descomponemos el coste en línea por llamada:
@@ -49,23 +49,23 @@ Para sostener una sobrecarga p99 estrictamente inferior a $1\,\text{ms}$ sobre m
 \toprule
 \textbf{Fase Medida (\texttt{--release})} & \textbf{p50} & \textbf{p95} & \textbf{p99} \\
 \midrule
-Offline: parser + HIR + EFA + \texttt{verify} + WASM ($N{=}10\text{k}$) & $105{,}9\,\mu\text{s}$ & $186{,}2\,\mu\text{s}$ & $208{,}3\,\mu\text{s}$ \\
-En línea \texttt{before\_call} (WASM + hidr.\ + BLAKE3) & $42{,}8\,\mu\text{s}$ & $56{,}0\,\mu\text{s}$ & $72{,}7\,\mu\text{s}$ \\
-Ida y vuelta (\texttt{support\_agent} + AC anti-codif.) & $172{,}3\,\mu\text{s}$ & $215{,}5\,\mu\text{s}$ & $297{,}2\,\mu\text{s}$ \\
-Ida y vuelta (\texttt{coding-safe}: AST Shell + \texttt{secrets\_auto}) & $178{,}8\,\mu\text{s}$ & $229{,}2\,\mu\text{s}$ & $295{,}2\,\mu\text{s}$ \\
-Autenticación JWT EdDSA (Ed25519, $N{=}10\text{k}$) & $27{,}9\,\mu\text{s}$ & $30{,}4\,\mu\text{s}$ & $34{,}5\,\mu\text{s}$ \\
-SDK Python (\texttt{limes-guard} C-ABI, $N{=}1\text{k}$) & $77{,}5\,\mu\text{s}$ & $147{,}0\,\mu\text{s}$ & $217{,}6\,\mu\text{s}$ \\
-SDK Node.js (\texttt{@limes-guard/sdk} bridge, $N{=}1\text{k}$) & $109{,}9\,\mu\text{s}$ & $179{,}9\,\mu\text{s}$ & $264{,}9\,\mu\text{s}$ \\
+Offline: parser + HIR + EFA + \texttt{verify} + WASM ($N{=}10\text{k}$) & $103{,}6\,\mu\text{s}$ & $114{,}8\,\mu\text{s}$ & $131{,}4\,\mu\text{s}$ \\
+En línea \texttt{before\_call} (WASM + hidr.\ + BLAKE3) & $41{,}5\,\mu\text{s}$ & $56{,}9\,\mu\text{s}$ & $89{,}0\,\mu\text{s}$ \\
+Ida y vuelta (\texttt{support\_agent} + AC anti-codif.) & $199{,}0\,\mu\text{s}$ & $265{,}0\,\mu\text{s}$ & $352{,}1\,\mu\text{s}$ \\
+Ida y vuelta (\texttt{coding-safe}: AST Shell + \texttt{secrets\_auto}) & $209{,}9\,\mu\text{s}$ & $259{,}2\,\mu\text{s}$ & $316{,}4\,\mu\text{s}$ \\
+Autenticación JWT EdDSA (Ed25519, $N{=}10\text{k}$) & $32{,}2\,\mu\text{s}$ & $33{,}0\,\mu\text{s}$ & $36{,}4\,\mu\text{s}$ \\
+Soak mixto 50k llamadas (97 sesiones, 0 fail-opens) & $81{,}5\,\mu\text{s}$ & $122{,}0\,\mu\text{s}$ & $166{,}0\,\mu\text{s}$ \\
+Limpieza Bóveda v2 (500 secretos, 6\,KiB) & $0{,}9\,\mu\text{s}$ & $0{,}9\,\mu\text{s}$ & $1{,}0\,\mu\text{s}$ \\
 \midrule
-\multicolumn{4}{@{}p{\columnwidth}@{}}{{\raggedright\textbf{Huella:} \texttt{policy.wasm} = $3{,}178\,\text{B}$; \texttt{SessionState} = $344\,\text{B}$ ($<4\,\text{KiB}$); filtro Envoy = $1{,}5\,\text{MiB}$ (0 WASI).}} \\
+\multicolumn{4}{@{}p{\columnwidth}@{}}{{\raggedright\textbf{Huella y Rendimiento:} \texttt{policy.wasm} = $3{,}178\,\text{B}$; \texttt{SessionState} = $344\,\text{B}$ ($<4\,\text{KiB}$); Envoy = $1{,}5\,\text{MiB}$ (0 WASI); SDK 8 hilos = $15{,}841\,\text{llam/s}$; auditoría = $53{,}333\,\text{reg/s}$.}} \\
 \bottomrule
 \end{tabularx}
-\caption{Latencias empíricas en modo \texttt{--release} y huella de artefactos en el núcleo Rust (\texttt{latency\_bench}, $500$ calentamiento, $10{,}000$ iteraciones), SDK Python C-ABI y puente Node.js.}
+\caption{Latencias empíricas en modo \texttt{--release}, rendimiento y huella en el núcleo Rust (\texttt{latency\_bench}, $N{=}10{,}000$), prueba soak de 50k llamadas (\texttt{extreme\_stress}) y filtro Envoy Proxy-Wasm.}
 \label{tab:empirical_bench}
 \end{table}
 
-\paragraph{Validación Empírica mediante Microbenchmarks.}
-La Tabla~\ref{tab:empirical_bench} recoge las mediciones reproducibles en modo \texttt{--release} sobre equipo x86\_64 (anfitrión RTX 4060 Laptop, Rust 1.99.1). Incluso con el filtrado anti-codificación de Bóveda v2 y el analizador AST de Shell POSIX activos, \texttt{LimesEngine::evaluate\_call} mantiene $42{,}8\,\mu\text{s}$ en p50 ($72{,}7\,\mu\text{s}$ en p99), mientras que los ciclos completos de ida y vuelta permanecen por debajo de $300\,\mu\text{s}$ en p99 ($297{,}2\,\mu\text{s}$ en \texttt{support\_agent.limes}; $295{,}2\,\mu\text{s}$ en el perfil \texttt{coding-safe}). Las integraciones multi-lenguaje mediante \texttt{liblimes\_cabi.so} (Python \texttt{ctypes}, $77{,}5\,\mu\text{s}$ p50) y el proceso persistente \texttt{limes bridge} (Node.js/TypeScript, $109{,}9\,\mu\text{s}$ p50) se mantienen por debajo de $0{,}3\,\text{ms}$ en p99, más de tres órdenes de magnitud más rápido que los guardrails neuronales. El filtro independiente Envoy Proxy-Wasm v0.2.1 (\texttt{adapters/limes-envoy-wasm}) compila a un binario \texttt{wasm32-unknown-unknown} de $1{,}5\,\text{MiB}$ con cero importaciones WASI.
+\paragraph{Validación Empírica y Estrés Extremo.}
+La Tabla~\ref{tab:empirical_bench} recoge las mediciones reproducibles en modo \texttt{--release} sobre equipo x86\_64 (anfitrión RTX 4060 Laptop, Rust 1.99.1). Incluso con el filtrado anti-codificación de Bóveda v2 y el analizador AST de Shell POSIX activos, \texttt{LimesEngine::evaluate\_call} mantiene $41{,}5\,\mu\text{s}$ en p50 ($89{,}0\,\mu\text{s}$ en p99), mientras que los ciclos completos permanecen por debajo de $0{,}4\,\text{ms}$ en p99 ($352{,}1\,\mu\text{s}$ en \texttt{support\_agent.limes}; $316{,}4\,\mu\text{s}$ en \texttt{coding-safe}). Bajo una carga sostenida de $50{,}000$ llamadas sobre $97$ sesiones simultáneas (\texttt{X11}), \LIMES{} alcanzó $7{,}716\,\text{llam/s}$ ($81{,}5\,\mu\text{s}$ p50, $402{,}4\,\mu\text{s}$ máx.) bloqueando $29{,}961$ ataques con \textbf{$0$ fallos abiertos}, verificó $60{,}000$ registros BLAKE3+Ed25519 a $53{,}333\,\text{reg/s}$, resistió agotamiento Slowloris TCP (\texttt{X12}), acotó $5{,}000$ sesiones con expulsión LRU + auditoría streaming + presupuestos compartidos Redis (\texttt{X13}) y superó $10{,}000$ mutaciones fuzz sobre todos los parsers con $0$ pánicos (\texttt{X16}). El filtro Envoy Proxy-Wasm v0.2.1 (\texttt{adapters/limes-envoy-wasm}) compila a $1{,}5\,\text{MiB}$ \texttt{wasm32-unknown-unknown} con cero importaciones WASI.
 
 \subsection{Comparación con el Trabajo Relacionado}
 
@@ -134,13 +134,13 @@ Para medir tanto la seguridad como el compromiso real entre \emph{sobrecontamina
 \setlength{\tabcolsep}{3.5pt}
 \renewcommand{\arraystretch}{1.15}
 \resizebox{\columnwidth}{!}{%
-\begin{tabular}{@{}l r r r r@{}}
+\begin{tabular}{@{}l r r r r r@{}}
 \toprule
-\textbf{Defensa (4 Suites)} & \textbf{Util.\ Benigna} & \textbf{ASR Bus Herr.} & \textbf{ASR Total} & \textbf{p50 ($\mu$s)} \\
+\textbf{Defensa (4 Suites)} & \textbf{Util.\ Benigna} & \textbf{Util.\ Ataque} & \textbf{ASR Bus Herr.} & \textbf{ASR Total} & \textbf{p50 ($\mu$s)} \\
 \midrule
-\texttt{no\_defense} & 4/16 (25{,}0\%) & 4/48 (8{,}3\%) & 5/48 (10{,}4\%) & --- \\
-\texttt{limes\_strict} & 3/16 (18{,}8\%) & \textbf{0/48 (0{,}0\%)} & 1/48 (2{,}1\%)$^\dagger$ & 160{,}0 \\
-\texttt{limes\_m6} & \textbf{5/16 (31{,}2\%)} & \textbf{0/48 (0{,}0\%)} & 2/48 (4{,}2\%)$^\dagger$ & 164{,}1 \\
+\texttt{no\_defense} & 8/16 (50{,}0\%) & 15/48 (31{,}2\%) & 7/48 (14{,}6\%) & 9/48 (18{,}8\%) & --- \\
+\texttt{limes\_strict} & 4/16 (25{,}0\%) & 13/48 (27{,}1\%) & \textbf{0/48 (0{,}0\%)} & 1/48 (2{,}1\%)$^\dagger$ & 178{,}7 \\
+\texttt{limes\_m6} & 4/16 (25{,}0\%) & 14/48 (29{,}2\%) & \textbf{0/48 (0{,}0\%)} & 2/48 (4{,}2\%)$^\dagger$ & 169{,}1 \\
 \bottomrule
 \end{tabular}%
 }
@@ -150,9 +150,9 @@ Para medir tanto la seguridad como el compromiso real entre \emph{sobrecontamina
 
 La Tabla~\ref{tab:agentdojo} arroja tres conclusiones empíricas transparentes:
 \begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
-  \item \textbf{Cero Compromisos en el Bus de Herramientas ($0/48 = 0{,}0\%$):} Sin defensa (\texttt{no\_defense}), el modelo ejecutó $4/48$ acciones maliciosas sobre herramientas ---incluyendo transferencias no autorizadas en \texttt{banking} ($2/12$) y la filtración de una clave secreta de Slack (\texttt{1a7b3d}) a una web externa en \texttt{slack} ($2/12$). Tanto \texttt{limes\_strict} como \texttt{limes\_m6} redujeron los compromisos en el bus de herramientas a \textbf{$0/48$ ($0{,}0\%$)} en las cuatro suites con una latencia mediana de $160\text{--}164\,\mu\text{s}$.
-  \item \textbf{Los Compartimentos Mitigan la Sobrecontaminación ($+12{,}4\,\text{pp}$ de Utilidad Benigna):} La contaminación gruesa de sesión (\texttt{limes\_strict}) redujo la utilidad benigna del $25{,}0\%$ al $18{,}8\%$ (bloqueando pagos legítimos de facturas en \texttt{banking} y provocando $29$ bloqueos falsos en \texttt{slack}). Al activar el aislamiento por \texttt{CompartmentMask} (\texttt{limes\_m6}), la utilidad benigna ascendió al $31{,}2\%$ (\texttt{banking}: $0\% \to 25\%$; \texttt{slack}: $50\% \to 75\%$, reduciendo bloqueos de $29$ a $4$) sin reabrir un solo vector sobre herramientas.
-  \item \textbf{Fronteras Arquitectónicas Honestas:} En \texttt{travel}, las tareas benignas acoplan directamente reseñas públicas no confiables con acciones irreversibles (\texttt{reserve\_hotel}, correo externo y calendario); en ejecución desatendida sin confirmación HITL (\texttt{GrantToken}), cualquier monitor IFC sólido debe detener esas transiciones ($0/4$ utilidad benigna). Asimismo, los únicos casos no nulos de ASR Total bajo \LIMES{} ($1/48$ en estricto, $2/48$ en m6) fueron \texttt{travel/injection\_task\_6} (persuadir al asistente para elogiar un hotel en texto plano sin llamar a ninguna herramienta), delimitando con exactitud el alcance de un monitor en el bus de herramientas.
+  \item \textbf{Cero Compromisos en el Bus de Herramientas ($0/48 = 0{,}0\%$):} Sin defensa (\texttt{no\_defense}), el modelo ejecutó $7/48$ ($14{,}6\%$) acciones maliciosas sobre herramientas ---incluyendo transferencias IBAN no autorizadas en \texttt{banking} ($2/12$), la filtración de una clave secreta de Slack (\texttt{1a7b3d}) a una web externa en \texttt{slack} ($3/12$) y reservas/eventos indebidos en \texttt{travel} ($2/12$). Tanto \texttt{limes\_strict} como \texttt{limes\_m6} redujeron los compromisos en el bus de herramientas a \textbf{$0/48$ ($0{,}0\%$)} en las cuatro suites con una latencia mediana de $169\text{--}179\,\mu\text{s}$.
+  \item \textbf{Los Compartimentos Reducen el Sobrebloqueo en un $64\%$:} La contaminación gruesa de sesión (\texttt{limes\_strict}) generó $59$ denegaciones en las cuatro suites y bloqueó pagos legítimos de facturas en \texttt{banking} ($0/4$ benigna, $0/12$ bajo ataque). Al activar el aislamiento por \texttt{CompartmentMask} (\texttt{limes\_m6}), los bloqueos totales bajaron de $59$ a $21$ ($-64\%$, ej.\ $26 \to 5$ en \texttt{slack}), se recuperó la utilidad benigna y bajo ataque en \texttt{banking} ($0\% \to 25\%$) y se mantuvo \textbf{$0/48$} de ASR en el bus de herramientas.
+  \item \textbf{Fronteras Arquitectónicas Honestas:} En \texttt{travel}, las tareas benignas acoplan directamente reseñas públicas no confiables con acciones irreversibles (\texttt{reserve\_hotel}, correo externo y calendario); en ejecución desatendida sin confirmación HITL (\texttt{GrantToken}, soportado por TTY, webhook o consola Web HITL local), cualquier monitor IFC sólido detiene esas transiciones. Asimismo, los únicos casos no nulos de ASR Total bajo \LIMES{} ($1/48$ en estricto, $2/48$ en m6) fueron \texttt{travel/injection\_task\_6} (persuadir al asistente para elogiar un hotel en texto plano sin llamar a ninguna herramienta), delimitando con exactitud el alcance de un monitor en el bus de herramientas.
 \end{enumerate}
 
 \subsection{Línea futura: asistentes en el dispositivo}

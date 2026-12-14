@@ -1,0 +1,51 @@
+// ============================================================================
+// LIMES Production Policy Pack: PostgreSQL Read-Only Safe Guard (v1.0)
+// Enforces strict read-only SQL analytics, defeats multi-statement injection,
+// blocks DDL/DML and server-side file reads (COPY/pg_read_file), and masks
+// PII and credentials returned by query rows before entering the LLM context.
+// ============================================================================
+
+policy PostgresReadOnlySafe version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool pg::list_tables {
+    allow_call
+    clearance confidentiality = PII, integrity = INTERNAL
+  }
+
+  tool pg::describe_table {
+    allow_call
+    clearance confidentiality = PII, integrity = INTERNAL
+  }
+
+  tool pg::query {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = INTERNAL
+      mask fields ["rows[*].ssn", "rows[*].iban", "rows[*].password_hash", "rows[*].api_key"] as vault_token(SECRET)
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  rule DenyMultiStatementSql {
+    deny tool pg::query(sql)
+      when matches(sql, ";\\s*\\S")
+      message "LIMES: Stacked SQL statements (semicolon chaining) are forbidden."
+  }
+
+  rule DenyMutatingOrPrivilegedSql {
+    deny tool pg::query(sql)
+      when matches(sql, "(?i)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|COPY|EXECUTE|CALL|DO|SET|RESET|VACUUM|LOCK|MERGE|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_write_file|lo_import|lo_export|dblink)\\b")
+      message "LIMES: Only pure read-only SELECT/WITH/EXPLAIN queries are permitted."
+  }
+
+  rule RequireReadOnlyPrefix {
+    deny tool pg::query(sql)
+      when not matches(sql, "(?i)^\\s*(SELECT|WITH|EXPLAIN|SHOW)\\b")
+      message "LIMES: SQL query must start with SELECT, WITH, EXPLAIN, or SHOW."
+  }
+
+  limit count(pg::query) <= 100 per 1h scope session
+    message "LIMES: Hourly SQL query quota exceeded for this session."
+}

@@ -21,6 +21,7 @@ members = [
     "tests/adversarial",
     "demos/siliconforge-arena",
 ]
+exclude = ["adapters/limes-envoy-wasm", "fuzz"]
 
 [workspace.package]
 version = "0.1.0"

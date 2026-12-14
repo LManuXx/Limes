@@ -1,8 +1,9 @@
 //! In-process MCP firewall. Messages are evaluated one at a time, in batch order.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
 use limes_audit::PrincipalBudgetStore;
@@ -18,10 +19,12 @@ use serde_json::{Map, Value};
 use crate::auth::JwtEdDsaAuthenticator;
 use crate::hitl::{ApprovalDecision, ApprovalHandler, ApprovalRequest};
 use crate::lockfile::{SchemaLock, fingerprint_tool};
+use crate::metrics::LimesMetrics;
 use crate::protocol::{
     Inbound, classify, invalid_request, rpc_error, split_inbound, success, with_arguments,
 };
 use crate::shadow::{Observation, render_shadow_draft};
+use crate::ui::{UiEvent, WebUiState};
 
 /// Configuration for a proxy session.
 pub struct GatewayConfig {
@@ -95,6 +98,8 @@ pub struct McpGateway {
     observed: Vec<Observation>,
     audited: usize,
     audit_path: Option<PathBuf>,
+    metrics: Option<Arc<LimesMetrics>>,
+    ui_state: Option<Arc<WebUiState>>,
 }
 
 impl McpGateway {
@@ -129,7 +134,48 @@ impl McpGateway {
             observed: Vec::new(),
             audited: 0,
             audit_path: config.audit_path,
+            metrics: None,
+            ui_state: None,
         })
+    }
+
+    /// Attaches Prometheus metrics counters to this gateway (M11.3).
+    pub fn set_metrics(&mut self, metrics: Arc<LimesMetrics>) {
+        self.metrics = Some(metrics);
+    }
+
+    /// Attached Prometheus metrics counters, if any.
+    #[must_use]
+    pub fn metrics(&self) -> Option<&Arc<LimesMetrics>> {
+        self.metrics.as_ref()
+    }
+
+    /// Attaches live Web Control-Plane & HITL UI state (M13.2).
+    pub fn set_ui_state(&mut self, state: Arc<WebUiState>) {
+        self.ui_state = Some(state);
+    }
+
+    /// Configures bounded LRU/TTL session eviction on the underlying engine (M11.2).
+    pub fn set_session_limits(&mut self, max_sessions: usize, idle_ttl_ms: u64) {
+        self.engine.set_session_limits(max_sessions, idle_ttl_ms);
+    }
+
+    /// Configures bounded in-memory audit retention and attaches a streaming JSONL sink (M11.2).
+    ///
+    /// # Errors
+    /// Returns [`GatewayError::Startup`] if `path` cannot be opened.
+    pub fn enable_streaming_audit(
+        &mut self,
+        path: impl AsRef<Path>,
+        max_in_memory: Option<usize>,
+    ) -> Result<(), GatewayError> {
+        self.engine
+            .attach_audit_jsonl_sink(path)
+            .map_err(|err| GatewayError::Startup(err.to_string()))?;
+        self.engine.set_audit_max_in_memory(max_in_memory);
+        // Disable legacy full-slice flush to avoid double writing when streaming sink is attached.
+        self.audit_path = None;
+        Ok(())
     }
 
     /// Attaches a Human-in-the-Loop approval handler for `RequireApproval` verdicts (M8.2).
@@ -353,7 +399,9 @@ impl McpGateway {
             EnvelopePhase::BeforeCall,
             false,
         );
+        let eval_started = Instant::now();
         let mut decision = self.engine.evaluate_call(envelope.clone());
+        let eval_us = u64::try_from(eval_started.elapsed().as_micros()).unwrap_or(u64::MAX);
         if decision.verdict == Verdict::RequireApproval
             && !self.shadow
             && self.approval_handler.is_some()
@@ -396,8 +444,33 @@ impl McpGateway {
                     None => sign_grant(&self.grant_signing_key, &envelope),
                 };
                 self.engine.submit_grant(grant);
-                decision = self.engine.evaluate_call(envelope);
+                decision = self.engine.evaluate_call(envelope.clone());
             }
+        }
+        if let Some(m) = self.metrics.as_ref() {
+            m.record_decision(
+                decision.verdict,
+                eval_us,
+                self.engine.active_session_count(),
+            );
+        }
+        if let Some(ui) = self.ui_state.as_ref() {
+            let lbl = self
+                .engine
+                .session_label(&envelope.session_id)
+                .unwrap_or_default();
+            ui.push_event(UiEvent {
+                id: 0,
+                timestamp_ms: envelope.timestamp_ms,
+                session_id: envelope.session_id.clone(),
+                principal_id: envelope.principal_id.clone(),
+                target: envelope.target.to_string(),
+                verdict: decision.verdict.to_string(),
+                triggered_rules: decision.triggered_rules.clone(),
+                confidentiality: lbl.confidentiality.as_str().to_owned(),
+                integrity: lbl.integrity.as_str().to_owned(),
+                duration_us: eval_us,
+            });
         }
         let blocked = matches!(decision.verdict, Verdict::Deny | Verdict::RequireApproval);
         if blocked && !self.shadow {

@@ -55,11 +55,41 @@ struct WalLine {
     entries: Vec<(u64, i64)>,
 }
 
-/// In-memory budget map with an optional `fsync`'d JSONL file.
+/// Pluggable persistence backend for `principal` and `global` budget counters
+/// (JSONL WAL, Redis, or custom distributed store).
+pub trait BudgetBackend: Send {
+    /// Reads the latest snapshot for `(scope_key, slot)`.
+    ///
+    /// # Errors
+    /// Returns [`WalError`] on transport or deserialization failure.
+    fn get(&mut self, scope_key: &str, slot: u16) -> Result<BudgetSnapshot, WalError>;
+
+    /// Persists `snapshot` for `(scope_key, slot)`.
+    ///
+    /// # Errors
+    /// Returns [`WalError`] on I/O or transport failure.
+    fn put(&mut self, scope_key: &str, slot: u16, snapshot: BudgetSnapshot)
+    -> Result<(), WalError>;
+
+    /// Compacts historical log entries if supported by the backend.
+    ///
+    /// # Errors
+    /// Returns [`WalError`] on I/O failure.
+    fn compact(&mut self) -> Result<(), WalError>;
+}
+
+/// Default number of JSONL WAL lines appended before automatic atomic compaction.
+pub const DEFAULT_WAL_COMPACT_THRESHOLD: usize = 1_024;
+
+/// In-memory budget map with an optional `fsync`'d JSONL WAL (with automatic
+/// atomic compaction) or a pluggable external [`BudgetBackend`] such as Redis.
 pub struct PrincipalBudgetStore {
     rows: std::collections::BTreeMap<(String, u16), BudgetSnapshot>,
     path: Option<PathBuf>,
     file: Option<File>,
+    lines_written: usize,
+    compact_threshold: usize,
+    backend: Option<Box<dyn BudgetBackend>>,
 }
 
 impl PrincipalBudgetStore {
@@ -70,6 +100,23 @@ impl PrincipalBudgetStore {
             rows: std::collections::BTreeMap::new(),
             path: None,
             file: None,
+            lines_written: 0,
+            compact_threshold: DEFAULT_WAL_COMPACT_THRESHOLD,
+            backend: None,
+        }
+    }
+
+    /// Creates a store backed by an external distributed [`BudgetBackend`]
+    /// (for example [`crate::RedisBudgetBackend`]).
+    #[must_use]
+    pub fn with_backend(backend: Box<dyn BudgetBackend>) -> Self {
+        Self {
+            rows: std::collections::BTreeMap::new(),
+            path: None,
+            file: None,
+            lines_written: 0,
+            compact_threshold: DEFAULT_WAL_COMPACT_THRESHOLD,
+            backend: Some(backend),
         }
     }
 
@@ -80,6 +127,7 @@ impl PrincipalBudgetStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, WalError> {
         let path = path.as_ref().to_path_buf();
         let mut rows = std::collections::BTreeMap::new();
+        let mut lines_written = 0_usize;
         if path.exists() {
             let reader = BufReader::new(File::open(&path)?);
             for (idx, line) in reader.lines().enumerate() {
@@ -87,6 +135,7 @@ impl PrincipalBudgetStore {
                 if line.trim().is_empty() {
                     continue;
                 }
+                lines_written = lines_written.saturating_add(1);
                 let value: Value = serde_json::from_str(&line).map_err(|_| WalError::Corrupt {
                     line: idx.saturating_add(1),
                 })?;
@@ -108,22 +157,40 @@ impl PrincipalBudgetStore {
             rows,
             path: Some(path),
             file: Some(file),
+            lines_written,
+            compact_threshold: DEFAULT_WAL_COMPACT_THRESHOLD,
+            backend: None,
         })
     }
 
+    /// Overrides the automatic WAL compaction threshold (minimum `1`).
+    pub fn set_compact_threshold(&mut self, lines: usize) {
+        self.compact_threshold = lines.max(1);
+    }
+
     /// Returns the stored snapshot, or a zero snapshot when absent.
+    ///
+    /// When an external distributed backend is attached, reads through to it
+    /// and caches the latest snapshot locally.
     #[must_use]
-    pub fn get(&self, scope_key: &str, slot: u16) -> BudgetSnapshot {
+    pub fn get(&mut self, scope_key: &str, slot: u16) -> BudgetSnapshot {
+        if let Some(backend) = self.backend.as_mut()
+            && let Ok(snap) = backend.get(scope_key, slot)
+        {
+            self.rows.insert((scope_key.to_owned(), slot), snap.clone());
+            return snap;
+        }
         self.rows
             .get(&(scope_key.to_owned(), slot))
             .cloned()
             .unwrap_or_default()
     }
 
-    /// Inserts `snapshot` and, when a file is configured, appends one JCS line and `fsync`s it.
+    /// Inserts `snapshot` and persists it to the external backend or `fsync`'d
+    /// JSONL WAL (triggering atomic compaction when `compact_threshold` is met).
     ///
     /// # Errors
-    /// Returns [`WalError::Io`] when the append or sync fails. The in-memory map is still updated.
+    /// Returns [`WalError::Io`] when the append, sync, or backend write fails.
     pub fn put(
         &mut self,
         scope_key: &str,
@@ -132,6 +199,9 @@ impl PrincipalBudgetStore {
     ) -> Result<(), WalError> {
         self.rows
             .insert((scope_key.to_owned(), slot), snapshot.clone());
+        if let Some(backend) = self.backend.as_mut() {
+            return backend.put(scope_key, slot, snapshot);
+        }
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
@@ -146,6 +216,51 @@ impl PrincipalBudgetStore {
         bytes.push(b'\n');
         file.write_all(&bytes)?;
         file.sync_all()?;
+        self.lines_written = self.lines_written.saturating_add(1);
+        if self.lines_written >= self.compact_threshold {
+            self.compact()?;
+        }
+        Ok(())
+    }
+
+    /// Atomically rewrites the JSONL WAL to keep only the latest snapshot per
+    /// `(scope_key, slot)` via temp-file `fsync` + POSIX rename.
+    ///
+    /// # Errors
+    /// Returns [`WalError::Io`] on filesystem failure.
+    pub fn compact(&mut self) -> Result<(), WalError> {
+        if let Some(backend) = self.backend.as_mut() {
+            return backend.compact();
+        }
+        let Some(ref path) = self.path else {
+            return Ok(());
+        };
+        let tmp_path = path.with_extension("jsonl.compact.tmp");
+        {
+            let mut tmp = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            for ((scope_key, slot), snap) in &self.rows {
+                let line = WalLine {
+                    scope_key: scope_key.clone(),
+                    slot: *slot,
+                    committed: snap.committed,
+                    entries: snap.entries.clone(),
+                };
+                let value = serde_json::to_value(&line).unwrap_or(Value::Null);
+                let mut bytes = to_jcs_bytes(&value);
+                bytes.push(b'\n');
+                tmp.write_all(&bytes)?;
+            }
+            tmp.sync_all()?;
+        }
+        // Drop old handle before atomic rename (portable across Linux/Windows).
+        self.file = None;
+        std::fs::rename(&tmp_path, path)?;
+        self.file = Some(OpenOptions::new().create(true).append(true).open(path)?);
+        self.lines_written = self.rows.len();
         Ok(())
     }
 
@@ -197,10 +312,34 @@ mod tests {
             )
             .unwrap();
         drop(durable);
-        let reloaded = PrincipalBudgetStore::open(&path).unwrap();
+        let mut reloaded = PrincipalBudgetStore::open(&path).unwrap();
         let snap = reloaded.get("*", 0);
         assert_eq!(snap.committed, 5);
         assert_eq!(snap.entries, vec![(9, 5)]);
+
+        // Automatic compaction shrinks 50 updates of the same key to 1 line on disk!
+        reloaded.set_compact_threshold(10);
+        for i in 1..=50_i64 {
+            reloaded
+                .put(
+                    "user:compact",
+                    0,
+                    BudgetSnapshot {
+                        committed: i * 10_000,
+                        entries: vec![(i as u64, 10_000)],
+                    },
+                )
+                .unwrap();
+        }
+        reloaded.compact().unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            raw.lines().count(),
+            2,
+            "compacted WAL should hold only 2 live keys"
+        );
+        let mut reloaded2 = PrincipalBudgetStore::open(&path).unwrap();
+        assert_eq!(reloaded2.get("user:compact", 0).committed, 500_000);
         let _ = std::fs::remove_file(&path);
     }
 }

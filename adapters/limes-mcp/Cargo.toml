@@ -16,6 +16,7 @@ limes-hir.workspace = true
 limes-efa.workspace = true
 limes-vault.workspace = true
 limes-verify.workspace = true
+limes-config.workspace = true
 limes-engine.workspace = true
 limes-audit.workspace = true
 serde.workspace = true

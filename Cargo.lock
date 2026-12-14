@@ -970,6 +970,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "limes-audit",
+ "limes-config",
  "limes-efa",
  "limes-engine",
  "limes-extractors",

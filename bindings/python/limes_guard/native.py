@@ -29,10 +29,14 @@ def discover_library_path(explicit_path: str | None = None) -> Path:
         candidates.append(Path(env_path))
 
     repo_root = Path(__file__).resolve().parents[3]
+    pkg_dir = Path(__file__).resolve().parent
+    home_lib = Path.home() / ".limes" / "lib"
     for name in _default_library_names():
+        candidates.append(pkg_dir / "_native" / name)
+        candidates.append(pkg_dir / name)
+        candidates.append(home_lib / name)
         candidates.append(repo_root / "target" / "release" / name)
         candidates.append(repo_root / "target" / "debug" / name)
-        candidates.append(Path(__file__).resolve().parent / name)
 
     for cand in candidates:
         if cand.is_file():

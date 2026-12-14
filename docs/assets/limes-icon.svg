@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="LIMES Emblem">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1220"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="45%" r="55%">
+      <stop offset="0%" stop-color="#84CC16" stop-opacity="0.22"/>
+      <stop offset="60%" stop-color="#10B981" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0B1220" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="limeGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#BEF264"/>
+      <stop offset="48%" stop-color="#4ADE80"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="innerGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1E293B" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.95"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded obsidian badge -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)" stroke="#1E293B" stroke-width="2"/>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#glow)"/>
+
+  <!-- Outer deterministic hexagonal frontier -->
+  <polygon points="64,16 104,39 104,89 64,112 24,89 24,39"
+           fill="url(#innerGrad)" stroke="url(#limeGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+
+  <!-- Subtle inner guard ring -->
+  <polygon points="64,26 95,44 95,84 64,102 33,84 33,44"
+           fill="none" stroke="#334155" stroke-width="1.2" stroke-dasharray="3 3"/>
+
+  <!-- Dual-lattice diamond (Confidentiality x Integrity) -->
+  <polygon points="64,34 86,64 64,94 42,64"
+           fill="none" stroke="url(#limeGrad)" stroke-width="2.6" stroke-linejoin="round"/>
+
+  <!-- Split-plane vertical frontier bar -->
+  <line x1="64" y1="28" x2="64" y2="100" stroke="#BEF264" stroke-width="2.4" stroke-linecap="round"/>
+
+  <!-- Lattice vertices & vault core -->
+  <circle cx="64" cy="34" r="4.2" fill="#BEF264"/>
+  <circle cx="86" cy="64" r="4.2" fill="#22D3EE"/>
+  <circle cx="42" cy="64" r="4.2" fill="#4ADE80"/>
+  <circle cx="64" cy="94" r="4.2" fill="#10B981"/>
+  <rect x="57" y="57" width="14" height="14" rx="3.5" fill="#0B1220" stroke="#BEF264" stroke-width="2.4"/>
+  <circle cx="64" cy="64" r="2.6" fill="#BEF264"/>
+</svg>

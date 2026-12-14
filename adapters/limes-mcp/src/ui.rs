@@ -72,6 +72,7 @@ struct PendingSlot {
 /// [`WebUiApprover`], and the embedded HTTP UI server.
 pub struct WebUiState {
     csrf_token: String,
+    access_token: String,
     next_event_id: AtomicU64,
     next_approval_id: AtomicU64,
     events: Mutex<VecDeque<UiEvent>>,
@@ -91,8 +92,14 @@ impl WebUiState {
             .map_or(0, |d| d.as_nanos());
         hasher.update(now.to_le_bytes());
         let csrf_token = hex::encode(hasher.finalize());
+        let mut access = Sha256::new();
+        access.update(b"limes-web-ui-access-v1:");
+        access.update(seed);
+        access.update(now.to_le_bytes());
+        let access_token = hex::encode(access.finalize());
         Self {
             csrf_token,
+            access_token,
             next_event_id: AtomicU64::new(1),
             next_approval_id: AtomicU64::new(1),
             events: Mutex::new(VecDeque::with_capacity(MAX_UI_EVENTS)),
@@ -102,9 +109,17 @@ impl WebUiState {
     }
 
     /// CSRF token required on `POST /api/approve` and `POST /api/deny`.
+    ///
+    /// It is not included in the unauthenticated login page.
     #[must_use]
     pub fn csrf_token(&self) -> &str {
         &self.csrf_token
+    }
+
+    /// Bearer (or `limes_access` cookie) required to read the console or its APIs.
+    #[must_use]
+    pub fn access_token(&self) -> &str {
+        &self.access_token
     }
 
     /// Appends one live decision event to the bounded UI ring.
@@ -292,36 +307,110 @@ fn handle_ui_conn(mut stream: TcpStream, state: &WebUiState) {
     let mut lines = head.split("\r\n");
     let first = lines.next().unwrap_or("");
     let mut csrf_hdr: Option<String> = None;
+    let mut bearer: Option<String> = None;
+    let mut cookie_token: Option<String> = None;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("x-limes-csrf")
-        {
-            csrf_hdr = Some(v.trim().to_owned());
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let value = v.trim();
+            if key.eq_ignore_ascii_case("x-limes-csrf") {
+                csrf_hdr = Some(value.to_owned());
+            } else if key.eq_ignore_ascii_case("authorization") {
+                bearer = value
+                    .strip_prefix("Bearer ")
+                    .or_else(|| value.strip_prefix("bearer "))
+                    .map(str::to_owned);
+            } else if key.eq_ignore_ascii_case("cookie") {
+                cookie_token = cookie_value(value, "limes_access");
+            }
         }
     }
+    let authorized = bearer.as_deref() == Some(state.access_token())
+        || cookie_token.as_deref() == Some(state.access_token());
 
-    let (status, ctype, resp_body) = if first.starts_with("GET / ")
-        || first.starts_with("GET /index.html")
-    {
-        (
-            "200 OK",
-            "text/html; charset=utf-8",
-            render_dashboard_html(state.csrf_token()),
-        )
-    } else if first.starts_with("GET /api/events") {
-        let json =
-            serde_json::to_string(&state.recent_events()).unwrap_or_else(|_| "[]".to_owned());
-        ("200 OK", "application/json", json)
-    } else if first.starts_with("GET /api/pending") {
-        let json =
-            serde_json::to_string(&state.pending_approvals()).unwrap_or_else(|_| "[]".to_owned());
-        ("200 OK", "application/json", json)
+    let (status, ctype, resp_body, extra) = if first.starts_with("GET /app.js") {
+        if !authorized {
+            (
+                "401 Unauthorized",
+                "text/plain",
+                "unauthorized\n".to_owned(),
+                String::new(),
+            )
+        } else {
+            (
+                "200 OK",
+                "text/javascript",
+                APP_JS.to_owned(),
+                String::new(),
+            )
+        }
+    } else if first.starts_with("POST /login") {
+        let presented = login_token(body);
+        if presented.as_deref() == Some(state.access_token()) {
+            (
+                "204 No Content",
+                "text/plain",
+                String::new(),
+                format!(
+                    "Set-Cookie: limes_access={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+                    state.access_token()
+                ),
+            )
+        } else {
+            (
+                "401 Unauthorized",
+                "text/plain",
+                "unauthorized\n".to_owned(),
+                String::new(),
+            )
+        }
+    } else if first.starts_with("GET / ") || first.starts_with("GET /index.html") {
+        if !authorized {
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                LOGIN_HTML.to_owned(),
+                String::new(),
+            )
+        } else {
+            (
+                "200 OK",
+                "text/html; charset=utf-8",
+                render_dashboard_html(state.csrf_token()),
+                String::new(),
+            )
+        }
+    } else if first.starts_with("GET /api/events") || first.starts_with("GET /api/pending") {
+        if !authorized {
+            (
+                "401 Unauthorized",
+                "application/json",
+                "{\"ok\":false,\"error\":\"unauthorized\"}".to_owned(),
+                String::new(),
+            )
+        } else if first.starts_with("GET /api/events") {
+            let json =
+                serde_json::to_string(&state.recent_events()).unwrap_or_else(|_| "[]".to_owned());
+            ("200 OK", "application/json", json, String::new())
+        } else {
+            let json = serde_json::to_string(&state.pending_approvals())
+                .unwrap_or_else(|_| "[]".to_owned());
+            ("200 OK", "application/json", json, String::new())
+        }
     } else if first.starts_with("POST /api/approve") || first.starts_with("POST /api/deny") {
-        if csrf_hdr.as_deref() != Some(state.csrf_token()) {
+        if !authorized {
+            (
+                "401 Unauthorized",
+                "application/json",
+                "{\"ok\":false,\"error\":\"unauthorized\"}".to_owned(),
+                String::new(),
+            )
+        } else if csrf_hdr.as_deref() != Some(state.csrf_token()) {
             (
                 "403 Forbidden",
                 "application/json",
                 "{\"ok\":false,\"error\":\"missing or invalid X-Limes-Csrf header\"}".to_owned(),
+                String::new(),
             )
         } else {
             let approve = first.starts_with("POST /api/approve");
@@ -337,25 +426,150 @@ fn handle_ui_conn(mut stream: TcpStream, state: &WebUiState) {
                 .map(str::to_owned);
             let resolved = state.resolve_approval(id, approve, reason);
             if resolved {
-                ("200 OK", "application/json", "{\"ok\":true}".to_owned())
+                (
+                    "200 OK",
+                    "application/json",
+                    "{\"ok\":true}".to_owned(),
+                    String::new(),
+                )
             } else {
                 (
                     "404 Not Found",
                     "application/json",
                     "{\"ok\":false,\"error\":\"approval not found\"}".to_owned(),
+                    String::new(),
                 )
             }
         }
     } else {
-        ("404 Not Found", "text/plain", "not found\n".to_owned())
+        (
+            "404 Not Found",
+            "text/plain",
+            "not found\n".to_owned(),
+            String::new(),
+        )
     };
 
     let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Security-Policy: default-src 'self' 'unsafe-inline'; img-src 'self'\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; img-src 'self'\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
         resp_body.len()
     );
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.flush();
+}
+
+const LOGIN_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>LIMES</title></head>
+<body>
+<form method="POST" action="/login">
+<label>Access token <input name="token" type="password" autocomplete="current-password"></label>
+<button type="submit">Open</button>
+</form>
+</body>
+</html>"#;
+
+const APP_JS: &str = r#"const meta = document.querySelector('meta[name="limes-csrf"]');
+const CSRF = meta ? meta.content : "";
+async function decide(id, approve) {
+  await fetch(approve ? "/api/approve" : "/api/deny", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Limes-Csrf": CSRF },
+    body: JSON.stringify({ approval_id: id })
+  });
+  await refresh();
+}
+async function refresh() {
+  const [pRes, eRes] = await Promise.all([fetch("/api/pending"), fetch("/api/events")]);
+  const pending = await pRes.json();
+  const events = await eRes.json();
+  const pEl = document.getElementById("pending");
+  if (!pending.length) {
+    pEl.textContent = "No actions waiting for approval.";
+  } else {
+    pEl.replaceChildren();
+    for (const p of pending) {
+      const wrap = document.createElement("div");
+      wrap.style.marginBottom = "12px";
+      wrap.style.borderBottom = "1px solid #30363d";
+      wrap.style.paddingBottom = "10px";
+      const title = document.createElement("div");
+      const strong = document.createElement("strong");
+      strong.textContent = String(p.target);
+      title.append(strong, document.createTextNode(" (" + String(p.session_id) + ")"));
+      const msg = document.createElement("div");
+      msg.style.color = '#d29922';
+      msg.style.fontSize = "12px";
+      msg.style.margin = "4px 0";
+      msg.textContent = String(p.policy_message);
+      const pre = document.createElement("pre");
+      pre.textContent = JSON.stringify(p.arguments, null, 2);
+      const ok = document.createElement("button");
+      ok.className = "btn-ok";
+      ok.textContent = "Approve (Ed25519 Grant)";
+      ok.addEventListener("click", () => decide(p.approval_id, true));
+      const no = document.createElement("button");
+      no.className = "btn-no";
+      no.textContent = "Deny";
+      no.addEventListener("click", () => decide(p.approval_id, false));
+      wrap.append(title, msg, pre, ok, no);
+      pEl.append(wrap);
+    }
+  }
+  const tbody = document.getElementById("events");
+  tbody.replaceChildren();
+  for (const e of events.slice().reverse()) {
+    const tr = document.createElement("tr");
+    const cells = [
+      e.id,
+      e.target,
+      e.verdict,
+      String(e.confidentiality) + " / " + String(e.integrity),
+      String(e.duration_us) + " us",
+      (e.triggered_rules || []).join(", ")
+    ];
+    for (const text of cells) {
+      const td = document.createElement("td");
+      td.textContent = String(text);
+      if (text === e.verdict) {
+        const badge = document.createElement("span");
+        badge.className = "badge " + String(e.verdict);
+        badge.textContent = String(e.verdict);
+        td.replaceChildren(badge);
+      }
+      tr.append(td);
+    }
+    tbody.append(tr);
+  }
+}
+refresh();
+setInterval(refresh, 750);
+"#;
+
+fn cookie_value(header: &str, name: &str) -> Option<String> {
+    header.split(';').find_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        if key == name {
+            Some(value.to_owned())
+        } else {
+            None
+        }
+    })
+}
+
+fn login_token(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(token) = json.get("token").and_then(serde_json::Value::as_str)
+    {
+        return Some(token.to_owned());
+    }
+    for part in trimmed.split('&') {
+        if let Some(value) = part.strip_prefix("token=") {
+            return Some(value.to_owned());
+        }
+    }
+    None
 }
 
 fn render_dashboard_html(csrf: &str) -> String {
@@ -398,46 +612,8 @@ fn render_dashboard_html(csrf: &str) -> String {
     <tbody id="events"></tbody></table>
   </div>
 </div>
-<script>
-const CSRF = "{csrf}";
-async function decide(id, approve) {{
-  await fetch(approve ? "/api/approve" : "/api/deny", {{
-    method: "POST",
-    headers: {{ "Content-Type": "application/json", "X-Limes-Csrf": CSRF }},
-    body: JSON.stringify({{ approval_id: id }})
-  }});
-  await refresh();
-}}
-async function refresh() {{
-  const [pRes, eRes] = await Promise.all([fetch("/api/pending"), fetch("/api/events")]);
-  const pending = await pRes.json();
-  const events = await eRes.json();
-  const pEl = document.getElementById("pending");
-  if (!pending.length) {{
-    pEl.textContent = "No actions waiting for approval.";
-  }} else {{
-    pEl.innerHTML = pending.map(p => `
-      <div style="margin-bottom:12px;border-bottom:1px solid #30363d;padding-bottom:10px">
-        <div><strong>${{p.target}}</strong> (${{p.session_id}})</div>
-        <div style="color:#d29922;font-size:12px;margin:4px 0">${{p.policy_message}}</div>
-        <pre>${{JSON.stringify(p.arguments, null, 2)}}</pre>
-        <button class="btn-ok" onclick="decide(${{p.approval_id}}, true)">Approve (Ed25519 Grant)</button>
-        <button class="btn-no" onclick="decide(${{p.approval_id}}, false)">Deny</button>
-      </div>`).join("");
-  }}
-  document.getElementById("events").innerHTML = events.slice().reverse().map(e => `
-    <tr>
-      <td>${{e.id}}</td>
-      <td>${{e.target}}</td>
-      <td><span class="badge ${{e.verdict}}">${{e.verdict}}</span></td>
-      <td>${{e.confidentiality}} / ${{e.integrity}}</td>
-      <td>${{e.duration_us}} us</td>
-      <td>${{(e.triggered_rules || []).join(", ")}}</td>
-    </tr>`).join("");
-}}
-refresh();
-setInterval(refresh, 750);
-</script>
+<meta name="limes-csrf" content="{csrf}">
+<script src="/app.js"></script>
 </body>
 </html>"#
     )
@@ -500,11 +676,33 @@ mod tests {
         assert!(approval_id > 0);
 
         // POST without CSRF header MUST be rejected 403!
+        let mut open = TcpStream::connect(addr).unwrap();
+        open.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut open_resp = String::new();
+        open.read_to_string(&mut open_resp).unwrap();
+        assert!(open_resp.contains("200 OK"), "{open_resp}");
+        assert!(
+            !open_resp.contains(state.csrf_token()),
+            "unauthenticated page leaked the CSRF token"
+        );
+        assert!(open_resp.contains("script-src 'self'"));
+        assert!(!open_resp.contains("unsafe-inline"));
+
+        let mut pending = TcpStream::connect(addr).unwrap();
+        pending
+            .write_all(b"GET /api/pending HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut pending_resp = String::new();
+        pending.read_to_string(&mut pending_resp).unwrap();
+        assert!(pending_resp.contains("401 Unauthorized"), "{pending_resp}");
+
         let body = format!("{{\"approval_id\":{approval_id}}}");
         let mut bad = TcpStream::connect(addr).unwrap();
         bad.write_all(
             format!(
-                "POST /api/approve HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST /api/approve HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}",
+                state.access_token(),
                 body.len()
             )
             .as_bytes(),
@@ -512,13 +710,14 @@ mod tests {
         .unwrap();
         let mut bad_resp = String::new();
         bad.read_to_string(&mut bad_resp).unwrap();
-        assert!(bad_resp.contains("403 Forbidden"));
+        assert!(bad_resp.contains("403 Forbidden"), "{bad_resp}");
 
-        // POST with valid CSRF header approves and unblocks the paused worker!
+        // POST with bearer and CSRF approves and unblocks the paused worker.
         let mut ok = TcpStream::connect(addr).unwrap();
         ok.write_all(
             format!(
-                "POST /api/approve HTTP/1.1\r\nHost: localhost\r\nX-Limes-Csrf: {}\r\nContent-Length: {}\r\n\r\n{body}",
+                "POST /api/approve HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nX-Limes-Csrf: {}\r\nContent-Length: {}\r\n\r\n{body}",
+                state.access_token(),
                 state.csrf_token(),
                 body.len()
             )
@@ -534,5 +733,14 @@ mod tests {
                 external_signature: None
             }
         );
+    }
+
+    #[test]
+    fn dashboard_renders_arguments_as_text_not_html() {
+        let html = render_dashboard_html("token");
+        assert!(!html.contains("innerHTML"));
+        assert!(html.contains("/app.js"));
+        assert!(!APP_JS.contains("innerHTML"));
+        assert!(APP_JS.contains("textContent"));
     }
 }

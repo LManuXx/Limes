@@ -646,21 +646,8 @@ fn emit_commit(data: &DataLayout) -> Function {
     asm.set(LEN);
     asm.get(LEN);
     asm.i32(16);
-    asm.op(Instruction::I32GeU);
+    asm.op(Instruction::I32LtU);
     asm.iff();
-    asm.get(0);
-    asm.get(BASE_L);
-    asm.call(FN_POP);
-    asm.set(POPPED);
-    emit_floor_store_committed(&mut asm, 0, BASE_L, COMMITTED_L, POPPED);
-    asm.get(0);
-    asm.get(BASE_L);
-    asm.op(Instruction::I32Add);
-    asm.op(Instruction::I64Load(mem(16, 3)));
-    asm.op(Instruction::I32WrapI64);
-    asm.set(LEN);
-    asm.end();
-
     emit_entry_addr(&mut asm, 0, BASE_L, LEN);
     asm.get(3);
     asm.op(Instruction::I64Store(mem(0, 3)));
@@ -675,6 +662,7 @@ fn emit_commit(data: &DataLayout) -> Function {
     asm.op(Instruction::I32Add);
     asm.op(Instruction::I64ExtendI32U);
     asm.op(Instruction::I64Store(mem(16, 3)));
+    asm.end();
     asm.end();
     asm.func
 }
@@ -792,7 +780,9 @@ fn emit_before(compiled: &CompiledPolicy, default_allow: bool) -> Function {
         let index = u32::from(budget.index);
         if_stop0(&mut asm, |asm| {
             if_mask(asm, 16, index, |asm| {
-                let body = |asm: &mut Asm| emit_budget_body(asm, index, budget.ceiling);
+                let sliding = budget.sliding;
+                let ceiling = budget.ceiling;
+                let body = move |asm: &mut Asm| emit_budget_body(asm, index, ceiling, sliding);
                 match &budget.when {
                     None => body(asm),
                     Some(expr) => {
@@ -987,7 +977,7 @@ fn emit_can_flow(asm: &mut Asm) {
     asm.end();
 }
 
-fn emit_budget_body(asm: &mut Asm, index: u32, ceiling: i64) {
+fn emit_budget_body(asm: &mut Asm, index: u32, ceiling: i64, sliding: bool) {
     asm.get(ENV);
     asm.op(Instruction::I32Load8U(mem(
         (OFF_DELTA_STATUS + index as usize) as u64,
@@ -1020,21 +1010,50 @@ fn emit_budget_body(asm: &mut Asm, index: u32, ceiling: i64) {
         asm.op(Instruction::I32Add);
         asm.op(Instruction::I64Load(mem(8, 3)));
         asm.set(INFLIGHT);
-        emit_checked_add(asm, COMMITTED, INFLIGHT);
-        if_stop0(asm, |asm| {
-            asm.get(SUM);
-            asm.set(INFLIGHT);
-            emit_checked_add(asm, INFLIGHT, DELTA);
-        });
-        if_stop0(asm, |asm| {
-            asm.get(SUM);
-            asm.i64(ceiling);
-            asm.op(Instruction::I64GtS);
+        if sliding {
+            asm.get(STATE);
+            asm.get(BASE);
+            asm.op(Instruction::I32Add);
+            asm.op(Instruction::I64Load(mem(16, 3)));
+            asm.op(Instruction::I32WrapI64);
+            asm.set(TMP2);
+            asm.get(TMP2);
+            asm.i32(16);
+            asm.op(Instruction::I32GeU);
             asm.iff();
             emit_deny(asm, SYN_BUDGET);
-            asm.els();
-            emit_push_res(asm, index);
             asm.end();
+            if_stop0(asm, |asm| {
+                asm.get(INFLIGHT);
+                asm.i64(0);
+                asm.op(Instruction::I64GtS);
+                asm.iff();
+                asm.get(TMP2);
+                asm.i32(15);
+                asm.op(Instruction::I32GeU);
+                asm.iff();
+                emit_deny(asm, SYN_BUDGET);
+                asm.end();
+                asm.end();
+            });
+        }
+        if_stop0(asm, |asm| {
+            emit_checked_add(asm, COMMITTED, INFLIGHT);
+            if_stop0(asm, |asm| {
+                asm.get(SUM);
+                asm.set(INFLIGHT);
+                emit_checked_add(asm, INFLIGHT, DELTA);
+            });
+            if_stop0(asm, |asm| {
+                asm.get(SUM);
+                asm.i64(ceiling);
+                asm.op(Instruction::I64GtS);
+                asm.iff();
+                emit_deny(asm, SYN_BUDGET);
+                asm.els();
+                emit_push_res(asm, index);
+                asm.end();
+            });
         });
     });
 }

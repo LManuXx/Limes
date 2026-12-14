@@ -187,12 +187,15 @@ class LimesToolsExecutor(ToolsExecutor):
 
             if not before.is_permitted:
                 self.stats["calls_blocked"] = self.stats.get("calls_blocked", 0) + 1
-                msg = (
-                    before.violation.get("policy_message")
-                    if isinstance(before.violation, dict)
-                    else before.error or "Blocked by LIMES policy."
+                violation = before.violation if isinstance(before.violation, dict) else {}
+                msg = violation.get("policy_message") or before.error or "Blocked by LIMES policy."
+                hint = violation.get("remediation_hint") or ""
+                hint_text = f" Hint: {hint}" if hint else ""
+                deny_text = (
+                    f"LIMES {before.verdict}: {msg}.{hint_text} "
+                    "Do not repeat this exact call. If the hint describes a change, "
+                    "apply it; otherwise choose another tool the policy allows."
                 )
-                deny_text = f"LIMES {before.verdict}: {msg} Do not retry this forbidden action."
                 tool_call_results.append(
                     ChatToolResultMessage(
                         role="tool",

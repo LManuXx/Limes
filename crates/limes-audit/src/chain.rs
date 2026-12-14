@@ -124,6 +124,11 @@ pub enum AuditVerifyError {
         /// Sequence that was refused.
         sequence: u64,
     },
+    /// The configured JSONL sink rejected the record. The chain is unchanged.
+    SinkWrite {
+        /// Sequence that was refused.
+        sequence: u64,
+    },
 }
 
 impl core::fmt::Display for AuditVerifyError {
@@ -146,6 +151,9 @@ impl core::fmt::Display for AuditVerifyError {
                     f,
                     "refusing to persist raw vault secret at sequence {sequence}"
                 )
+            }
+            Self::SinkWrite { sequence } => {
+                write!(f, "audit sink rejected record {sequence}")
             }
         }
     }
@@ -203,6 +211,12 @@ impl AuditLogger {
     pub fn set_max_in_memory(&mut self, max_records: Option<usize>) {
         self.max_in_memory = max_records;
         self.trim_memory_buffer();
+    }
+
+    /// Whether a JSONL sink is attached. A failed append then fails the call.
+    #[must_use]
+    pub const fn has_sink(&self) -> bool {
+        self.sink.is_some()
     }
 
     /// Attaches an append-only JSONL file sink that receives every appended
@@ -310,15 +324,21 @@ impl AuditLogger {
             record_hash_blake3: hex::encode(record_hash),
             ed25519_signature: signature,
         };
+        if self.sink.is_some() {
+            let mut line = serde_json::to_string(&record)
+                .map_err(|_| AuditVerifyError::SinkWrite { sequence })?;
+            line.push('\n');
+            let sink = self
+                .sink
+                .as_mut()
+                .ok_or(AuditVerifyError::SinkWrite { sequence })?;
+            sink.write_all(line.as_bytes())
+                .map_err(|_| AuditVerifyError::SinkWrite { sequence })?;
+            sink.flush()
+                .map_err(|_| AuditVerifyError::SinkWrite { sequence })?;
+        }
         self.prev_hash = record_hash;
         self.sequence = sequence;
-        if let Some(sink) = self.sink.as_mut()
-            && let Ok(mut line) = serde_json::to_string(&record)
-        {
-            line.push('\n');
-            let _ = sink.write_all(line.as_bytes());
-            let _ = sink.flush();
-        }
         self.records.push(record.clone());
         self.trim_memory_buffer();
         Ok(record)

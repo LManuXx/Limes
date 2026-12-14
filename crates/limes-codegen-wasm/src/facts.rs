@@ -13,7 +13,7 @@ use limes_hir::{HirConst, HirExpr, HirLimitMetric, HirScalar};
 use limes_syntax::CompOp;
 use limes_types::{
     ActionEnvelope, BudgetDelta, CapabilityKind, FieldPath, FixedI64, LimesError, SecurityLabel,
-    VaultTokenHandle,
+    VaultTokenHandle, WindowSpec,
 };
 use serde_json::Value;
 
@@ -63,6 +63,7 @@ pub(crate) struct CRule {
 pub(crate) struct CBudget {
     pub index: u16,
     pub ceiling: i64,
+    pub sliding: bool,
     pub when: Option<CExpr>,
 }
 
@@ -160,6 +161,7 @@ pub(crate) fn compile_policy(program: &EfaProgram) -> Result<CompiledPolicy, Cod
         budgets.push(CBudget {
             index: u16::try_from(idx).unwrap_or(0),
             ceiling: budget.ceiling.as_fixed().raw_scaled(),
+            sliding: matches!(budget.window, WindowSpec::SlidingMs(_)),
             when: match &budget.condition {
                 None => None,
                 Some(expr) => Some(compile_expr(expr, program, &mut atoms)?),

@@ -4,8 +4,9 @@ mod onboarding;
 mod presets;
 mod watch_cmd;
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::ExitCode;
@@ -18,16 +19,18 @@ use limes_audit::{AuditRecord, PrincipalBudgetStore, RedisBudgetBackend, verify_
 use limes_codegen_wasm::compile_to_wasm;
 use limes_config::compile_toml_to_limes;
 use limes_efa::lower_hir_to_efa;
+use limes_engine::LimesEngine;
 use limes_ffi::SdkEngineRegistry;
 use limes_hir::compile_str_to_hir;
 use limes_lsp::LspServer;
 use limes_mcp::{
     DEFAULT_HTTP_READ_TIMEOUT, GatewayConfig, GatewayTopology, HttpUpstream, HttpWebhookApprover,
     InteractiveTtyApprover, JwtEdDsaAuthenticator, LimesMetrics, McpGateway, McpUpstream,
-    PolicyWatcher, SchemaLock, StdioUpstream, WebUiApprover, WebUiState, run_stdio_with_upstream,
-    serve_http_concurrent, spawn_metrics_server, spawn_web_ui,
+    PolicyWatcher, SchemaLock, StdioUpstream, WebUiApprover, WebUiState, openai_http_roundtrip,
+    run_stdio_with_upstream, serve_http_concurrent, spawn_metrics_server, spawn_web_ui,
 };
 use limes_syntax::{format_policy, parse_policy};
+use limes_types::{ActionEnvelope, CapabilityKind, EnvelopePhase, QualifiedIdent};
 use limes_verify::verify_efa_program;
 use sha2::{Digest, Sha256};
 
@@ -40,6 +43,9 @@ fn main() -> ExitCode {
         }
         Some("init") => onboarding::cmd_init(args.get(1..).unwrap_or(&[])),
         Some("wrap") => onboarding::cmd_wrap(args.get(1..).unwrap_or(&[])),
+        Some("hooks") => onboarding::cmd_hooks(args.get(1..).unwrap_or(&[])),
+        Some("guard") => cmd_guard(args.get(1..).unwrap_or(&[])),
+        Some("openai") => cmd_openai(args.get(1..).unwrap_or(&[])),
         Some("watch") => watch_cmd::cmd_watch(args.get(1..).unwrap_or(&[])),
         Some("fmt") => cmd_fmt(args.get(1..).unwrap_or(&[])),
         Some("verify") => cmd_verify(args.get(1..).unwrap_or(&[])),
@@ -57,6 +63,9 @@ fn main() -> ExitCode {
                  usage:\n  \
                  limes init [--template coding|research|pii|payments] [-o limes.toml] [--force]\n  \
                  limes wrap <mcp.json> [--preset coding-safe | --policy <path>] [--apply]\n  \
+                 limes hooks <project-dir> [--preset coding-safe]\n  \
+                 limes guard (--policy <path> | --preset <name>) [--tool ns::name] [--root <dir>] [--json <object> | --stdin] [--runtime interpreter]\n  \
+                 limes openai (--policy <path> | --preset <name>) [--listen 127.0.0.1:8088] [--token <secret>] [--upstream http://127.0.0.1:11434/v1/chat/completions]\n  \
                  limes watch <audit.jsonl> [--pubkey <hex>] [--once] [--no-color]\n  \
                  limes fmt <policy.limes> [--check]\n  \
                  limes verify <policy.limes|limes.toml>\n  \
@@ -66,13 +75,228 @@ fn main() -> ExitCode {
                  limes config emit <limes.toml> [-o <policy.limes>]\n  \
                  limes lsp\n  \
                  limes bridge\n  \
-                 limes proxy (--policy <policy.limes|limes.toml> | --preset <name>) [--lock limes.lock] [--audit audit.jsonl] [--audit-max-ram <n>] [--wal <budget.wal> | --wal-redis <host:port>] [--max-sessions <n>] [--session-ttl-s <secs>] [--watch-policy] [--metrics-addr <host:port>] [--ui <127.0.0.1:port>] [--shadow] [--shadow-domain <dom>] [--shadow-out <draft.limes>] [--shadow-lock <limes.lock>] [--hitl tty | --hitl-webhook <url>] [--auth-jwt-pubkey <hex> [--auth-jwt-issuer <iss>]] [--listen-http <host:port>] [--gateway-config <gateway.toml> | --upstream-http <url> | -- <mcp-server...>]\n  \
+                 limes proxy (--policy <policy.limes|limes.toml> | --preset <name>) [--lock limes.lock] [--audit audit.jsonl] [--audit-max-ram <n>] [--wal <budget.wal> | --wal-redis <host:port> [--wal-redis-password <secret>]] [--max-sessions <n>] [--session-ttl-s <secs>] [--watch-policy] [--metrics-addr <host:port>] [--ui <127.0.0.1:port>] [--shadow] [--shadow-domain <dom>] [--shadow-out <draft.limes>] [--shadow-lock <limes.lock>] [--hitl tty | --hitl-webhook <url> --hitl-webhook-secret <secret>] [--auth-jwt-pubkey <hex> [--auth-jwt-issuer <iss>]] [--listen-http <host:port>] [--gateway-config <gateway.toml> | --upstream-http <url> | -- <mcp-server...>]\n  \
                  limes audit verify <audit.jsonl> --pubkey <hex>",
                 v = env!("CARGO_PKG_VERSION")
             );
             ExitCode::from(2)
         }
     }
+}
+
+fn load_preset_or_policy(args: &[String]) -> Result<String, ExitCode> {
+    let policy = flag_value(args, "--policy");
+    let preset = flag_value(args, "--preset");
+    match (policy.as_deref(), preset.as_deref()) {
+        (Some(_), Some(_)) => {
+            eprintln!("specify either --policy or --preset, not both");
+            Err(ExitCode::from(2))
+        }
+        (None, None) => {
+            eprintln!("missing --policy <path> or --preset <name>");
+            Err(ExitCode::from(2))
+        }
+        (Some(path), None) => read_policy_source(path).map_err(|err| {
+            eprintln!("{err}");
+            ExitCode::from(1)
+        }),
+        (None, Some(name)) => match presets::find_preset(name) {
+            Some(spec) => Ok(spec.source.to_owned()),
+            None => {
+                eprintln!("unknown preset '{name}'");
+                Err(ExitCode::from(2))
+            }
+        },
+    }
+}
+
+fn cmd_guard(args: &[String]) -> ExitCode {
+    let source = match load_preset_or_policy(args) {
+        Ok(source) => source,
+        Err(code) => return code,
+    };
+    let hir = match compile_str_to_hir(&source) {
+        Ok(hir) => hir,
+        Err(err) => {
+            eprintln!("limes guard: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let program = match lower_hir_to_efa(&hir) {
+        Ok(program) => program,
+        Err(err) => {
+            eprintln!("limes guard: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut key_bytes = [0_u8; 32];
+    if let Err(err) = getrandom::getrandom(&mut key_bytes) {
+        eprintln!("limes guard: {err}");
+        return ExitCode::from(1);
+    }
+    let key = SigningKey::from_bytes(&key_bytes);
+    let interpreter = args.iter().any(|arg| arg == "--runtime")
+        && flag_value(args, "--runtime").as_deref() == Some("interpreter");
+    let engine = if interpreter {
+        LimesEngine::from_program_interpreted(program, key, PrincipalBudgetStore::memory())
+    } else {
+        LimesEngine::from_program(program, key, PrincipalBudgetStore::memory())
+    };
+    let mut engine = match engine {
+        Ok(engine) => engine,
+        Err(err) => {
+            eprintln!("limes guard: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let raw = if args.iter().any(|arg| arg == "--stdin") {
+        let mut buf = String::new();
+        if let Err(err) = io::stdin().read_to_string(&mut buf) {
+            eprintln!("limes guard: {err}");
+            return ExitCode::from(1);
+        }
+        buf
+    } else {
+        flag_value(args, "--json").unwrap_or_else(|| "{}".to_owned())
+    };
+    let doc: serde_json::Value = match serde_json::from_str(raw.trim()) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("limes guard: invalid json: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let (tool, mut payload) = if let Some(name) = flag_value(args, "--tool") {
+        (name, doc)
+    } else {
+        match classify_guard_payload(&doc) {
+            Some(pair) => pair,
+            None => {
+                eprintln!(
+                    "limes guard: pass --tool, a command, or a path with contents to write or edit"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    };
+    if let Some(root) = flag_value(args, "--root") {
+        normalize_guard_relative_path(&tool, &mut payload, &root);
+    }
+    let target = match QualifiedIdent::parse(&tool) {
+        Ok(target) => target,
+        Err(err) => {
+            eprintln!("limes guard: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let session = flag_value(args, "--session").unwrap_or_else(|| "hook".to_owned());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX));
+    let outcome = engine.evaluate_call(ActionEnvelope {
+        session_id: session,
+        principal_id: "hook".to_owned(),
+        sequence_no: 1,
+        timestamp_ms: now,
+        kind: CapabilityKind::Tool,
+        target,
+        phase: EnvelopePhase::BeforeCall,
+        payload,
+        is_error: false,
+    });
+    if let Some(violation) = outcome.violation {
+        let _ = serde_json::to_writer(io::stdout(), &violation);
+        println!();
+    } else {
+        println!("{{\"verdict\":\"{}\"}}", outcome.verdict);
+    }
+    if outcome.verdict.is_permitted_inline() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn cmd_openai(args: &[String]) -> ExitCode {
+    let source = match load_preset_or_policy(args) {
+        Ok(source) => source,
+        Err(code) => return code,
+    };
+    let listen = flag_value(args, "--listen").unwrap_or_else(|| "127.0.0.1:8088".to_owned());
+    let explicit_token =
+        flag_value(args, "--token").or_else(|| std::env::var("LIMES_OPENAI_TOKEN").ok());
+    if !listen_addr_is_loopback(&listen) && explicit_token.is_none() {
+        eprintln!(
+            "limes openai: refusing non-loopback listen address {listen} without --token or LIMES_OPENAI_TOKEN"
+        );
+        return ExitCode::from(2);
+    }
+    let token = if let Some(token) = explicit_token {
+        token
+    } else {
+        let mut bytes = [0_u8; 16];
+        if let Err(err) = getrandom::getrandom(&mut bytes) {
+            eprintln!("limes openai: {err}");
+            return ExitCode::from(1);
+        }
+        hex::encode(bytes)
+    };
+    if token.len() < 16 {
+        eprintln!("limes openai: token must be at least 16 characters");
+        return ExitCode::from(2);
+    }
+    let upstream = flag_value(args, "--upstream");
+    let hir = match compile_str_to_hir(&source) {
+        Ok(hir) => hir,
+        Err(err) => {
+            eprintln!("limes openai: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut key_bytes = [0_u8; 32];
+    if let Err(err) = getrandom::getrandom(&mut key_bytes) {
+        eprintln!("limes openai: {err}");
+        return ExitCode::from(1);
+    }
+    let mut engine = match LimesEngine::from_hir(
+        &hir,
+        SigningKey::from_bytes(&key_bytes),
+        PrincipalBudgetStore::memory(),
+    ) {
+        Ok(engine) => engine,
+        Err(err) => {
+            eprintln!("limes openai: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let listener = match TcpListener::bind(&listen) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("limes openai: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    eprintln!(
+        "limes openai listening on http://{}/v1/chat/completions",
+        listener
+            .local_addr()
+            .map_or(listen, |addr| addr.to_string())
+    );
+    eprintln!("limes openai bearer token: {token}");
+    for conn in listener.incoming() {
+        let Ok(mut stream) = conn else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = [0_u8; 65_536];
+        let Ok(n) = stream.read(&mut buf) else {
+            continue;
+        };
+        let raw = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
+        let response = openai_http_roundtrip(&mut engine, &raw, &token, upstream.as_deref());
+        let _ = stream.write_all(response.as_bytes());
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_fmt(args: &[String]) -> ExitCode {
@@ -123,6 +347,9 @@ fn cmd_verify(args: &[String]) -> ExitCode {
                     path,
                     report.reachable_states_count,
                     report.findings.len()
+                );
+                println!(
+                    "note: a green report does not prove shell, URL, or SQL safety; those checks run at call time"
                 );
                 for finding in &report.findings {
                     print!("{finding}");
@@ -281,6 +508,7 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
     let gateway_cfg_path = flag_value(proxy_args, "--gateway-config");
     let hitl_mode = flag_value(proxy_args, "--hitl");
     let hitl_webhook = flag_value(proxy_args, "--hitl-webhook");
+    let hitl_webhook_secret = flag_value(proxy_args, "--hitl-webhook-secret");
     let auth_jwt_pubkey = flag_value(proxy_args, "--auth-jwt-pubkey");
     let auth_jwt_issuer = flag_value(proxy_args, "--auth-jwt-issuer");
 
@@ -351,7 +579,19 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
             }
         }
     } else if let Some(ref addr) = wal_redis {
-        let backend = RedisBudgetBackend::new(addr, "limes_budget", Duration::from_secs(3));
+        let password = flag_value(proxy_args, "--wal-redis-password")
+            .or_else(|| std::env::var("LIMES_REDIS_PASSWORD").ok())
+            .filter(|secret| !secret.is_empty());
+        if password.is_none() && !listen_addr_is_loopback(addr) {
+            eprintln!(
+                "limes proxy: refusing non-loopback Redis {addr} without --wal-redis-password or LIMES_REDIS_PASSWORD"
+            );
+            return ExitCode::from(2);
+        }
+        let mut backend = RedisBudgetBackend::new(addr, "limes_budget", Duration::from_secs(3));
+        if let Some(password) = password {
+            backend = backend.with_password(password);
+        }
         PrincipalBudgetStore::with_backend(Box::new(backend))
     } else {
         PrincipalBudgetStore::memory()
@@ -388,6 +628,14 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if preset.as_deref() == Some("coding-safe") {
+        let mut aliases = BTreeMap::new();
+        let _ = aliases.insert("bash".to_owned(), "shell::bash".to_owned());
+        let _ = aliases.insert("read_file".to_owned(), "fs::read_file".to_owned());
+        let _ = aliases.insert("write_file".to_owned(), "fs::write_file".to_owned());
+        let _ = aliases.insert("edit_file".to_owned(), "fs::edit_file".to_owned());
+        gateway.set_tool_aliases(aliases);
+    }
     if let (Some(ap), Some(cap)) = (audit_path_flag.as_deref(), audit_max_ram)
         && let Err(err) = gateway.enable_streaming_audit(ap, Some(cap))
     {
@@ -439,6 +687,10 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
         match spawn_web_ui(ui_addr, Arc::clone(&ui_state), false) {
             Ok(bound) => {
                 eprintln!("limes web control plane listening on http://{bound}/");
+                eprintln!(
+                    "limes web control plane access token: {}",
+                    ui_state.access_token()
+                );
                 gateway.set_ui_state(Arc::clone(&ui_state));
                 if hitl_mode.is_none() && hitl_webhook.is_none() {
                     gateway.set_approval_handler(Box::new(WebUiApprover::new(
@@ -475,7 +727,11 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
         };
         gateway.set_approval_handler(Box::new(InteractiveTtyApprover::new(tty, io::stderr())));
     } else if let Some(ref url) = hitl_webhook {
-        match HttpWebhookApprover::parse_url(url) {
+        let Some(ref secret) = hitl_webhook_secret else {
+            eprintln!("limes proxy: --hitl-webhook requires --hitl-webhook-secret");
+            return ExitCode::from(2);
+        };
+        match HttpWebhookApprover::parse_url(url, secret) {
             Ok(approver) => gateway.set_approval_handler(Box::new(approver)),
             Err(err) => {
                 eprintln!("limes proxy: {err}");
@@ -542,6 +798,10 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
         }
     };
     let run_result = if let Some(addr) = listen_http {
+        if auth_jwt_pubkey.is_none() && !listen_addr_is_loopback(&addr) {
+            eprintln!("limes proxy: --listen-http off loopback requires --auth-jwt-pubkey");
+            return ExitCode::from(2);
+        }
         match TcpListener::bind(&addr) {
             Ok(listener) => {
                 let gw_arc = Arc::new(Mutex::new(gateway));
@@ -864,6 +1124,128 @@ fn load_and_verify(path: &str) -> Result<limes_verify::VerificationReport, Strin
     let hir = compile_str_to_hir(&source).map_err(|err| err.to_string())?;
     let program = lower_hir_to_efa(&hir).map_err(|err| err.to_string())?;
     Ok(verify_efa_program(&program, &[]))
+}
+
+fn json_str(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
+fn guard_body(doc: &serde_json::Value) -> &serde_json::Value {
+    doc.pointer("/tool_input")
+        .or_else(|| doc.pointer("/input"))
+        .unwrap_or(doc)
+}
+
+/// Maps a hook payload to a policy tool.
+///
+/// A shell `command` stays `shell::bash`. A path plus file contents is
+/// `fs::write_file`, and a path plus an existing snippet (`old_string` or
+/// `edits`) is `fs::edit_file`.
+fn classify_guard_payload(doc: &serde_json::Value) -> Option<(String, serde_json::Value)> {
+    let body = guard_body(doc);
+    if let Some(command) = json_str(doc, &["command"]).or_else(|| json_str(body, &["command"])) {
+        return Some((
+            "shell::bash".to_owned(),
+            serde_json::json!({"command": command}),
+        ));
+    }
+    if let Some(name) = json_str(doc, &["tool"]).or_else(|| json_str(doc, &["tool_name"])) {
+        let payload = doc
+            .get("arguments")
+            .or_else(|| doc.get("tool_input"))
+            .or_else(|| doc.get("input"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let lowered = name.to_ascii_lowercase();
+        let tool = if lowered.contains("edit") || lowered.contains("strreplace") {
+            "fs::edit_file"
+        } else if lowered.contains("write") {
+            "fs::write_file"
+        } else if lowered == "read" || lowered.contains("read_file") || lowered.contains("readfile")
+        {
+            "fs::read_file"
+        } else {
+            return Some((name, payload));
+        };
+        let path = json_str(&payload, &["path", "file_path", "file"])
+            .or_else(|| json_str(body, &["path", "file_path", "file"]));
+        let mut arguments = payload;
+        if let Some(path) = path
+            && let Some(obj) = arguments.as_object_mut()
+        {
+            obj.insert("path".to_owned(), serde_json::Value::String(path));
+        }
+        return Some((tool.to_owned(), arguments));
+    }
+    let path = json_str(body, &["path", "file_path", "file"])?;
+    let contents = json_str(body, &["contents", "content", "new_string"]);
+    let edit = json_str(body, &["old_string", "old_str"]).is_some()
+        || body
+            .get("edits")
+            .and_then(serde_json::Value::as_array)
+            .is_some();
+    if contents.is_none() && !edit {
+        return None;
+    }
+    let tool = if edit {
+        "fs::edit_file"
+    } else {
+        "fs::write_file"
+    };
+    Some((
+        tool.to_owned(),
+        serde_json::json!({
+            "path": path,
+            "contents": contents.unwrap_or_default(),
+        }),
+    ))
+}
+
+fn normalize_guard_relative_path(tool: &str, payload: &mut serde_json::Value, root: &str) {
+    if !matches!(
+        tool,
+        "fs::read" | "fs::write" | "fs::read_file" | "fs::write_file" | "fs::edit_file"
+    ) {
+        return;
+    }
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    let Some(raw_path) = obj
+        .get("path")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    if raw_path.is_empty()
+        || raw_path.starts_with('/')
+        || raw_path.contains('\\')
+        || raw_path.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return;
+    }
+    let trimmed_root = root.trim_end_matches('/');
+    let resolved = if trimmed_root.is_empty() {
+        format!("/{raw_path}")
+    } else {
+        format!("{trimmed_root}/{raw_path}")
+    };
+    let _ = obj.insert("path".to_owned(), serde_json::Value::String(resolved));
+}
+
+fn listen_addr_is_loopback(addr: &str) -> bool {
+    let host = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        addr.rsplit_once(':').map(|(host, _)| host).unwrap_or(addr)
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {

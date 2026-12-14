@@ -89,10 +89,20 @@ def guard_openai_function_tools(
                 err_out = guard.evaluate_response(
                     _target, {"error": str(exc)}, before.receipt, is_error=True
                 )
+                if not err_out.is_permitted:
+                    if raise_on_deny:
+                        raise LimesPolicyDenied(err_out) from None
+                    return json.dumps(
+                        {
+                            "limes_denied": True,
+                            "verdict": err_out.verdict,
+                            "violation": err_out.violation,
+                        }
+                    )
                 msg = (
-                    err_out.payload.get("error", str(exc))
+                    err_out.payload.get("error", "tool execution failed")
                     if isinstance(err_out.payload, dict)
-                    else str(exc)
+                    else "tool execution failed"
                 )
                 raise RuntimeError(msg) from None
 
@@ -102,6 +112,16 @@ def guard_openai_function_tools(
                 except Exception:
                     decoded = {"text": res}
                 after = guard.evaluate_response(_target, decoded, before.receipt, is_error=False)
+                if not after.is_permitted:
+                    if raise_on_deny:
+                        raise LimesPolicyDenied(after)
+                    return json.dumps(
+                        {
+                            "limes_denied": True,
+                            "verdict": after.verdict,
+                            "violation": after.violation,
+                        }
+                    )
                 if isinstance(decoded, dict) and set(decoded.keys()) == {"text"} and isinstance(
                     after.payload, dict
                 ):
@@ -109,6 +129,16 @@ def guard_openai_function_tools(
                 return json.dumps(after.payload)
 
             after = guard.evaluate_response(_target, res, before.receipt, is_error=False)
+            if not after.is_permitted:
+                if raise_on_deny:
+                    raise LimesPolicyDenied(after)
+                return json.dumps(
+                    {
+                        "limes_denied": True,
+                        "verdict": after.verdict,
+                        "violation": after.violation,
+                    }
+                )
             return after.payload
 
         cloned.on_invoke_tool = _wrapped_invoke

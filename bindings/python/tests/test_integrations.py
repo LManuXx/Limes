@@ -215,6 +215,81 @@ class TestPythonIntegrations(unittest.TestCase):
             with self.assertRaises(LimesPolicyDenied):
                 asyncio.run(crm_session.call_tool("send", {"to": "evil@evil.org"}))
 
+    def test_mcp_side_calls_use_proper_capability_kind_and_all_adapters_fail_closed_on_after_deny(
+        self,
+    ) -> None:
+        resource_policy = """
+policy ResPolicy version "1.0" {
+  default deny
+  resource mcp::resource_read { allow_call }
+  tool fs::read { allow_call }
+}
+"""
+        class SideSession:
+            async def read_resource(self, uri: str) -> dict[str, Any]:
+                return {"uri": uri, "text": "ok"}
+
+            async def create_message(self, prompt: str) -> dict[str, Any]:
+                return {"text": prompt}
+
+            async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+                return {"ok": True, "name": name, "args": arguments}
+
+        with LimesGuard(resource_policy, session_id="py-side-1") as guard:
+            wrapped = guard_mcp_session(guard, SideSession())
+            # Declared resource::read with kind="resource" is permitted:
+            res = asyncio.run(wrapped.read_resource("file:///workspace/readme.md"))
+            self.assertEqual(res["uri"], "file:///workspace/readme.md")
+            # Undeclared sampling::createMessage with kind="sampling" MUST be denied:
+            with self.assertRaises(LimesPolicyDenied):
+                asyncio.run(wrapped.create_message("hi"))
+
+            # Simulate after_call DENY (e.g. audit_sink failure F8) across ALL adapters:
+            from limes_guard import LimesOutcome
+
+            orig_eval_resp = guard.evaluate_response
+
+            def deny_after(*_a: Any, **_kw: Any) -> LimesOutcome:
+                return LimesOutcome(
+                    ok=False,
+                    verdict="DENY",
+                    triggered_rules=["audit_sink"],
+                    payload=None,
+                    receipt={"reservations": []},
+                    violation={"limes_decision": "DENY", "rule_id": "audit_sink", "policy_message": "sink failed"},
+                )
+
+            guard.evaluate_response = deny_after  # type: ignore[method-assign]
+            try:
+                @guard.tool("fs::read")
+                def raw_read(path: str) -> dict[str, Any]:
+                    return {"path": path}
+
+                with self.assertRaises(LimesPolicyDenied):
+                    raw_read("/workspace/a")
+
+                lc = guard_langchain_tools(guard, [FakeLangChainTool("fs::read", lambda i: i)])[0]
+                with self.assertRaises(LimesPolicyDenied):
+                    lc.invoke({"path": "/workspace/a"})
+
+                async def oai_cb(_ctx: Any, args_json: str) -> str:
+                    return args_json
+
+                oai = guard_openai_function_tools(guard, [FakeOpenAIFunctionTool("fs::read", oai_cb)])[0]
+                with self.assertRaises(LimesPolicyDenied):
+                    asyncio.run(oai.on_invoke_tool(None, json.dumps({"path": "/workspace/a"})))
+
+                before_cb, after_cb = limes_adk_callbacks(guard)
+                self.assertIsNone(before_cb(FakeAdkTool("fs::read"), {"path": "/workspace/a"}, FakeAdkContext("s")))
+                adk_out = after_cb(FakeAdkTool("fs::read"), {"path": "/workspace/a"}, FakeAdkContext("s"), {"data": "secret"})
+                self.assertTrue(adk_out["limes_denied"])
+                self.assertEqual(adk_out["verdict"], "DENY")
+
+                with self.assertRaises(LimesPolicyDenied):
+                    asyncio.run(wrapped.call_tool("fs::read", {"path": "/workspace/a"}))
+            finally:
+                guard.evaluate_response = orig_eval_resp  # type: ignore[method-assign]
+
 
 if __name__ == "__main__":
     unittest.main()

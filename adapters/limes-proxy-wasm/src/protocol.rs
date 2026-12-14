@@ -193,8 +193,12 @@ pub fn parse_jsonrpc_call(item: &Value) -> Result<ParsedRpcCall, String> {
             })
         }
         "resources/read" | "resources/subscribe" => {
-            let target =
-                resolve_optional_target(params_obj, &["target", "name", "uri"], "mcp::resource")?;
+            let fallback = if method == "resources/read" {
+                "resource::read"
+            } else {
+                "resource::subscribe"
+            };
+            let target = resolve_optional_target(params_obj, &["target", "name", "uri"], fallback)?;
             Ok(ParsedRpcCall {
                 id,
                 kind: CapabilityKind::Resource,

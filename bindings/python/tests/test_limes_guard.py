@@ -88,8 +88,8 @@ class TestLimesPythonSdk(unittest.TestCase):
                 return {"content": "TOKEN=sk-proj-9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c"}
 
             # Safe command passes
-            res = exec_shell(cmd="cargo test | rg FAILED")
-            self.assertEqual(res["stdout"], "ok: cargo test | rg FAILED")
+            res = exec_shell(cmd="git status | rg FAILED")
+            self.assertEqual(res["stdout"], "ok: git status | rg FAILED")
 
             # Shell network / subshell / path escape attacks denied
             for attack in (

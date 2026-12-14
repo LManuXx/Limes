@@ -31,7 +31,7 @@ policy SlackMcpGuard version "1.0" {
 
   tool slack::post_message {
     allow_call
-    clearance confidentiality = INTERNAL, integrity = UNTRUSTED
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
   }
 
   rule DenyMassBroadcastMentions {
@@ -52,7 +52,7 @@ policy SlackMcpGuard version "1.0" {
 
   rule RequireApprovalForFileUpload {
     require_approval tool slack::upload_file(channel, filename)
-      when matches(filename, ".+")
+      when matches(filename, ".*")
       message "LIMES: Uploading files to Slack requires explicit human approval."
   }
 

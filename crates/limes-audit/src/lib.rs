@@ -12,4 +12,6 @@ pub use chain::{
 };
 pub use jcs::to_jcs_bytes;
 pub use redis::RedisBudgetBackend;
-pub use wal::{BudgetBackend, BudgetSnapshot, PrincipalBudgetStore, WalError};
+pub use wal::{
+    BudgetBackend, BudgetSnapshot, DEFAULT_INFLIGHT_STALE_TTL_MS, PrincipalBudgetStore, WalError,
+};

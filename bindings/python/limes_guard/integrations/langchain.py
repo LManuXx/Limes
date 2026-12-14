@@ -100,14 +100,22 @@ class GuardedLangChainTool:
                 before.receipt,
                 is_error=True,
             )
+            if not err_out.is_permitted:
+                if self._raise_on_deny:
+                    raise LimesPolicyDenied(err_out) from None
+                return {"limes_denied": True, "verdict": err_out.verdict, "violation": err_out.violation}
             msg = (
-                err_out.payload.get("error", str(exc))
+                err_out.payload.get("error", "tool execution failed")
                 if isinstance(err_out.payload, dict)
-                else str(exc)
+                else "tool execution failed"
             )
             raise RuntimeError(msg) from None
 
         after = self._guard.evaluate_response(self._target, raw_res, before.receipt, is_error=False)
+        if not after.is_permitted:
+            if self._raise_on_deny:
+                raise LimesPolicyDenied(after)
+            return {"limes_denied": True, "verdict": after.verdict, "violation": after.violation}
         return after.payload
 
     async def ainvoke(self, tool_input: Any, config: Any = None, **_kwargs: Any) -> Any:
@@ -130,14 +138,22 @@ class GuardedLangChainTool:
                 before.receipt,
                 is_error=True,
             )
+            if not err_out.is_permitted:
+                if self._raise_on_deny:
+                    raise LimesPolicyDenied(err_out) from None
+                return {"limes_denied": True, "verdict": err_out.verdict, "violation": err_out.violation}
             msg = (
-                err_out.payload.get("error", str(exc))
+                err_out.payload.get("error", "tool execution failed")
                 if isinstance(err_out.payload, dict)
-                else str(exc)
+                else "tool execution failed"
             )
             raise RuntimeError(msg) from None
 
         after = self._guard.evaluate_response(self._target, raw_res, before.receipt, is_error=False)
+        if not after.is_permitted:
+            if self._raise_on_deny:
+                raise LimesPolicyDenied(after)
+            return {"limes_denied": True, "verdict": after.verdict, "violation": after.violation}
         return after.payload
 
     def _run(self, *args: Any, **kwargs: Any) -> Any:

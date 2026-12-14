@@ -28,6 +28,10 @@ This directory holds the formal mathematical specifications, architecture decisi
 
 ---
 
+## 5. Engineering handoff
+
+The operational source of truth for the next change is [`../AGENTS.md`](../AGENTS.md), section 7 (14 Dec 2026, including S1–S4 stabilization). It records how the window ring, single-use grants, MCP fail-closed proxy, shell test allowlist, `limes openai`, audit-sink denial, shadow drafts, Redis `WATCH`/`MULTI`/`EXEC` + AUTH, real-repo `limes hooks`, and loop-isolated HTTP sessions are implemented, plus the findings that remain open. Both compiled PDFs (`limes-paper-en.pdf` and `limes-paper-es.pdf`) have been regenerated with Tectonic to reflect the 14 Dec 2026 AgentDojo rerun, empirical release benchmarks, and 158/158 verified test counts.
+
 ## Reproducible Paper Compilation
 
 Both papers compile deterministically with [Tectonic](https://tectonic-typesetting.github.io/) (or `just papers`):

@@ -83,6 +83,9 @@ pub struct ReservationReceiptDto {
     /// Reserved `(slot_id, delta)` pairs to be committed or released in `after_call`.
     #[serde(default)]
     pub reservations: Vec<ReservationSlotDto>,
+    /// Whether the matching response must redact short-secret diagnostics.
+    #[serde(default)]
+    pub tracked_short: bool,
 }
 
 impl ReservationReceiptDto {
@@ -97,7 +100,10 @@ impl ReservationReceiptDto {
                 raw_scaled: delta.as_fixed().raw_scaled(),
             })
             .collect();
-        Self { reservations }
+        Self {
+            reservations,
+            tracked_short: receipt.tracked_short,
+        }
     }
 
     /// Converts this DTO back into a validated [`ReservationReceipt`].
@@ -112,7 +118,10 @@ impl ReservationReceiptDto {
                 .map_err(|err| err.to_string())?;
             reservations.push((BudgetSlotId(slot.slot_id), delta));
         }
-        Ok(ReservationReceipt { reservations })
+        Ok(ReservationReceipt {
+            reservations,
+            tracked_short: self.tracked_short,
+        })
     }
 }
 

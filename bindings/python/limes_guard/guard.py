@@ -245,14 +245,18 @@ class LimesGuard:
                         before.receipt,
                         is_error=True,
                     )
+                    if not err_after.is_permitted:
+                        raise LimesPolicyDenied(err_after) from None
                     sanitized = (
-                        err_after.payload.get("error", str(exc))
+                        err_after.payload.get("error", "tool execution failed")
                         if isinstance(err_after.payload, dict)
-                        else str(exc)
+                        else "tool execution failed"
                     )
                     raise RuntimeError(sanitized) from None
 
                 after = self.evaluate_response(target, raw_result, before.receipt, is_error=False)
+                if not after.is_permitted:
+                    raise LimesPolicyDenied(after)
                 return after.payload
 
             return wrapper  # type: ignore[return-value]

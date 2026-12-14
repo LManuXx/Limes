@@ -136,6 +136,8 @@ impl EfaSessionState {
 pub struct ReservationReceipt {
     /// `(BudgetSlotId, reserved_delta)` pairs reserved for this in-flight call.
     pub reservations: Vec<(BudgetSlotId, BudgetDelta)>,
+    /// The matching response must redact diagnostics because this call hydrated a short secret.
+    pub tracked_short: bool,
 }
 
 /// Complete decision output of `evaluate_before_call`.
@@ -313,6 +315,18 @@ pub fn evaluate_before_call(
             );
         };
         slot_state.evict_expired(envelope.timestamp_ms, budget.window);
+        if matches!(budget.window, WindowSpec::SlidingMs(_)) {
+            let pending = usize::from(slot_state.inflight.as_fixed().raw_scaled() > 0);
+            if slot_state.sliding_entries.len().saturating_add(pending) >= WINDOW_RING_CAPACITY {
+                return deny_outcome(
+                    "SlidingWindowAccountingFull",
+                    false,
+                    None,
+                    "LIMES sliding window cannot track another in-window event without forgetting spend."
+                        .to_owned(),
+                );
+            }
+        }
 
         match two_phase_within_limit(
             slot_state.committed,
@@ -380,6 +394,7 @@ pub fn evaluate_before_call(
         },
         receipt: ReservationReceipt {
             reservations: pending_reservations,
+            tracked_short: false,
         },
         violation,
     }
@@ -413,20 +428,9 @@ pub fn evaluate_after_call(
             slot_state.evict_expired(envelope.timestamp_ms, spec.window);
             if let Ok(new_comm) = slot_state.committed.checked_add(delta) {
                 slot_state.committed = new_comm;
-                if matches!(spec.window, WindowSpec::SlidingMs(_)) {
-                    if slot_state.sliding_entries.len() >= WINDOW_RING_CAPACITY
-                        && let Some((_, oldest)) = slot_state.sliding_entries.pop_front()
-                    {
-                        let adjusted = slot_state
-                            .committed
-                            .as_fixed()
-                            .raw_scaled()
-                            .saturating_sub(oldest.as_fixed().raw_scaled());
-                        slot_state.committed = BudgetDelta::try_new(FixedI64::from_scaled(
-                            core::cmp::max(0, adjusted),
-                        ))
-                        .unwrap_or(BudgetDelta::ZERO);
-                    }
+                if matches!(spec.window, WindowSpec::SlidingMs(_))
+                    && slot_state.sliding_entries.len() < WINDOW_RING_CAPACITY
+                {
                     slot_state
                         .sliding_entries
                         .push_back((envelope.timestamp_ms, delta));
@@ -884,6 +888,7 @@ fn deny_outcome(
         approved_hydration_fields: Vec::new(),
         receipt: ReservationReceipt {
             reservations: Vec::new(),
+            tracked_short: false,
         },
         violation: Some(StructuredViolation {
             limes_decision: Verdict::Deny,

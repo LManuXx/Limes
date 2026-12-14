@@ -483,7 +483,17 @@ fn scrub_strings(
     shorts: &[(String, String)],
 ) {
     match value {
-        Value::String(text) => *text = scrub_one(text, automaton, long_tokens, shorts),
+        Value::String(text) => {
+            let stripped = strip_invisible(text);
+            *text = scrub_one(&stripped, automaton, long_tokens, shorts);
+        }
+        Value::Number(number) => {
+            let rendered = number.to_string();
+            let scrubbed = scrub_one(&rendered, automaton, long_tokens, shorts);
+            if scrubbed != rendered {
+                *value = Value::String(scrubbed);
+            }
+        }
         Value::Array(items) => {
             for item in items {
                 scrub_strings(item, automaton, long_tokens, shorts);
@@ -494,8 +504,14 @@ fn scrub_strings(
                 scrub_strings(child, automaton, long_tokens, shorts);
             }
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        Value::Null | Value::Bool(_) => {}
     }
+}
+
+fn strip_invisible(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !matches!(ch, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'))
+        .collect()
 }
 
 fn scrub_one(
@@ -850,5 +866,27 @@ mod tests {
             payload.get("normal").unwrap().as_str().unwrap(),
             "Customer support ticket regarding order number 1042 and shipping_address_validation"
         );
+    }
+
+    #[test]
+    fn numeric_pan_and_invisible_separators_are_scrubbed() {
+        let mut vault = vault();
+        let pan = "4111111111111111";
+        let mut seeded = json!({"pan": pan});
+        let rule = HirMaskRule {
+            selector: HirMaskSelector::Fields(vec![FieldPath::parse("pan").unwrap()]),
+            vault_level: ConfidentialityLevel::Secret,
+        };
+        vault
+            .mask_payload(&mut seeded, &[rule], IntegrityLevel::Internal)
+            .unwrap();
+        let mut echo = json!({
+            "as_number": 4_111_111_111_111_111_i64,
+            "split": "4111\u{200b}111111111111"
+        });
+        vault.scrub_echoes(&mut echo, false, false);
+        let rendered = echo.to_string();
+        assert!(!rendered.contains("4111111111111111"), "{rendered}");
+        assert!(rendered.contains("$LIMES:"));
     }
 }

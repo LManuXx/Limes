@@ -1,0 +1,47 @@
+# Local control plane. Both processes bind loopback on the host network,
+# which is the only bind the console accepts.
+# Build from the repository root:
+#   docker compose -f deploy/compose.yaml build
+# Point the MCP proxy at your local upstream MCP HTTP server via LIMES_UPSTREAM_HTTP
+# (defaults to the discard port 127.0.0.1:9 for dry-run / UI inspection).
+# Chat completions (`--profile openai`) require LIMES_OPENAI_TOKEN (>= 16 characters;
+# `limes openai` fails closed on startup if unset or shorter than 16 characters).
+
+services:
+  mcp:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    network_mode: host
+    command:
+      - proxy
+      - --preset
+      - coding-safe
+      - --ui
+      - 127.0.0.1:8091
+      - --audit
+      - /audit/audit.jsonl
+      - --listen-http
+      - 127.0.0.1:8080
+      - --upstream-http
+      - ${LIMES_UPSTREAM_HTTP:-http://127.0.0.1:9}
+    volumes:
+      - limes-audit:/audit
+
+  chat:
+    profiles: ["openai"]
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    network_mode: host
+    environment:
+      LIMES_OPENAI_TOKEN: ${LIMES_OPENAI_TOKEN:-}
+    command:
+      - openai
+      - --listen
+      - 127.0.0.1:8088
+      - --preset
+      - coding-safe
+
+volumes:
+  limes-audit:

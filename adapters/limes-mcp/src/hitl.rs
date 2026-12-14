@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::gateway::GatewayError;
 use crate::http::HttpUpstream;
@@ -121,25 +122,38 @@ impl<R: BufRead + Send, W: Write + Send> ApprovalHandler for InteractiveTtyAppro
     }
 }
 
-/// HTTP webhook approver posting [`ApprovalRequest`] as JSON and expecting
-/// `{"approved": true[, "grant_signature_hex": "<128-hex>"]}`.
+/// HTTP webhook approver posting [`ApprovalRequest`] as JSON.
 ///
-/// Enforces a strict socket timeout and fails closed on network, HTTP, or JSON errors.
+/// A response of `{"approved": true}` is ignored unless it also carries
+/// `mac`, the hex HMAC-SHA256 of `envelope_hash_hex` under the shared secret.
+/// Cleartext HTTP is accepted only for a loopback host.
 pub struct HttpWebhookApprover {
     endpoint: HttpUpstream,
     timeout: Duration,
+    secret: String,
 }
 
 impl HttpWebhookApprover {
-    /// Parses an `http://host:port/path` webhook URL.
+    /// Parses an `http://127.0.0.1|localhost|::1[:port][/path]` webhook URL.
     ///
     /// # Errors
-    /// Returns [`GatewayError::Startup`] if the URL is invalid.
-    pub fn parse_url(url: &str) -> Result<Self, GatewayError> {
+    /// Returns [`GatewayError::Startup`] if the URL is not loopback HTTP or the secret is shorter than 16 bytes.
+    pub fn parse_url(url: &str, secret: &str) -> Result<Self, GatewayError> {
+        if secret.len() < 16 {
+            return Err(GatewayError::Startup(
+                "webhook secret must be at least 16 bytes".to_owned(),
+            ));
+        }
         let endpoint = HttpUpstream::parse_url(url)?;
+        if !authority_is_loopback(endpoint.addr()) {
+            return Err(GatewayError::Startup(
+                "approval webhook must use loopback http://".to_owned(),
+            ));
+        }
         Ok(Self {
             endpoint,
             timeout: Duration::from_secs(15),
+            secret: secret.to_owned(),
         })
     }
 
@@ -166,8 +180,9 @@ impl ApprovalHandler for HttpWebhookApprover {
         let _ = stream.set_read_timeout(Some(self.timeout));
         let _ = stream.set_write_timeout(Some(self.timeout));
 
+        let mac = webhook_mac_hex(&self.secret, body.as_bytes());
         let raw_req = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nX-Limes-Mac: {mac}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             self.endpoint.path(),
             self.endpoint.addr(),
             body.len(),
@@ -233,6 +248,13 @@ impl ApprovalHandler for HttpWebhookApprover {
                 .to_owned();
             return ApprovalDecision::Deny { reason };
         }
+        let expected = webhook_mac_hex(&self.secret, request.envelope_hash_hex.as_bytes());
+        let presented = parsed.get("mac").and_then(Value::as_str).unwrap_or("");
+        if !mac_eq(&expected, presented) {
+            return ApprovalDecision::Deny {
+                reason: "webhook approval MAC mismatch".to_owned(),
+            };
+        }
         let external_signature = match parsed.get("grant_signature_hex").and_then(Value::as_str) {
             Some(sig_hex) => match hex::decode(sig_hex) {
                 Ok(bytes) if bytes.len() == 64 => {
@@ -250,4 +272,71 @@ impl ApprovalHandler for HttpWebhookApprover {
         };
         ApprovalDecision::Approve { external_signature }
     }
+}
+
+/// Hex HMAC-SHA256 of `message` under `secret`.
+#[must_use]
+pub fn webhook_mac_hex(secret: &str, message: &[u8]) -> String {
+    hex::encode(hmac_sha256(secret.as_bytes(), message))
+}
+
+fn authority_is_loopback(addr: &str) -> bool {
+    let host = if let Some(rest) = addr.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        addr.rsplit_once(':').map(|(host, _)| host).unwrap_or(addr)
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut block_key = [0_u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        for (idx, byte) in digest.iter().enumerate() {
+            if let Some(slot) = block_key.get_mut(idx) {
+                *slot = *byte;
+            }
+        }
+    } else {
+        for (idx, byte) in key.iter().enumerate() {
+            if let Some(slot) = block_key.get_mut(idx) {
+                *slot = *byte;
+            }
+        }
+    }
+    let mut inner_pad = [0x36_u8; BLOCK];
+    let mut outer_pad = [0x5c_u8; BLOCK];
+    for idx in 0..BLOCK {
+        let key_byte = block_key.get(idx).copied().unwrap_or(0);
+        if let Some(slot) = inner_pad.get_mut(idx) {
+            *slot ^= key_byte;
+        }
+        if let Some(slot) = outer_pad.get_mut(idx) {
+            *slot ^= key_byte;
+        }
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(message);
+    let inner = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner);
+    let digest = outer.finalize();
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn mac_eq(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (a, b) in left.bytes().zip(right.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
 }

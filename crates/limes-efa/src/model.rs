@@ -48,9 +48,20 @@ impl RegisterBankLayout {
     /// Looks up the [`HistoryBitId`] assigned to `target`, if tracked.
     #[must_use]
     pub fn history_bit_for(&self, target: &QualifiedIdent) -> Option<HistoryBitId> {
+        if let Some((_, bit)) = self.history_bits.iter().find(|(ident, _)| ident == target) {
+            return Some(*bit);
+        }
+        // A concrete call may satisfy `called_before(ns::*)`, but that wildcard
+        // bit must not be the bit of a different concrete tool such as `ns::verify_mfa`.
+        let limes_types::TargetName::Exact(_) = target.name else {
+            return None;
+        };
         self.history_bits
             .iter()
-            .find(|(ident, _)| ident.matches_concrete(target) || target.matches_concrete(ident))
+            .find(|(ident, _)| {
+                matches!(ident.name, limes_types::TargetName::Wildcard)
+                    && ident.namespace == target.namespace
+            })
             .map(|(_, bit)| *bit)
     }
 }

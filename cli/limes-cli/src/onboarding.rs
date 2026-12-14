@@ -11,6 +11,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use limes_config::compile_toml_to_limes;
+use limes_efa::lower_hir_to_efa;
+use limes_hir::compile_str_to_hir;
+use limes_verify::verify_efa_program;
 use serde_json::{Value, json};
 
 use crate::presets;
@@ -233,6 +236,9 @@ pub(crate) fn cmd_wrap(args: &[String]) -> ExitCode {
             skipped_count = skipped_count.saturating_add(1);
             continue;
         };
+        if let Some(url) = obj.remove("url") {
+            let _ = obj.insert("_limes_previous_url".to_owned(), url);
+        }
         let orig_args: Vec<String> = obj
             .get("args")
             .and_then(Value::as_array)
@@ -300,7 +306,9 @@ pub(crate) fn cmd_wrap(args: &[String]) -> ExitCode {
     }
 
     let backup_path = format!("{config_path}.bak");
-    if let Err(err) = fs::write(&backup_path, &raw) {
+    if Path::new(&backup_path).exists() {
+        println!("backup '{backup_path}' already exists and was left unchanged");
+    } else if let Err(err) = fs::write(&backup_path, &raw) {
         eprintln!("limes wrap: failed to write backup '{backup_path}': {err}");
         return ExitCode::from(1);
     }
@@ -312,6 +320,156 @@ pub(crate) fn cmd_wrap(args: &[String]) -> ExitCode {
         "wrapped {wrapped_count} MCP server(s) in '{config_path}' ({skipped_count} skipped, backup saved at '{backup_path}')"
     );
     ExitCode::SUCCESS
+}
+
+pub(crate) fn cmd_hooks(args: &[String]) -> ExitCode {
+    let Some(root) = positional_arg(args) else {
+        eprintln!("usage: limes hooks <project-dir> [--preset coding-safe]");
+        return ExitCode::from(2);
+    };
+    let preset_name = flag_value(args, "--preset").unwrap_or_else(|| "coding-safe".to_owned());
+    let Some(preset) = presets::find_preset(&preset_name) else {
+        eprintln!("limes hooks: unknown preset '{preset_name}'");
+        return ExitCode::from(2);
+    };
+    let root = Path::new(&root);
+    let limes_dir = root.join(".limes");
+    if let Err(err) = fs::create_dir_all(&limes_dir) {
+        eprintln!("limes hooks: {err}");
+        return ExitCode::from(1);
+    }
+    let canonical_root = match fs::canonicalize(root) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("limes hooks: failed to canonicalize project directory: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let Some(canonical_root_str) = canonical_root.to_str() else {
+        eprintln!("limes hooks: project directory path must be valid UTF-8");
+        return ExitCode::from(1);
+    };
+    let policy_source = scope_preset_to_root(preset.source, canonical_root_str);
+    if let Err(err) = verify_generated_policy(&policy_source) {
+        eprintln!("limes hooks: generated policy failed verification: {err}");
+        return ExitCode::from(1);
+    }
+    let policy_path = limes_dir.join("project.limes");
+    if let Err(err) = fs::write(&policy_path, &policy_source) {
+        eprintln!("limes hooks: {err}");
+        return ExitCode::from(1);
+    }
+    let script = r#"#!/bin/sh
+set -eu
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+LIMES_CMD="${LIMES_BIN:-}"
+if [ -z "$LIMES_CMD" ]; then
+  if command -v limes >/dev/null 2>&1; then
+    LIMES_CMD="$(command -v limes)"
+  elif [ -x "$HOME/.limes/bin/limes" ]; then
+    LIMES_CMD="$HOME/.limes/bin/limes"
+  elif [ -x "/usr/local/bin/limes" ]; then
+    LIMES_CMD="/usr/local/bin/limes"
+  else
+    echo '{"error":"limes binary not found (install limes or set LIMES_BIN)"}'
+    exit 1
+  fi
+fi
+exec "$LIMES_CMD" guard --policy "$SCRIPT_DIR/project.limes" --root "$PROJECT_ROOT" --stdin
+"#;
+    let script_path = limes_dir.join("check-tool.sh");
+    if let Err(err) = fs::write(&script_path, script) {
+        eprintln!("limes hooks: {err}");
+        return ExitCode::from(1);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)) {
+            eprintln!("limes hooks: {err}");
+            return ExitCode::from(1);
+        }
+    }
+    let cursor_dir = root.join(".cursor");
+    if let Err(err) = fs::create_dir_all(&cursor_dir) {
+        eprintln!("limes hooks: {err}");
+        return ExitCode::from(1);
+    }
+    let hooks_path = cursor_dir.join("hooks.json");
+    if hooks_path.exists() {
+        println!("left existing {} unchanged", hooks_path.display());
+    } else {
+        let hooks = "{\n  \"version\": 1,\n  \"hooks\": {\n    \"beforeShellExecution\": [\n      { \"command\": \".limes/check-tool.sh\", \"failClosed\": true }\n    ],\n    \"preToolUse\": [\n      { \"command\": \".limes/check-tool.sh\", \"matcher\": \"Write|Edit|StrReplace\", \"failClosed\": true }\n    ]\n  }\n}\n";
+        if let Err(err) = fs::write(&hooks_path, hooks) {
+            eprintln!("limes hooks: {err}");
+            return ExitCode::from(1);
+        }
+    }
+    let claude_dir = root.join(".claude");
+    if let Err(err) = fs::create_dir_all(&claude_dir) {
+        eprintln!("limes hooks: {err}");
+        return ExitCode::from(1);
+    }
+    let claude_snippet = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"Bash\",\n        \"hooks\": [{ \"type\": \"command\", \"command\": \".limes/check-tool.sh\" }]\n      },\n      {\n        \"matcher\": \"Write|Edit|MultiEdit\",\n        \"hooks\": [{ \"type\": \"command\", \"command\": \".limes/check-tool.sh\" }]\n      }\n    ]\n  }\n}\n";
+    let claude_path = claude_dir.join("limes-hooks.json");
+    if claude_path.exists() {
+        println!("left existing {} unchanged", claude_path.display());
+    } else if let Err(err) = fs::write(&claude_path, claude_snippet) {
+        eprintln!("limes hooks: {err}");
+        return ExitCode::from(1);
+    }
+    let claude_local_path = claude_dir.join("settings.local.json");
+    if claude_local_path.exists() {
+        println!("left existing {} unchanged", claude_local_path.display());
+    } else if let Err(err) = fs::write(&claude_local_path, claude_snippet) {
+        eprintln!("limes hooks: {err}");
+        return ExitCode::from(1);
+    }
+    println!(
+        "wrote {} (scoped to {}) and {}",
+        policy_path.display(),
+        canonical_root_str,
+        script_path.display()
+    );
+    println!(
+        "native shell calls: limes guard --policy {} --root {} --stdin",
+        policy_path.display(),
+        canonical_root_str
+    );
+    ExitCode::SUCCESS
+}
+
+fn scope_preset_to_root(source: &str, canonical_root: &str) -> String {
+    let escaped = escape_limes_string(canonical_root);
+    let quoted_root = format!("\"{escaped}\"");
+    source
+        .replace("\"/workspace\"", &quoted_root)
+        .replace("escapes /workspace.", &format!("escapes {escaped}."))
+        .replace("outside /workspace.", &format!("outside {escaped}."))
+}
+
+fn escape_limes_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn verify_generated_policy(source: &str) -> Result<(), String> {
+    let hir = compile_str_to_hir(source).map_err(|err| err.to_string())?;
+    let program = lower_hir_to_efa(&hir).map_err(|err| err.to_string())?;
+    let report = verify_efa_program(&program, &[]);
+    if report.is_clean_of_errors() {
+        Ok(())
+    } else {
+        Err(format!("{} verification error(s)", report.findings.len()))
+    }
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {

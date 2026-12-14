@@ -1,0 +1,4 @@
+target
+.git
+benchmarks/agentdojo/.venv
+**/*.pdf

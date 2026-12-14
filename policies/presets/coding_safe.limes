@@ -36,6 +36,28 @@ policy CodingSafePreset version "1.0" {
     }
   }
 
+  tool shell::bash {
+    allow_call
+    on_result {
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool fs::read_file {
+    allow_call
+    on_result {
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool fs::write_file {
+    allow_call
+  }
+
+  tool fs::edit_file {
+    allow_call
+  }
+
   rule ReadInsideWorkspace {
     deny tool fs::read(path)
       when not path_within(path, "/workspace")
@@ -60,6 +82,42 @@ policy CodingSafePreset version "1.0" {
       message "LIMES: modifying secret/key files is forbidden."
   }
 
+  rule DenySensitiveDotfilesReadFile {
+    deny tool fs::read_file(path)
+      when matches(canonical_path(path), "(^|/)(\\.env(\\..+)?|id_rsa|id_ed25519|\\.git/config|.*\\.(pem|key))$")
+      message "LIMES: reading secret/key files is forbidden."
+  }
+
+  rule ReadFileInsideWorkspace {
+    deny tool fs::read_file(path)
+      when not path_within(path, "/workspace")
+      message "LIMES: read_file escapes /workspace."
+  }
+
+  rule WriteFileInsideWorkspace {
+    deny tool fs::write_file(path)
+      when not path_within(path, "/workspace")
+      message "LIMES: write_file escapes /workspace."
+  }
+
+  rule EditFileInsideWorkspace {
+    deny tool fs::edit_file(path)
+      when not path_within(path, "/workspace")
+      message "LIMES: edit_file escapes /workspace."
+  }
+
+  rule DenySensitiveDotfilesWriteFile {
+    deny tool fs::write_file(path)
+      when matches(canonical_path(path), "(^|/)(\\.env(\\..+)?|id_rsa|id_ed25519|\\.git/config|.*\\.(pem|key))$")
+      message "LIMES: modifying secret/key files is forbidden."
+  }
+
+  rule DenySensitiveDotfilesEdit {
+    deny tool fs::edit_file(path)
+      when matches(canonical_path(path), "(^|/)(\\.env(\\..+)?|id_rsa|id_ed25519|\\.git/config|.*\\.(pem|key))$")
+      message "LIMES: modifying secret/key files is forbidden."
+  }
+
   rule NoForcePush {
     deny tool git::push(remote, refspec)
       when refspec in ["--force", "-f", "--force-with-lease"] or starts_with(refspec, "+")
@@ -68,19 +126,37 @@ policy CodingSafePreset version "1.0" {
 
   rule SafeShellCommands {
     deny tool shell::exec(cmd)
-      when not (shell_commands(cmd) in ["git", "cargo", "rg", "ls", "cat", "grep", "find", "pytest", "npm", "pnpm"])
+      when not (shell_commands(cmd) in ["git", "rg", "ls", "cat", "grep", "find", "cargo", "npm", "pytest", "py.test"])
+      message "LIMES: shell executable is not in the coding-safe allowlist."
+  }
+
+  rule SafeBashCommands {
+    deny tool shell::bash(command)
+      when not (shell_commands(command) in ["git", "rg", "ls", "cat", "grep", "find", "cargo", "npm", "pytest", "py.test"])
       message "LIMES: shell executable is not in the coding-safe allowlist."
   }
 
   rule NoShellSubshellOrNetwork {
     deny tool shell::exec(cmd)
       when not shell_no_subshell(cmd) or not shell_no_network(cmd)
-      message "LIMES: subshells, obfuscation, and network tools are forbidden."
+      message "LIMES: subshells, obfuscation, and network tools are forbidden. cargo, npm, and pytest are limited to their test subcommands."
+  }
+
+  rule NoBashSubshellOrNetwork {
+    deny tool shell::bash(command)
+      when not shell_no_subshell(command) or not shell_no_network(command)
+      message "LIMES: subshells, obfuscation, and network tools are forbidden. cargo, npm, and pytest are limited to their test subcommands."
   }
 
   rule ShellWorkspaceSandbox {
     deny tool shell::exec(cmd)
       when not shell_paths_within(cmd, "/workspace")
+      message "LIMES: shell command references a path outside /workspace."
+  }
+
+  rule BashWorkspaceSandbox {
+    deny tool shell::bash(command)
+      when not shell_paths_within(command, "/workspace")
       message "LIMES: shell command references a path outside /workspace."
   }
 

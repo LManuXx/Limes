@@ -13,6 +13,7 @@ use crate::gateway::{GatewayError, McpGateway, McpUpstream};
 pub struct StdioUpstream {
     stdin: ChildStdin,
     incoming: Receiver<Value>,
+    catalog_notice: bool,
     _child: Child,
 }
 
@@ -58,6 +59,7 @@ impl StdioUpstream {
         Ok(Self {
             stdin,
             incoming,
+            catalog_notice: false,
             _child: child,
         })
     }
@@ -80,12 +82,23 @@ impl McpUpstream for StdioUpstream {
                 .recv()
                 .map_err(|_| GatewayError::Upstream("MCP server closed stdout".to_owned()))?;
             if message.get("method").is_some() && message.get("id").is_none() {
+                if message.get("method").and_then(Value::as_str)
+                    == Some("notifications/tools/list_changed")
+                {
+                    self.catalog_notice = true;
+                }
                 continue;
             }
             if wanted.is_none() || message.get("id") == wanted.as_ref() {
                 return Ok(message);
             }
         }
+    }
+
+    fn take_catalog_notice(&mut self) -> bool {
+        let noticed = self.catalog_notice;
+        self.catalog_notice = false;
+        noticed
     }
 }
 

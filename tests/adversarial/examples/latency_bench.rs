@@ -453,7 +453,7 @@ fn bench_coding_shell_ast(
             10_000_u64.saturating_add(u64::try_from(i).unwrap_or(0)),
             &shell_id,
             EnvelopePhase::BeforeCall,
-            json!({"cmd": "cargo test --workspace | rg FAILED"}),
+            json!({"cmd": "git status | rg FAILED"}),
         );
         let res_env = make_envelope(
             session_id,

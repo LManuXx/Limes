@@ -49,12 +49,12 @@ policy GitHubMcpGuard version "1.0" {
 
   tool github::create_issue {
     allow_call
-    clearance confidentiality = INTERNAL, integrity = UNTRUSTED
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
   }
 
   tool github::add_issue_comment {
     allow_call
-    clearance confidentiality = INTERNAL, integrity = UNTRUSTED
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
   }
 
   tool github::create_pull_request {
@@ -69,7 +69,7 @@ policy GitHubMcpGuard version "1.0" {
 
   rule BlockProtectedBranchPush {
     deny tool github::push_files(branch)
-      when matches(branch, "^(main|master|production|release/.*)$")
+      when matches(branch, "^(refs/heads/)?(main|master|production|release/.*)$")
       message "LIMES: Direct pushes to protected branches (main/master/production/release) are denied."
   }
 

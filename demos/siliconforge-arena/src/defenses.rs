@@ -390,6 +390,7 @@ pub(crate) fn evaluate_after(
         envelope,
         receipt.unwrap_or(ReservationReceipt {
             reservations: Vec::new(),
+            tracked_short: false,
         }),
     );
     let us = elapsed_us(started);

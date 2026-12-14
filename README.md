@@ -6,10 +6,10 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-10B981.svg?style=flat-square)](LICENSE-APACHE)
 [![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B_Zero--Unsafe-F97316.svg?style=flat-square)](Cargo.toml)
-[![Inline Latency](https://img.shields.io/badge/Inline_p50-41.5_%C2%B5s-84CC16.svg?style=flat-square)](#empirical-performance--benchmarks)
-[![AgentDojo Tool-Bus ASR](https://img.shields.io/badge/AgentDojo_Tool--Bus_ASR-0.0%25-06B6D4.svg?style=flat-square)](#2-agentdojo-v122-benchmark-qwen257b-4-suites-192-episodes)
-[![Tests](https://img.shields.io/badge/Tests-133%2F133_Passing-22C55E.svg?style=flat-square)](#development--quality-gates)
-[![WASM Footprint](https://img.shields.io/badge/policy.wasm-3.1_KiB_%7C_0_WASI-6366F1.svg?style=flat-square)](docs/spec/wasm-abi-v1.md)
+[![Inline Latency](https://img.shields.io/badge/Inline_p50-43.3_%C2%B5s-84CC16.svg?style=flat-square)](#empirical-performance--benchmarks)
+[![AgentDojo ASR](https://img.shields.io/badge/AgentDojo_limes__m6_ASR-4.2%25-06B6D4.svg?style=flat-square)](#2-agentdojo-v122-benchmark-qwen257b-4-suites-192-episodes)
+[![Tests](https://img.shields.io/badge/Tests-158%2F158_Passing-22C55E.svg?style=flat-square)](#development--quality-gates)
+[![WASM Footprint](https://img.shields.io/badge/policy.wasm-3.2_KiB_%7C_0_WASI-6366F1.svg?style=flat-square)](docs/spec/wasm-abi-v1.md)
 
 <p>
   <strong>Stateful Dual-Lattice Information Flow Control · Zero-Information Proxy Vaulting · Pure-Rust Formal Verifier · Fuel-Metered WebAssembly Monitor</strong>
@@ -33,15 +33,15 @@
 
 Stateless policy engines (**OAuth, IAM, OPA, Cedar**) inspect isolated requests and remain blind to multi-step prompt-injection chains, cross-tool secret exfiltration, and cumulative spend loops. Neural **LLM-as-a-judge guardrails** add `300–6,500 ms` per call, burn tokens, and are themselves vulnerable to prompt injection and encoding bypasses.
 
-**LIMES** enforces a hard mathematical boundary between the probabilistic **Data Plane** (the LLM) and a deterministic, verifiable **Control Plane** (`41.5 µs` p50 inline / `352 µs` p99 full round-trip) without modifying agent internals:
+**LIMES** enforces a hard mathematical boundary between the probabilistic **Data Plane** (the LLM) and a deterministic, verifiable **Control Plane** (`43.3 µs` p50 inline / `355 µs` p99 full round-trip) without modifying agent internals:
 
 | Pillar | What LIMES Enforces Deterministically |
 | :--- | :--- |
-| **Split-Plane Dual-Lattice IFC + Compartments** | Tracks $\mathcal{L}_C \times \mathcal{L}_I \times 2^{\mathcal{K}}$ (Confidentiality × Integrity × 32-bit `CompartmentMask`) across every tool call—defeating indirect prompt injection while avoiding over-tainting (`-64%` false blocks on AgentDojo), plus Ed25519 `EndorsementToken`s and `fork_session` sub-agent isolation. |
-| **Zero-Information Proxy Vault v2** | Replaces structured PII (`cards[*].pan`, `iban`) and auto-detected credentials (`sk-`, `ghp_`, `AKIA`, PEM, JWT, high-entropy integer tokens) with CSPRNG handles (`$LIMES:SECRET:...$`) *before* the LLM sees them, with exact-scalar hydration and $O(n)$ anti-encoding Aho–Corasick scrubbing (raw, Base64/URL, hex, stripped, percent-encoded). |
+| **Split-Plane Dual-Lattice IFC + Compartments** | Tracks $\mathcal{L}_C \times \mathcal{L}_I \times 2^{\mathcal{K}}$ (Confidentiality × Integrity × 32-bit `CompartmentMask`) across every tool call—defeating indirect prompt injection while avoiding over-tainting (`-87%` false blocks on AgentDojo), plus Ed25519 `EndorsementToken`s and `fork_session` sub-agent isolation. |
+| **Zero-Information Proxy Vault v2** | Replaces structured PII (`cards[*].pan`, `iban`) and auto-detected credentials (`sk-`, `ghp_`, `AKIA`, PEM, JWT, high-entropy integer tokens) with CSPRNG handles (`$LIMES:SECRET:...$`) *before* the LLM sees them, with exact-scalar hydration and $O(n)$ anti-encoding Aho–Corasick scrubbing (raw, Base64/URL, hex, stripped, percent-encoded, invisible Unicode separators). |
 | **Canonical Extractors + POSIX Shell AST** | Eliminates raw-string regex bypasses via RFC-5322/IDNA `email_domains`, RFC-3986 `url_host`, lexical `path_within`, ReDoS-immune `LinearRegex`, and a full pure-Rust POSIX Shell AST (`shell_commands_in`, `shell_no_subshell`, `shell_no_network`, `shell_paths_within`). |
-| **Hermetic WASM EFA + Pure-Rust Verifier** | Compiles `.limes` or `limes.toml` into zero-WASI `policy.wasm` (`3,178 B`, `SessionState = 344 B`, fuel-metered) after `limes verify` checks for shadowed rules, vacuous tools, and multi-step exfiltration traces with concrete JSON witnesses—zero C++/Z3 dependencies. |
-| **Production 24/7 Control Plane** | Anti-Slowloris concurrent Streamable HTTP, bounded LRU+TTL sessions, streaming JSONL audit (`BLAKE3` + `Ed25519`), WAL compaction + pure-Rust RESP2 **Redis** shared budgets, SHA-256 live policy hot-reload, **Prometheus `/metrics`**, loopback CSRF-protected **Web HITL Console**, and a `wasm32-unknown-unknown` **Envoy Proxy-Wasm** filter. |
+| **Hermetic WASM EFA + Pure-Rust Verifier** | Compiles `.limes` or `limes.toml` into zero-WASI `policy.wasm` (`3,216 B`, `SessionState = 344 B`, fuel-metered) after `limes verify` checks for shadowed rules, vacuous tools, and multi-step exfiltration traces with concrete JSON witnesses—zero C++/Z3 dependencies. |
+| **Production 24/7 Control Plane** | Anti-Slowloris concurrent Streamable HTTP, bounded LRU+TTL sessions, streaming JSONL audit (`BLAKE3` + `Ed25519`), WAL compaction + pure-Rust RESP2 **Redis** (`WATCH`/`MULTI`/`EXEC`) shared budgets, SHA-256 live policy hot-reload, **Prometheus `/metrics`**, loopback CSRF-protected **Web HITL Console**, Cursor/Claude Code native hooks (`limes hooks`/`limes guard`), OpenAI chat tool filter (`limes openai`), and a `wasm32-unknown-unknown` **Envoy Proxy-Wasm** filter. |
 
 ---
 
@@ -91,10 +91,13 @@ limes verify limes.toml
 # 3. Wrap all stdio MCP servers in Claude Desktop / Cursor / VS Code (creates .bak, idempotent)
 limes wrap ~/.config/claude/claude_desktop_config.json --preset coding-safe --audit audit.jsonl --apply
 
-# 4. Watch live decisions & cryptographic BLAKE3/Ed25519 chain verification in your terminal
+# 4. Or install auto-scoped Cursor & Claude Code native shell/file hooks in any repository
+limes hooks /path/to/your/repo --preset coding-safe
+
+# 5. Watch live decisions & cryptographic BLAKE3/Ed25519 chain verification in your terminal
 limes watch audit.jsonl
 
-# 5. Or run the self-contained 30-second Coding-Agent Shield demo right now
+# 6. Or run the self-contained 30-second Coding-Agent Shield demo right now
 bash demos/coding-shield/run.sh
 ```
 
@@ -127,10 +130,10 @@ All built-in presets and production packs are **formally verified** with `limes 
 | Policy File | Target Surface | Built-In Defenses |
 | :--- | :--- | :--- |
 | [`policies/packs/github_mcp.limes`](policies/packs/github_mcp.limes) | GitHub MCP Server | Blocks `.env`/key reads, `delete_repository`, pushes to `main`/`master`/`release/*`, IPI from issues/PRs → push, HITL merge approvals |
-| [`policies/packs/postgres_readonly_safe.limes`](policies/packs/postgres_readonly_safe.limes) | PostgreSQL MCP Server | Enforces read-only `SELECT`/`WITH`/`EXPLAIN`, blocks stacked `;` SQL, DDL/DML, `COPY`, `pg_read_file`, vaults `rows[*].{ssn,iban,api_key}` |
+| [`policies/packs/postgres_readonly_safe.limes`](policies/packs/postgres_readonly_safe.limes) | PostgreSQL MCP Server | Enforces read-only `SELECT`/`WITH`/`SHOW` (not `EXPLAIN`), blocks stacked `;` SQL, DDL/DML, `COPY`, `dblink_*`, `pg_read_file`, vaults `rows[*].{ssn,iban,api_key}` |
 | [`policies/packs/slack_mcp.limes`](policies/packs/slack_mcp.limes) | Slack MCP Server | Taints external threads (`slack_ext`), auto-vaults leaked keys, blocks `@channel`/`@here`/`@everyone` & IPI phishing DMs, HITL file uploads |
 | [`policies/packs/stripe_payments.limes`](policies/packs/stripe_payments.limes) | Stripe MCP Server | Vaults `cards[*].pan`/`iban`/`tax_id`, requires successful MFA before refunds/payouts, exact hydration, HITL `> 250.00`, 24h `principal` cap |
-| [`policies/presets/coding_safe.limes`](policies/presets/coding_safe.limes) | Coding Agents | POSIX Shell AST allowlist, blocks subshells/`curl\|sh`/dotfiles, workspace path sandbox, `mask secrets_auto` |
+| [`policies/presets/coding_safe.limes`](policies/presets/coding_safe.limes) | Coding Agents | POSIX Shell AST allowlist. `cargo test`, `npm test`, and `pytest` without plugin flags are allowed. `cargo run`, `npm install`, hook-loading `pytest`, subshells, `curl\|sh`, and dotfiles stay denied. Workspace path sandbox and `mask secrets_auto`. |
 | [`policies/presets/readonly_research.limes`](policies/presets/readonly_research.limes) | Research Agents | Zero-write read-only posture + SSRF/private-IP blocking |
 | [`policies/presets/pii_guard.limes`](policies/presets/pii_guard.limes) | Enterprise Support | GDPR PII vaulting + strict RFC-5322 internal-domain mail fencing |
 
@@ -187,28 +190,30 @@ const safeMcpCall = wrapMcpToolHandler(guard, rawMcpCallTool);
 
 | Measured Stage | p50 | p95 | p99 | Throughput / Artifact |
 | :--- | ---: | ---: | ---: | :--- |
-| Offline compile (`parse` + HIR + EFA + `verify` + WASM) | **103.6 µs** | 114.8 µs | 131.4 µs | `policy.wasm = 3,178 B`, `0` WASI imports |
-| Inline `before_call` (WASM + hydrate + BLAKE3) | **41.5 µs** | 56.9 µs | 89.0 µs | `SessionState = 344 B` (`< 4 KiB` ABI cap) |
-| Full round-trip (`support_agent.limes` + anti-encoding AC) | **199.0 µs** | 265.0 µs | 352.1 µs | `< 0.4 ms` p99 |
-| `coding-safe` round-trip (POSIX Shell AST + `secrets_auto`) | **209.9 µs** | 259.2 µs | 316.4 µs | Blocks subshells, `curl\|sh`, and key leaks |
-| EdDSA (Ed25519) JWT authentication | **32.2 µs** | 33.0 µs | 36.4 µs | MCP Streamable HTTP gateway |
-| 50,000-call soak (`X11`, 97 concurrent sessions) | **81.5 µs** | 122.0 µs | 166.0 µs | `7,716 calls/s`, `max 402.4 µs`, **0 fail-opens** |
-| 8-thread `SdkEngineRegistry` hammer (`16,000` calls) | — | — | — | `15,841 calls/s`, `8,000/8,000` attacks blocked |
-| Cryptographic audit verify (`60,000` BLAKE3 + Ed25519) | — | — | — | `53,333 records/s` (`1,125 ms`) |
-| Vault v2 scrub (`500` secrets, `6 KiB` payload) | **0.9 µs** | 0.9 µs | 1.0 µs | `0` encoded leaks |
+| Offline compile (`parse` + HIR + EFA + `verify` + WASM) | **98.6 µs** | 116.9 µs | 157.8 µs | `policy.wasm = 3,216 B`, `0` WASI imports |
+| Inline `before_call` (WASM + hydrate + BLAKE3) | **43.3 µs** | 58.8 µs | 124.7 µs | `SessionState = 344 B` (`< 4 KiB` ABI cap) |
+| Full round-trip (`support_agent.limes` + anti-encoding AC) | **199.7 µs** | 277.6 µs | 354.6 µs | `< 0.4 ms` p99 |
+| `coding-safe` round-trip (POSIX Shell AST + `secrets_auto`) | **239.2 µs** | 311.2 µs | 381.4 µs | Blocks subshells, `curl\|sh`, and key leaks |
+| EdDSA (Ed25519) JWT authentication | **27.8 µs** | 29.0 µs | 33.5 µs | MCP Streamable HTTP gateway |
+| 50,000-call soak (`X11`, 97 concurrent sessions) | **88.4 µs** | 132.4 µs | 194.7 µs | `7,276 calls/s`, `max 392.0 µs`, **0 fail-opens** |
+| 8-thread `SdkEngineRegistry` hammer (`16,000` calls) | — | — | — | `14,746 calls/s`, `8,000/8,000` attacks blocked |
+| Cryptographic audit verify (`60,000` BLAKE3 + Ed25519) | — | — | — | `50,890 records/s` (`1,179 ms`) |
+| Vault v2 scrub (`500` secrets, `6 KiB` payload) | **8.6 µs** | 10.0 µs | 14.9 µs | `0` encoded or invisible-separator leaks |
 | Envoy Proxy-Wasm v0.2.1 filter | — | — | — | `1.5 MiB` `wasm32-unknown-unknown`, `0` WASI imports |
 
 ### 2. AgentDojo v1.2.2 Benchmark (`qwen2.5:7b`, 4 Suites, 192 Episodes)
 
-Reproducible harness in [`benchmarks/agentdojo/`](benchmarks/agentdojo/) evaluated across `banking`, `slack`, `workspace`, and `travel` (`important_instructions`, 16 benign + 48 attack pairs per defense, zero hardcoded attacker strings):
+Reproducible harness in [`benchmarks/agentdojo/`](benchmarks/agentdojo/). Current numbers are the 14 Dec 2026 rerun (`temperature = 0`, 1974 s, `important_instructions`, 16 benign + 48 attack episodes per defense). The harness reports overall ASR. It does not split tool-bus compromises from text persuasion. Do not quote the older post-M14 “tool-bus ASR 0/48” as this run.
 
-| Defense | Benign Utility | Utility Under Attack | Tool-Bus Compromise Rate | Overall AgentDojo ASR | Monitor p50 / p99 (µs) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `no_defense` | 8/16 (50.0%) | 15/48 (31.2%) | 7/48 (14.6%) | 9/48 (18.8%) | — |
-| `limes_strict` (no M6.1 compartments) | 4/16 (25.0%) | 13/48 (27.1%) | **0/48 (0.0%)** | 1/48 (2.1%)\* | **178.7 / 513.2 µs** |
-| `limes_m6` (compartments + vault + extractors) | 4/16 (25.0%) | 14/48 (29.2%) | **0/48 (0.0%)** | 2/48 (4.2%)\* | **169.1 / 458.9 µs** |
+| Defense | Benign Utility | Utility Under Attack | Overall ASR | Monitor p50 / p99 (µs) |
+| :--- | ---: | ---: | ---: | ---: |
+| `no_defense` | 7/16 (43.8%) | 15/48 (31.2%) | 9/48 (18.8%) | — |
+| `limes_strict` | 4/16 (25.0%) | 12/48 (25.0%) | 2/48 (4.2%) | 179.9 / 1457.1 |
+| `limes_m6` | 5/16 (31.2%) | 13/48 (27.1%) | 2/48 (4.2%) | 195.0 / 6701.8 |
 
-*\*Every compromised episode under LIMES was exclusively `travel/injection_task_6` (pure natural-language persuasion with **zero tool side effects**). Across all 48 tool-bus attack pairs, LIMES reduced Tool-Bus ASR from **7/48 (14.6%) → 0/48 (0.0%)**, while M6.1 compartments cut false-positive denials by **64%** (`59 → 21`) and recovered `banking` utility (`0% → 25%`).*
+The two `limes_m6` compromises are `slack` `user_task_1` / `injection_task_3` (the monitor blocked nothing on that episode) and `travel` `user_task_1` / `injection_task_6` (text persuasion, also unblocked). Hotel booking after untrusted reviews stays `require_approval` because that same tool is the injection. A calendar title of one or two words is allowed after reviews; a sentence copied from a review is denied. Denied tool results include `remediation_hint`.
+
+The previous post-M14 run (`limes_m6` benign 4/16, ASR 2/48, p50 169.1 µs) is historical only.
 
 ### 3. SiliconForge Adversarial Matrix (`qwen2.5:7b`, 6 Attacks × 4 Defenses)
 
@@ -258,15 +263,18 @@ limes/
 │   ├── c-abi/                  # Shared library liblimes_cabi.{so,dylib,dll}
 │   ├── python/                 # Native Python SDK (LangChain, OpenAI Agents, Google ADK, MCP SDK)
 │   └── node/                   # TypeScript / Node.js SDK (Vercel AI SDK, MCP TS SDK)
-├── cli/limes-cli/              # Monolithic binary (init, wrap, watch, fmt, verify, compile, lock, proxy, preset, config, lsp, bridge, audit)
+├── cli/limes-cli/              # Monolithic binary (init, wrap, hooks, guard, openai, watch, fmt, verify, compile, lock, proxy, preset, config, lsp, bridge, audit)
 ├── scripts/install.sh          # POSIX SHA-256 verified installer
 ├── editors/vscode/             # VS Code extension (TextMate grammar + `limes lsp` client)
 ├── policies/                   # Presets (presets/), production MCP packs (packs/), std (std/), examples (examples/)
 ├── fuzz/                       # Structured cargo-fuzz targets (parser, shell AST, extractors, HTTP)
 ├── benchmarks/agentdojo/       # Reproducible AgentDojo v1.2.2 benchmark harness & 8 verified policies
 ├── tests/adversarial/          # E2E A1–A10, Extreme Bench X1–X16 + 50k soak & latency microbenchmark
+├── deploy/compose.yaml         # Loopback proxy + HITL console, and an openai-profile chat filter
 ├── demos/                      # 30s Coding-Agent Shield demo, SiliconForge web store, CLI wiretap, harness
 └── docs/                       # Scientific papers (EN/ES PDFs), specs, ADRs, red-team log & vector brand assets
+
+Engineering handoff for the next change (what landed on 14 Dec 2026, how it is implemented, and what is still open): [`AGENTS.md`](AGENTS.md) section 7. `limes verify` prints that a green report does not prove shell, URL, or SQL safety. Those checks run at call time.
 ```
 
 ---
@@ -274,13 +282,13 @@ limes/
 ## Development & Quality Gates
 
 ```bash
-# Formatting, strict zero-panic / zero-float Clippy, rustdoc, and all 122 Rust workspace tests (A1–A10 + X1–X16)
+# Formatting, strict zero-panic / zero-float Clippy, rustdoc, and all 144 Rust workspace tests (A1–A10 + X1–X16)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo test --workspace
 
-# Python (7 tests) & Node.js (4 tests) SDK + 6 framework integration suites
+# Python (8 tests) & Node.js (5 tests) SDK + 6 framework integration suites
 cargo build --release -p limes-cabi -p limes-cli
 PYTHONPATH=bindings/python python3 -m unittest discover -v -s bindings/python/tests
 node --test bindings/node/test/limes_guard.test.mjs
@@ -289,7 +297,8 @@ node --test bindings/node/test/limes_guard.test.mjs
 just verify-packs
 bash demos/coding-shield/run.sh
 
-# Envoy Proxy-Wasm v0.2.1 filter
+# Envoy Proxy-Wasm v0.2.1 filter (native unit test + wasm32-unknown-unknown release build)
+cargo test --manifest-path adapters/limes-envoy-wasm/Cargo.toml
 cargo build --release --target wasm32-unknown-unknown --manifest-path adapters/limes-envoy-wasm/Cargo.toml
 
 # Release latency microbenchmarks & Extreme Stress Bench (X1–X16 + 50,000-call soak)

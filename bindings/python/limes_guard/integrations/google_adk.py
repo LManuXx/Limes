@@ -108,6 +108,18 @@ class LimesAdkPlugin:
             is_error=is_err,
             session_id=sid,
         )
+        if not after.is_permitted:
+            msg = (
+                after.violation.get("policy_message")
+                if isinstance(after.violation, dict)
+                else after.error or "denied by LIMES policy"
+            )
+            return {
+                "limes_denied": True,
+                "verdict": after.verdict,
+                "error": f"LIMES {after.verdict}: {msg}",
+                "violation": after.violation,
+            }
         return after.payload
 
 

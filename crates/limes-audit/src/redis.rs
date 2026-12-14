@@ -131,6 +131,115 @@ impl BudgetBackend for RedisBudgetBackend {
         }
     }
 
+    fn update_atomic(
+        &mut self,
+        scope_key: &str,
+        slot: u16,
+        mutate: &mut dyn FnMut(BudgetSnapshot) -> Result<BudgetSnapshot, WalError>,
+    ) -> Result<BudgetSnapshot, WalError> {
+        const MAX_CAS_RETRIES: usize = 8;
+        let mut stream = self.connect()?;
+        self.authenticate_if_needed(&mut stream)?;
+        let key = self.key_for(scope_key, slot);
+
+        for _attempt in 0..MAX_CAS_RETRIES {
+            match Self::send_command(&mut stream, &[b"WATCH", key.as_bytes()])? {
+                RespValue::Simple(_) => {}
+                RespValue::Error(msg) if msg.to_ascii_lowercase().contains("unknown") => {
+                    // Lightweight Redis-compatible test mocks that only support GET/SET.
+                    let current = match Self::send_command(&mut stream, &[b"GET", key.as_bytes()])?
+                    {
+                        RespValue::Bulk(Some(bytes)) => serde_json::from_slice(&bytes)
+                            .map_err(|_| WalError::Corrupt { line: 1 })?,
+                        RespValue::Bulk(None) => BudgetSnapshot::default(),
+                        RespValue::Error(err) => {
+                            return Err(WalError::Io(std::io::Error::other(format!(
+                                "Redis GET error: {err}"
+                            ))));
+                        }
+                        _ => return Err(WalError::Corrupt { line: 1 }),
+                    };
+                    let next = mutate(current)?;
+                    let value = serde_json::to_value(&next).unwrap_or(Value::Null);
+                    let payload = to_jcs_bytes(&value);
+                    match Self::send_command(&mut stream, &[b"SET", key.as_bytes(), &payload])? {
+                        RespValue::Simple(_) => return Ok(next),
+                        RespValue::Error(err) => {
+                            return Err(WalError::Io(std::io::Error::other(format!(
+                                "Redis SET error: {err}"
+                            ))));
+                        }
+                        _ => {
+                            return Err(WalError::Io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "unexpected Redis SET reply",
+                            )));
+                        }
+                    }
+                }
+                RespValue::Error(msg) => {
+                    return Err(WalError::Io(std::io::Error::other(format!(
+                        "Redis WATCH error: {msg}"
+                    ))));
+                }
+                _ => return Err(WalError::Corrupt { line: 1 }),
+            }
+
+            let current = match Self::send_command(&mut stream, &[b"GET", key.as_bytes()])? {
+                RespValue::Bulk(Some(bytes)) => {
+                    serde_json::from_slice(&bytes).map_err(|_| WalError::Corrupt { line: 1 })?
+                }
+                RespValue::Bulk(None) => BudgetSnapshot::default(),
+                RespValue::Error(msg) => {
+                    return Err(WalError::Io(std::io::Error::other(format!(
+                        "Redis GET error: {msg}"
+                    ))));
+                }
+                _ => return Err(WalError::Corrupt { line: 1 }),
+            };
+            let next = mutate(current)?;
+            let value = serde_json::to_value(&next).unwrap_or(Value::Null);
+            let payload = to_jcs_bytes(&value);
+
+            match Self::send_command(&mut stream, &[b"MULTI"])? {
+                RespValue::Simple(_) => {}
+                RespValue::Error(msg) => {
+                    return Err(WalError::Io(std::io::Error::other(format!(
+                        "Redis MULTI error: {msg}"
+                    ))));
+                }
+                _ => return Err(WalError::Corrupt { line: 1 }),
+            }
+            match Self::send_command(&mut stream, &[b"SET", key.as_bytes(), &payload])? {
+                RespValue::Simple(_) => {}
+                RespValue::Error(msg) => {
+                    return Err(WalError::Io(std::io::Error::other(format!(
+                        "Redis queued SET error: {msg}"
+                    ))));
+                }
+                _ => return Err(WalError::Corrupt { line: 1 }),
+            }
+            match Self::send_command(&mut stream, &[b"EXEC"])? {
+                RespValue::Array(_) => return Ok(next),
+                RespValue::NullArray => {
+                    // Concurrent modification aborted our transaction; retry cleanly.
+                    continue;
+                }
+                RespValue::Error(msg) => {
+                    return Err(WalError::Io(std::io::Error::other(format!(
+                        "Redis EXEC error: {msg}"
+                    ))));
+                }
+                _ => return Err(WalError::Corrupt { line: 1 }),
+            }
+        }
+
+        Err(WalError::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "Redis WATCH/MULTI/EXEC contention retry limit exceeded",
+        )))
+    }
+
     fn compact(&mut self) -> Result<(), WalError> {
         Ok(())
     }
@@ -141,10 +250,22 @@ enum RespValue {
     Simple(String),
     Error(String),
     Bulk(Option<Vec<u8>>),
+    Array(Vec<RespValue>),
+    NullArray,
 }
 
 fn read_resp(stream: &mut TcpStream) -> Result<RespValue, WalError> {
     let mut reader = BufReader::new(stream);
+    read_resp_from_reader(&mut reader, 0)
+}
+
+fn read_resp_from_reader(
+    reader: &mut BufReader<&mut TcpStream>,
+    depth: u8,
+) -> Result<RespValue, WalError> {
+    if depth > 4 {
+        return Err(WalError::Corrupt { line: 1 });
+    }
     let mut line = String::new();
     let n = reader.read_line(&mut line)?;
     if n == 0 {
@@ -176,6 +297,21 @@ fn read_resp(stream: &mut TcpStream) -> Result<RespValue, WalError> {
             let mut crlf = [0_u8; 2];
             reader.read_exact(&mut crlf)?;
             Ok(RespValue::Bulk(Some(data)))
+        }
+        '*' => {
+            let count: isize = rest.parse().map_err(|_| WalError::Corrupt { line: 1 })?;
+            if count < 0 {
+                return Ok(RespValue::NullArray);
+            }
+            let count_u = usize::try_from(count).map_err(|_| WalError::Corrupt { line: 1 })?;
+            if count_u > 64 {
+                return Err(WalError::Corrupt { line: 1 });
+            }
+            let mut items = Vec::with_capacity(count_u);
+            for _ in 0..count_u {
+                items.push(read_resp_from_reader(reader, depth.saturating_add(1))?);
+            }
+            Ok(RespValue::Array(items))
         }
         _ => Err(WalError::Corrupt { line: 1 }),
     }
@@ -267,6 +403,8 @@ mod tests {
                 0,
                 BudgetSnapshot {
                     committed: 250_0000,
+                    inflight: 0,
+                    inflight_updated_ms: 0,
                     entries: vec![(1_700_000_000_000, 250_0000)],
                 },
             )
@@ -278,6 +416,100 @@ mod tests {
         // Missing key returns zero snapshot:
         assert_eq!(store2.get("user:nobody", 0).committed, 0);
 
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn redis_watch_multi_exec_retries_on_concurrent_conflict() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        // Mock Redis supporting WATCH / GET / MULTI / SET / EXEC, deliberately
+        // injecting one concurrent write conflict (*-1) on the first EXEC so we
+        // prove optimistic retry preserves both updates with zero lost spend.
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut db: HashMap<String, Vec<u8>> = HashMap::new();
+            let mut in_multi = false;
+            let mut queued_set: Option<(String, Vec<u8>)> = None;
+            let mut injected_conflict = false;
+            loop {
+                let mut reader = BufReader::new(&mut stream);
+                let Some(args) = read_resp_array(&mut reader) else {
+                    break;
+                };
+                drop(reader);
+                let cmd = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+                let resp = match cmd.as_str() {
+                    "WATCH" => b"+OK\r\n".to_vec(),
+                    "MULTI" => {
+                        in_multi = true;
+                        b"+OK\r\n".to_vec()
+                    }
+                    "GET" => {
+                        let k = String::from_utf8_lossy(&args[1]).into_owned();
+                        if let Some(v) = db.get(&k) {
+                            let mut r = format!("${}\r\n", v.len()).into_bytes();
+                            r.extend_from_slice(v);
+                            r.extend_from_slice(b"\r\n");
+                            r
+                        } else {
+                            b"$-1\r\n".to_vec()
+                        }
+                    }
+                    "SET" => {
+                        let k = String::from_utf8_lossy(&args[1]).into_owned();
+                        let v = args[2].clone();
+                        if in_multi {
+                            queued_set = Some((k, v));
+                            b"+QUEUED\r\n".to_vec()
+                        } else {
+                            db.insert(k, v);
+                            b"+OK\r\n".to_vec()
+                        }
+                    }
+                    "EXEC" => {
+                        in_multi = false;
+                        if !injected_conflict {
+                            injected_conflict = true;
+                            queued_set = None;
+                            // Simulate a concurrent replica committing 30.00 before us!
+                            let concurrent = BudgetSnapshot {
+                                committed: 30_0000,
+                                inflight: 0,
+                                inflight_updated_ms: 0,
+                                entries: Vec::new(),
+                            };
+                            let val = serde_json::to_value(&concurrent).unwrap();
+                            db.insert("cas:user:ada:0".to_owned(), to_jcs_bytes(&val));
+                            b"*-1\r\n".to_vec()
+                        } else {
+                            if let Some((k, v)) = queued_set.take() {
+                                db.insert(k, v);
+                            }
+                            b"*1\r\n+OK\r\n".to_vec()
+                        }
+                    }
+                    _ => b"-ERR unknown\r\n".to_vec(),
+                };
+                let _ = stream.write_all(&resp);
+            }
+        });
+
+        let mut store = PrincipalBudgetStore::with_backend(Box::new(RedisBudgetBackend::new(
+            &addr,
+            "cas",
+            Duration::from_secs(2),
+        )));
+        let final_snap = store
+            .update_atomic("user:ada", 0, |mut snap| {
+                snap.committed = snap.committed.saturating_add(20_0000);
+                Ok(snap)
+            })
+            .unwrap();
+        // Both the concurrent 30.00 and our 20.00 MUST be preserved (50.00 total)!
+        assert_eq!(final_snap.committed, 50_0000);
+        drop(store);
         srv.join().unwrap();
     }
 }

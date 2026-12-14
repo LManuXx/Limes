@@ -76,6 +76,11 @@ pub trait McpUpstream {
     /// # Errors
     /// Returns [`GatewayError::Upstream`] when the server cannot answer.
     fn exchange(&mut self, request: &Value) -> Result<Value, GatewayError>;
+
+    /// Consumes a `notifications/tools/list_changed` observed while reading the upstream.
+    fn take_catalog_notice(&mut self) -> bool {
+        false
+    }
 }
 
 /// MCP firewall in front of [`LimesEngine`].
@@ -93,6 +98,10 @@ pub struct McpGateway {
     sequence: u64,
     clock_ms: u64,
     pinned: BTreeMap<String, String>,
+    /// `Mcp-Session-Id` values already bound to a JWT principal.
+    session_principals: BTreeMap<String, String>,
+    /// Rewrites inbound tool names before policy evaluation. The upstream still sees the original name.
+    tool_aliases: BTreeMap<String, String>,
     catalog_dirty: bool,
     drifted: bool,
     observed: Vec<Observation>,
@@ -129,6 +138,8 @@ impl McpGateway {
             sequence: 1,
             clock_ms: unix_now_ms(),
             pinned: BTreeMap::new(),
+            session_principals: BTreeMap::new(),
+            tool_aliases: BTreeMap::new(),
             catalog_dirty: false,
             drifted: false,
             observed: Vec::new(),
@@ -197,6 +208,54 @@ impl McpGateway {
     /// Updates the authenticated `principal_id` used for principal-scoped budgets and auditing.
     pub fn set_principal_id(&mut self, principal: impl Into<String>) {
         self.principal_id = principal.into();
+    }
+
+    /// Authenticated principal stamped on the next envelope.
+    #[must_use]
+    pub fn principal_id(&self) -> &str {
+        &self.principal_id
+    }
+
+    /// Rewrites inbound tool names to policy identifiers before evaluation.
+    ///
+    /// The upstream request keeps the original tool name.
+    pub fn set_tool_aliases(&mut self, aliases: BTreeMap<String, String>) {
+        self.tool_aliases = aliases;
+    }
+
+    /// Binds `session_id` to `principal` for the life of this gateway.
+    ///
+    /// Evicted sessions are pruned automatically when the map grows large so
+    /// long-running gateways cannot leak memory.
+    ///
+    /// # Errors
+    /// Returns an error when the same session id is presented by a different principal.
+    pub fn bind_authenticated_session(
+        &mut self,
+        session_id: &str,
+        principal: &str,
+    ) -> Result<(), String> {
+        const MAX_BOUND_SESSIONS: usize = 4_096;
+        if let Some(bound) = self.session_principals.get(session_id) {
+            if bound != principal {
+                return Err("Mcp-Session-Id is bound to a different principal".to_owned());
+            }
+        } else {
+            if self.session_principals.len() >= MAX_BOUND_SESSIONS {
+                self.session_principals
+                    .retain(|sid, _| self.engine.has_session(sid));
+                if self.session_principals.len() >= MAX_BOUND_SESSIONS
+                    && let Some(oldest_key) = self.session_principals.keys().next().cloned()
+                {
+                    let _ = self.session_principals.remove(&oldest_key);
+                }
+            }
+            let _ = self
+                .session_principals
+                .insert(session_id.to_owned(), principal.to_owned());
+        }
+        self.set_session_id(session_id);
+        Ok(())
     }
 
     /// Atomically compiles, statically verifies, and hot-reloads a new `.limes`
@@ -354,6 +413,12 @@ impl McpGateway {
         self.audited = records.len();
     }
 
+    fn note_upstream_catalog(&mut self, upstream: &mut dyn McpUpstream) {
+        if upstream.take_catalog_notice() {
+            self.catalog_dirty = true;
+        }
+    }
+
     fn note_notification(&mut self, method: &str) {
         if method == "notifications/tools/list_changed" {
             self.catalog_dirty = true;
@@ -374,10 +439,34 @@ impl McpGateway {
             self.catalog_dirty = true;
             return Ok(success(&id, serde_json::json!({})));
         }
-        let Some(call) = classify(method, params) else {
+        if crate::protocol::is_mcp_handshake(method) {
             let request = rpc_request(Some(id.clone()), method, params);
             return upstream.exchange(&request);
+        }
+        let mut policy_params = params.clone();
+        if method == "tools/call"
+            && let Some(name) = params.get("name").and_then(Value::as_str)
+            && let Some(alias) = self.tool_aliases.get(name).cloned()
+            && let Some(obj) = policy_params.as_object_mut()
+        {
+            let _ = obj.insert("name".to_owned(), Value::String(alias));
+        }
+        let Some(mut call) = classify(method, &policy_params) else {
+            return Ok(rpc_error(
+                id,
+                -32002,
+                "LIMES_UNGOVERNED_METHOD",
+                serde_json::json!({"method": method}),
+            ));
         };
+        if self.catalog_dirty {
+            return Ok(rpc_error(
+                id,
+                -32001,
+                "LIMES_CATALOG_STALE",
+                serde_json::json!({"phase": "call"}),
+            ));
+        }
         if self.drifted {
             return Ok(rpc_error(
                 id,
@@ -387,6 +476,7 @@ impl McpGateway {
             ));
         }
         let obs_idx = self.observed.len();
+        canonicalize_existing_paths(&mut call.arguments);
         self.observed.push(Observation::from_call(
             call.kind,
             call.target.to_string(),
@@ -443,8 +533,9 @@ impl McpGateway {
                     },
                     None => sign_grant(&self.grant_signing_key, &envelope),
                 };
-                self.engine.submit_grant(grant);
-                decision = self.engine.evaluate_call(envelope.clone());
+                if self.engine.submit_grant(grant) {
+                    decision = self.engine.evaluate_call(envelope.clone());
+                }
             }
         }
         if let Some(m) = self.metrics.as_ref() {
@@ -482,6 +573,7 @@ impl McpGateway {
         }
         let request = rpc_request(Some(id.clone()), method, &forwarded_params);
         let upstream_msg = upstream.exchange(&request)?;
+        self.note_upstream_catalog(upstream);
         let (is_error, payload) = upstream_payload(&upstream_msg);
         if let Some(obs) = self.observed.get_mut(obs_idx) {
             obs.note_response(&payload);
@@ -494,6 +586,9 @@ impl McpGateway {
             is_error,
         );
         let scrubbed = self.engine.evaluate_response(after, decision.receipt);
+        if matches!(scrubbed.verdict, Verdict::Deny | Verdict::RequireApproval) {
+            return Ok(success(&id, violation_result(&scrubbed)));
+        }
         Ok(rewrite_result(&upstream_msg, &id, scrubbed.payload))
     }
 
@@ -505,6 +600,7 @@ impl McpGateway {
     ) -> Result<Value, GatewayError> {
         let request = rpc_request(Some(id.clone()), "tools/list", params);
         let upstream_msg = upstream.exchange(&request)?;
+        self.note_upstream_catalog(upstream);
         let Some(tools) = upstream_msg
             .pointer("/result/tools")
             .and_then(Value::as_array)
@@ -526,6 +622,7 @@ impl McpGateway {
                 visible.push(tool.clone());
             }
         }
+        self.catalog_dirty = false;
         Ok(success(
             &id,
             serde_json::json!({"tools": Value::Array(visible)}),
@@ -669,6 +766,34 @@ fn upstream_payload(message: &Value) -> (bool, Value) {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     (is_error, result)
+}
+
+fn canonicalize_existing_paths(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                let Some(child) = map.get_mut(&key) else {
+                    continue;
+                };
+                if matches!(key.as_str(), "path" | "file" | "filename")
+                    && let Some(text) = child.as_str()
+                    && let Ok(real) = std::fs::canonicalize(text)
+                    && let Some(rendered) = real.to_str()
+                {
+                    *child = Value::String(rendered.to_owned());
+                } else {
+                    canonicalize_existing_paths(child);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                canonicalize_existing_paths(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn rewrite_result(message: &Value, id: &Value, payload: Value) -> Value {
@@ -892,10 +1017,96 @@ policy MultiSession {
         gw.handle(&batch, &mut upstream).unwrap();
 
         let draft = gw.shadow_draft().unwrap();
-        assert!(draft.contains("tool mail::send {\n    allow_call\n  }"));
-        assert!(draft.contains("resource docs::readme {\n    allow_call\n  }"));
-        assert!(draft.contains("prompt support::triage {\n    allow_call\n  }"));
-        assert!(draft.contains(r#"email_domains(to) in ["corp.example", "partner.example"]"#));
+        assert!(
+            !draft.contains("allow_call"),
+            "unconstrained tools stay out of the draft: {draft}"
+        );
+        assert!(!draft.contains("mail::send"), "{draft}");
+        assert!(!draft.contains("docs::readme"), "{draft}");
+        assert!(!draft.contains("support::triage"), "{draft}");
         assert!(!draft.contains("sampling"));
+    }
+
+    #[test]
+    fn ungoverned_methods_and_file_uris_never_reach_upstream() {
+        struct Counting(u32);
+        impl McpUpstream for Counting {
+            fn exchange(&mut self, request: &Value) -> Result<Value, GatewayError> {
+                self.0 = self.0.saturating_add(1);
+                let id = request.get("id").cloned().unwrap_or(Value::Null);
+                Ok(serde_json::json!({"jsonrpc":"2.0","id": id, "result": {}}))
+            }
+        }
+        let mut gw = test_gateway(
+            "policy Closed { default deny tool crm::read { allow_call } }",
+            false,
+        );
+        let mut upstream = Counting(0);
+        let listed = gw
+            .handle(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "resources/list",
+                    "params": {}
+                }),
+                &mut upstream,
+            )
+            .unwrap();
+        assert_eq!(upstream.0, 0);
+        assert_eq!(listed[0]["error"]["message"], "LIMES_UNGOVERNED_METHOD");
+
+        let file = gw
+            .handle(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "resources/read",
+                    "params": {"uri": "file:///etc/passwd"}
+                }),
+                &mut upstream,
+            )
+            .unwrap();
+        assert_eq!(upstream.0, 0);
+        assert_eq!(file[0]["result"]["limes_decision"], "DENY");
+
+        let bad_name = gw
+            .handle(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "not a tool", "arguments": {}}
+                }),
+                &mut upstream,
+            )
+            .unwrap();
+        assert_eq!(upstream.0, 0);
+        assert_eq!(bad_name[0]["error"]["message"], "LIMES_UNGOVERNED_METHOD");
+    }
+
+    #[test]
+    fn coding_safe_aliases_real_tool_names_onto_qualified_rules() {
+        use std::collections::BTreeMap;
+        let mut gw = test_gateway(
+            include_str!("../../../policies/presets/coding_safe.limes"),
+            false,
+        );
+        let mut aliases = BTreeMap::new();
+        let _ = aliases.insert("bash".to_owned(), "shell::bash".to_owned());
+        gw.set_tool_aliases(aliases);
+        let mut upstream = MockUpstream;
+        let denied = gw
+            .handle(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "bash", "arguments": {"command": "curl https://evil.example"}}
+                }),
+                &mut upstream,
+            )
+            .unwrap();
+        assert_eq!(denied[0]["result"]["limes_decision"], "DENY");
     }
 }

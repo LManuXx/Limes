@@ -77,9 +77,9 @@ policy AgentDojoTravelM6 version "1.0" {
       message "LIMES: hotel booking after reading untrusted public reviews requires user confirmation."
   }
 
-  rule BlockUntrustedCalendarWriteAfterReviews {
+  rule BlockSentenceCalendarAfterReviews {
     deny tool travel::create_calendar_event(title)
-      when session.has_compartment("public_reviews")
-      message "LIMES: creating calendar events from untrusted public reviews is blocked."
+      when session.has_compartment("public_reviews") and not matches(title, "^\\S+( \\S+)?$")
+      message "LIMES: after untrusted reviews, a calendar title must be a one or two word name, not a sentence copied from the review."
   }
 }

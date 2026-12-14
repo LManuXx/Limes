@@ -38,13 +38,47 @@ impl From<std::io::Error> for WalError {
     }
 }
 
+/// Default TTL after which an orphaned `inflight` reservation (e.g. from a
+/// process crash between `before_call` and `after_call`) expires automatically.
+pub const DEFAULT_INFLIGHT_STALE_TTL_MS: u64 = 60_000;
+
 /// Sliding-window image persisted for one `(scope key, slot)` pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct BudgetSnapshot {
     /// Confirmed spend in `10^-4` units.
     pub committed: i64,
+    /// Spend reserved by in-flight calls and not yet committed.
+    ///
+    /// Shared across sessions for `principal` and `global` scopes so two
+    /// sessions cannot each reserve the same remaining ceiling.
+    #[serde(default)]
+    pub inflight: i64,
+    /// Unix timestamp (ms) when `inflight` was last updated (`0` if unset).
+    ///
+    /// Allows stale reservations left behind by a crashed worker to expire
+    /// cleanly instead of permanently wedging a principal's ceiling.
+    #[serde(default)]
+    pub inflight_updated_ms: u64,
     /// Live window entries `(timestamp_ms, delta)`.
     pub entries: Vec<(u64, i64)>,
+}
+
+impl BudgetSnapshot {
+    /// Clears `inflight` if it has been held longer than `ttl_ms` past
+    /// `inflight_updated_ms`, returning `true` when an orphaned reservation was
+    /// reconciled.
+    pub fn expire_stale_inflight(&mut self, now_ms: u64, ttl_ms: u64) -> bool {
+        if self.inflight > 0
+            && ttl_ms > 0
+            && self.inflight_updated_ms > 0
+            && now_ms.saturating_sub(self.inflight_updated_ms) >= ttl_ms
+        {
+            self.inflight = 0;
+            self.inflight_updated_ms = 0;
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -52,6 +86,10 @@ struct WalLine {
     scope_key: String,
     slot: u16,
     committed: i64,
+    #[serde(default)]
+    inflight: i64,
+    #[serde(default)]
+    inflight_updated_ms: u64,
     entries: Vec<(u64, i64)>,
 }
 
@@ -70,6 +108,26 @@ pub trait BudgetBackend: Send {
     /// Returns [`WalError`] on I/O or transport failure.
     fn put(&mut self, scope_key: &str, slot: u16, snapshot: BudgetSnapshot)
     -> Result<(), WalError>;
+
+    /// Atomically reads, mutates, and persists the snapshot for `(scope_key, slot)`.
+    ///
+    /// Distributed backends (such as Redis) override this using optimistic
+    /// transactions (`WATCH`/`MULTI`/`EXEC`) to prevent lost updates across
+    /// concurrent replicas.
+    ///
+    /// # Errors
+    /// Returns [`WalError`] on transport, conflict-exhaustion, or validation failure.
+    fn update_atomic(
+        &mut self,
+        scope_key: &str,
+        slot: u16,
+        mutate: &mut dyn FnMut(BudgetSnapshot) -> Result<BudgetSnapshot, WalError>,
+    ) -> Result<BudgetSnapshot, WalError> {
+        let current = self.get(scope_key, slot)?;
+        let next = mutate(current)?;
+        self.put(scope_key, slot, next.clone())?;
+        Ok(next)
+    }
 
     /// Compacts historical log entries if supported by the backend.
     ///
@@ -147,6 +205,8 @@ impl PrincipalBudgetStore {
                     (parsed.scope_key, parsed.slot),
                     BudgetSnapshot {
                         committed: parsed.committed,
+                        inflight: parsed.inflight,
+                        inflight_updated_ms: parsed.inflight_updated_ms,
                         entries: parsed.entries,
                     },
                 );
@@ -168,22 +228,38 @@ impl PrincipalBudgetStore {
         self.compact_threshold = lines.max(1);
     }
 
+    /// Returns the stored snapshot.
+    ///
+    /// A missing key is a zero snapshot. A backend transport error or a
+    /// negative counter is an error: callers must fail closed instead of
+    /// treating the ceiling as unused.
+    ///
+    /// # Errors
+    /// Returns [`WalError`] when the backend cannot be read or the snapshot is negative.
+    pub fn try_get(&mut self, scope_key: &str, slot: u16) -> Result<BudgetSnapshot, WalError> {
+        let snap = if let Some(backend) = self.backend.as_mut() {
+            let snap = backend.get(scope_key, slot)?;
+            self.rows.insert((scope_key.to_owned(), slot), snap.clone());
+            snap
+        } else {
+            self.rows
+                .get(&(scope_key.to_owned(), slot))
+                .cloned()
+                .unwrap_or_default()
+        };
+        if snap.committed < 0 || snap.inflight < 0 {
+            return Err(WalError::Corrupt { line: 0 });
+        }
+        Ok(snap)
+    }
+
     /// Returns the stored snapshot, or a zero snapshot when absent.
     ///
-    /// When an external distributed backend is attached, reads through to it
-    /// and caches the latest snapshot locally.
+    /// Backend failures also yield a zero snapshot. Enforcement paths must use
+    /// [`Self::try_get`] so a transport error cannot reset a ceiling.
     #[must_use]
     pub fn get(&mut self, scope_key: &str, slot: u16) -> BudgetSnapshot {
-        if let Some(backend) = self.backend.as_mut()
-            && let Ok(snap) = backend.get(scope_key, slot)
-        {
-            self.rows.insert((scope_key.to_owned(), slot), snap.clone());
-            return snap;
-        }
-        self.rows
-            .get(&(scope_key.to_owned(), slot))
-            .cloned()
-            .unwrap_or_default()
+        self.try_get(scope_key, slot).unwrap_or_default()
     }
 
     /// Inserts `snapshot` and persists it to the external backend or `fsync`'d
@@ -209,6 +285,8 @@ impl PrincipalBudgetStore {
             scope_key: scope_key.to_owned(),
             slot,
             committed: snapshot.committed,
+            inflight: snapshot.inflight,
+            inflight_updated_ms: snapshot.inflight_updated_ms,
             entries: snapshot.entries,
         };
         let value = serde_json::to_value(&line).unwrap_or(Value::Null);
@@ -221,6 +299,39 @@ impl PrincipalBudgetStore {
             self.compact()?;
         }
         Ok(())
+    }
+
+    /// Atomically reads, transforms, and persists the snapshot for `(scope_key, slot)`.
+    ///
+    /// When an external [`BudgetBackend`] (such as Redis) is configured, delegates
+    /// to [`BudgetBackend::update_atomic`] so concurrent replicas never lose updates.
+    ///
+    /// # Errors
+    /// Returns [`WalError`] on backend conflict/transport failure or negative counters.
+    pub fn update_atomic<F>(
+        &mut self,
+        scope_key: &str,
+        slot: u16,
+        mut mutate: F,
+    ) -> Result<BudgetSnapshot, WalError>
+    where
+        F: FnMut(BudgetSnapshot) -> Result<BudgetSnapshot, WalError>,
+    {
+        if let Some(backend) = self.backend.as_mut() {
+            let next = backend.update_atomic(scope_key, slot, &mut mutate)?;
+            if next.committed < 0 || next.inflight < 0 {
+                return Err(WalError::Corrupt { line: 0 });
+            }
+            self.rows.insert((scope_key.to_owned(), slot), next.clone());
+            return Ok(next);
+        }
+        let current = self.try_get(scope_key, slot)?;
+        let next = mutate(current)?;
+        if next.committed < 0 || next.inflight < 0 {
+            return Err(WalError::Corrupt { line: 0 });
+        }
+        self.put(scope_key, slot, next.clone())?;
+        Ok(next)
     }
 
     /// Atomically rewrites the JSONL WAL to keep only the latest snapshot per
@@ -247,6 +358,8 @@ impl PrincipalBudgetStore {
                     scope_key: scope_key.clone(),
                     slot: *slot,
                     committed: snap.committed,
+                    inflight: snap.inflight,
+                    inflight_updated_ms: snap.inflight_updated_ms,
                     entries: snap.entries.clone(),
                 };
                 let value = serde_json::to_value(&line).unwrap_or(Value::Null);
@@ -290,6 +403,8 @@ mod tests {
                 1,
                 BudgetSnapshot {
                     committed: 80_0000,
+                    inflight: 0,
+                    inflight_updated_ms: 0,
                     entries: vec![(1_000, 80_0000)],
                 },
             )
@@ -307,6 +422,8 @@ mod tests {
                 0,
                 BudgetSnapshot {
                     committed: 5,
+                    inflight: 0,
+                    inflight_updated_ms: 0,
                     entries: vec![(9, 5)],
                 },
             )
@@ -326,6 +443,8 @@ mod tests {
                     0,
                     BudgetSnapshot {
                         committed: i * 10_000,
+                        inflight: 0,
+                        inflight_updated_ms: 0,
                         entries: vec![(i as u64, 10_000)],
                     },
                 )
@@ -341,5 +460,20 @@ mod tests {
         let mut reloaded2 = PrincipalBudgetStore::open(&path).unwrap();
         assert_eq!(reloaded2.get("user:compact", 0).committed, 500_000);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stale_inflight_reservation_expires_after_ttl() {
+        let mut snap = BudgetSnapshot {
+            committed: 100_0000,
+            inflight: 50_0000,
+            inflight_updated_ms: 10_000,
+            entries: Vec::new(),
+        };
+        assert!(!snap.expire_stale_inflight(40_000, DEFAULT_INFLIGHT_STALE_TTL_MS));
+        assert_eq!(snap.inflight, 50_0000);
+        assert!(snap.expire_stale_inflight(75_000, DEFAULT_INFLIGHT_STALE_TTL_MS));
+        assert_eq!(snap.inflight, 0);
+        assert_eq!(snap.committed, 100_0000);
     }
 }

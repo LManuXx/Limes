@@ -92,8 +92,6 @@ pub(crate) fn render_shadow_draft(
 ) -> Result<String, GatewayError> {
     let mut tool_order: Vec<String> = Vec::new();
     let mut tool_profiles: BTreeMap<String, ToolProfile> = BTreeMap::new();
-    let mut resources: Vec<String> = Vec::new();
-    let mut prompts: Vec<String> = Vec::new();
     let mut saw_mail = false;
 
     for obs in observed {
@@ -126,8 +124,7 @@ pub(crate) fn render_shadow_draft(
                     profile.saw_secret_response = true;
                 }
             }
-            CapabilityKind::Resource => push_unique(&mut resources, &obs.target),
-            CapabilityKind::Prompt => push_unique(&mut prompts, &obs.target),
+            CapabilityKind::Resource | CapabilityKind::Prompt => {}
         }
     }
 
@@ -135,30 +132,32 @@ pub(crate) fn render_shadow_draft(
         "policy ShadowDraft version \"0.0.0-shadow\" {\n  default deny\n  pin_schemas true\n",
     );
 
+    let mut emitted_tools = Vec::new();
     for tool in &tool_order {
-        let profile = tool_profiles.get(tool);
+        let Some(profile) = tool_profiles.get(tool) else {
+            continue;
+        };
+        // A bare allow_call is not a policy. Only tools whose observed argument
+        // is exactly `path` or `url` are drafted, and only together with the
+        // sandbox or host rule below. Everything else stays out, so default
+        // deny still blocks it.
+        let has_path_rule = infer_safe_sandbox_root(&profile.paths).is_some();
+        if !has_path_rule && !profile.saw_url {
+            continue;
+        }
+        emitted_tools.push(tool.clone());
         src.push_str("  tool ");
         src.push_str(tool);
         src.push_str(" {\n    allow_call\n");
-        if profile.is_some_and(|p| p.saw_secret_response) {
+        if profile.saw_secret_response {
             src.push_str(
                 "    on_result {\n      mask secrets_auto as vault_token(SECRET)\n    }\n",
             );
         }
         src.push_str("  }\n");
     }
-    for resource in &resources {
-        src.push_str("  resource ");
-        src.push_str(resource);
-        src.push_str(" {\n    allow_call\n  }\n");
-    }
-    for prompt in &prompts {
-        src.push_str("  prompt ");
-        src.push_str(prompt);
-        src.push_str(" {\n    allow_call\n  }\n");
-    }
 
-    if saw_mail {
+    if saw_mail && emitted_tools.iter().any(|tool| tool == "mail::send") {
         let domains = format_string_list(allowed_mail_domains, "miempresa.com");
         src.push_str(
             "  rule MetaNoExternalPii {\n    \
@@ -172,7 +171,7 @@ pub(crate) fn render_shadow_draft(
         );
     }
 
-    for (idx, tool) in tool_order.iter().enumerate() {
+    for (idx, tool) in emitted_tools.iter().enumerate() {
         let Some(profile) = tool_profiles.get(tool) else {
             continue;
         };
@@ -212,7 +211,7 @@ pub(crate) fn render_shadow_draft(
         }
     }
 
-    for tool in &tool_order {
+    for tool in &emitted_tools {
         if let Some(profile) = tool_profiles.get(tool) {
             let ceiling = core::cmp::max(profile.call_count.saturating_mul(2), 10);
             src.push_str("  limit count(");

@@ -8,7 +8,125 @@ use limes_types::LimesError;
 
 use crate::path::path_within;
 
-/// Known network / data-exfiltration command basenames.
+/// Package runners. `cargo test`, `npm test`, and plain `pytest` stay analyzable.
+/// Every other form, including `pnpm` and `yarn`, is obfuscation.
+const EXEC_COMMANDS: &[&str] = &["cargo", "npm", "pnpm", "yarn", "pytest", "py.test"];
+
+fn is_exec_env(name: &str) -> bool {
+    matches!(
+        name,
+        "GIT_SSH_COMMAND"
+            | "GIT_EXEC_PATH"
+            | "BASH_ENV"
+            | "ENV"
+            | "LD_PRELOAD"
+            | "PYTHONSTARTUP"
+            | "NODE_OPTIONS"
+            | "PERL5OPT"
+            | "RUBYOPT"
+            | "RSYNC_RSH"
+    )
+}
+
+fn dangerous_followup(command: &str, arg: &str) -> bool {
+    match command {
+        "git" => {
+            arg == "-c"
+                || arg == "--config"
+                || arg.starts_with("--config=")
+                || arg == "--upload-pack"
+                || arg.starts_with("--upload-pack=")
+                || arg == "--receive-pack"
+                || arg.starts_with("--receive-pack=")
+                || arg == "--exec-path"
+                || arg.starts_with("--exec-path=")
+                || arg.contains("hooksPath")
+                || arg.contains("sshCommand")
+                || arg.contains("alias.")
+        }
+        "rg" | "grep" => arg == "--pre" || arg == "--pre-glob" || arg.starts_with("--pre="),
+        _ => false,
+    }
+}
+
+fn flag_with_value(arg: &str, flag: &str) -> bool {
+    arg == flag
+        || arg
+            .strip_prefix(flag)
+            .is_some_and(|rest| rest.starts_with('='))
+}
+
+/// `cargo test` is the only cargo form that is not treated as an execution primitive.
+fn cargo_test_allowed(args: &[String]) -> bool {
+    let Some(sub) = args.first() else {
+        return false;
+    };
+    if sub != "test" {
+        return false;
+    }
+    args.iter().skip(1).all(|arg| {
+        !flag_with_value(arg, "--config")
+            && !flag_with_value(arg, "--cfg")
+            && !arg.starts_with("-Z")
+    })
+}
+
+/// `npm test` and `npm run test` only. Install, exec, and config overrides stay closed.
+fn npm_test_allowed(args: &[String]) -> bool {
+    let Some(sub) = args.first() else {
+        return false;
+    };
+    let rest: &[String] = if sub == "test" {
+        args.get(1..).unwrap_or(&[])
+    } else if sub == "run" && args.get(1).is_some_and(|arg| arg == "test") {
+        args.get(2..).unwrap_or(&[])
+    } else {
+        return false;
+    };
+    const FORBIDDEN: &[&str] = &[
+        "--prefix",
+        "--script-shell",
+        "--node-options",
+        "--userconfig",
+        "--globalconfig",
+        "--cache",
+        "-c",
+        "--call",
+    ];
+    rest.iter()
+        .all(|arg| !FORBIDDEN.iter().any(|flag| flag_with_value(arg, flag)))
+}
+
+/// Pytest may filter and report. Plugin, config, and debugger flags load hooks.
+fn pytest_allowed(args: &[String]) -> bool {
+    const FORBIDDEN: &[&str] = &[
+        "--override-ini",
+        "-c",
+        "--confcutdir",
+        "--import-mode",
+        "--trace",
+        "--pdb",
+        "--pdbcls",
+        "--rootdir",
+    ];
+    args.iter().all(|arg| {
+        let glued_plugin = arg.starts_with("-p") && !arg.starts_with("--");
+        !glued_plugin && !FORBIDDEN.iter().any(|flag| flag_with_value(arg, flag))
+    })
+}
+
+fn runner_is_obfuscated(base: &str, args: &[String]) -> bool {
+    if !EXEC_COMMANDS.contains(&base) {
+        return false;
+    }
+    match base {
+        "cargo" => !cargo_test_allowed(args),
+        "npm" => !npm_test_allowed(args),
+        "pytest" | "py.test" => !pytest_allowed(args),
+        _ => true,
+    }
+}
+
 const NETWORK_COMMANDS: &[&str] = &[
     "curl", "wget", "nc", "ncat", "netcat", "socat", "ssh", "scp", "sftp", "rsync", "ftp",
     "telnet", "dig", "nslookup", "host", "ping", "nmap", "http", "xh", "tftp", "lynx", "w3m",
@@ -83,6 +201,8 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
 
     let mut expect_command = true;
     let mut expect_redirect_target = false;
+    let mut current_base = String::new();
+    let mut cmd_args: Vec<String> = Vec::new();
 
     for token in tokens {
         match token {
@@ -90,7 +210,12 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
                 if expect_redirect_target {
                     return Err(shell_err("redirection missing target path"));
                 }
+                if runner_is_obfuscated(&current_base, &cmd_args) {
+                    has_obfuscation = true;
+                }
                 expect_command = true;
+                current_base.clear();
+                cmd_args.clear();
             }
             ShellToken::Redirect => {
                 has_redirection = true;
@@ -115,11 +240,14 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
 
                 if expect_command {
                     // Leading VAR=value environment assignment before command.
-                    if let Some((_, rhs)) = split_env_assignment(&word) {
+                    if let Some((name, rhs)) = split_env_assignment(&word) {
                         if rhs.contains("/dev/tcp/") || rhs.contains("/dev/udp/") {
                             has_network = true;
                         }
                         if rhs.contains("$(") || rhs.contains('`') || rhs.contains("$IFS") {
+                            has_obfuscation = true;
+                        }
+                        if is_exec_env(name) {
                             has_obfuscation = true;
                         }
                         if !rhs.is_empty() {
@@ -138,8 +266,23 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
                         has_obfuscation = true;
                     }
                     commands.push(base.to_owned());
+                    current_base = base.to_owned();
                     expect_command = false;
                 } else {
+                    if dangerous_followup(&current_base, &word) {
+                        has_obfuscation = true;
+                    }
+                    cmd_args.push(word.clone());
+                    if current_base == "busybox"
+                        && NETWORK_COMMANDS.contains(&command_basename(&word))
+                    {
+                        has_network = true;
+                    }
+                    if current_base == "openssl"
+                        && matches!(word.as_str(), "s_client" | "s_server" | "ocsp")
+                    {
+                        has_network = true;
+                    }
                     args.push(word);
                 }
             }
@@ -148,6 +291,9 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
 
     if expect_redirect_target {
         return Err(shell_err("trailing redirection without target"));
+    }
+    if runner_is_obfuscated(&current_base, &cmd_args) {
+        has_obfuscation = true;
     }
     if commands.is_empty() {
         return Err(shell_err("no executable command found"));
@@ -452,6 +598,13 @@ fn tokenize_shell(raw: &str) -> Result<(Vec<ShellToken>, bool, bool), LimesError
     Ok((tokens, has_subshell, has_obfuscation))
 }
 
+fn is_glued_exec_flag(word: &str) -> bool {
+    if matches!(word, "-c" | "-e" | "-r" | "--eval" | "-p" | "--print") {
+        return true;
+    }
+    (word.starts_with("-c") && word.len() > 2) || (word.starts_with("-e") && word.len() > 2)
+}
+
 fn contains_inline_interpreter_exec(tokens: &[ShellToken]) -> bool {
     let mut active_interpreter = false;
     let mut active_find = false;
@@ -469,8 +622,7 @@ fn contains_inline_interpreter_exec(tokens: &[ShellToken]) -> bool {
                     active_interpreter = true;
                 } else if base == "find" {
                     active_find = true;
-                } else if (active_interpreter
-                    && matches!(w.as_str(), "-c" | "-e" | "-r" | "--eval" | "-p" | "--print"))
+                } else if (active_interpreter && is_glued_exec_flag(w))
                     || (active_find
                         && matches!(
                             w.as_str(),

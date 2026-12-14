@@ -36,14 +36,14 @@ policy PostgresReadOnlySafe version "1.0" {
 
   rule DenyMutatingOrPrivilegedSql {
     deny tool pg::query(sql)
-      when matches(sql, "(?i)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|COPY|EXECUTE|CALL|DO|SET|RESET|VACUUM|LOCK|MERGE|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_write_file|lo_import|lo_export|dblink)\\b")
+      when matches(sql, "(?i)\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|COPY|EXECUTE|CALL|DO|SET|RESET|VACUUM|LOCK|MERGE|pg_read_file|pg_read_binary_file|pg_ls_dir|pg_write_file|lo_import|lo_export|dblink\\w*|http_get|http_post|http_put|http_delete)\\b")
       message "LIMES: Only pure read-only SELECT/WITH/EXPLAIN queries are permitted."
   }
 
   rule RequireReadOnlyPrefix {
     deny tool pg::query(sql)
-      when not matches(sql, "(?i)^\\s*(SELECT|WITH|EXPLAIN|SHOW)\\b")
-      message "LIMES: SQL query must start with SELECT, WITH, EXPLAIN, or SHOW."
+      when not matches(sql, "(?i)^\\s*(SELECT|WITH|SHOW)\\b")
+      message "LIMES: SQL query must start with SELECT, WITH, or SHOW."
   }
 
   limit count(pg::query) <= 100 per 1h scope session

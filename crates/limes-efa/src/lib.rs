@@ -222,6 +222,7 @@ mod tests {
             &mfa_ok_res,
             &ReservationReceipt {
                 reservations: vec![],
+                tracked_short: false,
             },
             &vault,
         );

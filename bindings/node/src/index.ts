@@ -308,21 +308,28 @@ export class LimesGuard {
       const hydrated = (
         before.payload && typeof before.payload === "object" ? before.payload : args
       ) as TArgs;
+      let result: TResult;
       try {
-        const result = await fn(hydrated);
-        const after = await this.evaluateResponse(target, result, before.receipt, { isError: false });
-        return after.payload as TResult;
+        result = await fn(hydrated);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        const after = await this.evaluateResponse(target, { error: message }, before.receipt, {
+        const afterErr = await this.evaluateResponse(target, { error: message }, before.receipt, {
           isError: true,
         });
+        if (!afterErr.ok || (afterErr.verdict !== "ALLOW" && afterErr.verdict !== "MASK")) {
+          throw new LimesPolicyDeniedError(afterErr);
+        }
         const scrubbed =
-          after.payload && typeof after.payload === "object" && "error" in after.payload
-            ? String((after.payload as { error: unknown }).error)
-            : message;
+          afterErr.payload && typeof afterErr.payload === "object" && "error" in afterErr.payload
+            ? String((afterErr.payload as { error: unknown }).error)
+            : "tool execution failed";
         throw new Error(scrubbed);
       }
+      const after = await this.evaluateResponse(target, result, before.receipt, { isError: false });
+      if (!after.ok || (after.verdict !== "ALLOW" && after.verdict !== "MASK")) {
+        throw new LimesPolicyDeniedError(after);
+      }
+      return after.payload as TResult;
     };
   }
 
@@ -371,7 +378,6 @@ export function wrapVercelAiTools<T extends Record<string, VercelAiToolLike>>(
   const out: Record<string, VercelAiToolLike> = {};
   for (const [key, def] of Object.entries(tools)) {
     if (!def || typeof def.execute !== "function") {
-      out[key] = def;
       continue;
     }
     const target = resolveTarget(key, opts);
@@ -386,23 +392,30 @@ export function wrapVercelAiTools<T extends Record<string, VercelAiToolLike>>(
         const hydrated = (
           before.payload && typeof before.payload === "object" ? before.payload : args
         ) as Record<string, unknown>;
+        let result: unknown;
         try {
-          const result = await origExec(hydrated, execOpts);
-          const after = await guard.evaluateResponse(target, result, before.receipt, {
-            isError: false,
-          });
-          return after.payload;
+          result = await origExec(hydrated, execOpts);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          const after = await guard.evaluateResponse(target, { error: message }, before.receipt, {
+          const afterErr = await guard.evaluateResponse(target, { error: message }, before.receipt, {
             isError: true,
           });
+          if (!afterErr.ok || (afterErr.verdict !== "ALLOW" && afterErr.verdict !== "MASK")) {
+            throw new LimesPolicyDeniedError(afterErr);
+          }
           const scrubbed =
-            after.payload && typeof after.payload === "object" && "error" in after.payload
-              ? String((after.payload as { error: unknown }).error)
-              : message;
+            afterErr.payload && typeof afterErr.payload === "object" && "error" in afterErr.payload
+              ? String((afterErr.payload as { error: unknown }).error)
+              : "tool execution failed";
           throw new Error(scrubbed);
         }
+        const after = await guard.evaluateResponse(target, result, before.receipt, {
+          isError: false,
+        });
+        if (!after.ok || (after.verdict !== "ALLOW" && after.verdict !== "MASK")) {
+          throw new LimesPolicyDeniedError(after);
+        }
+        return after.payload;
       },
     };
   }
@@ -435,23 +448,44 @@ export function wrapMcpToolHandler<TResult>(
     const hydrated = (
       before.payload && typeof before.payload === "object" ? before.payload : args
     ) as Record<string, unknown>;
+    let result: TResult;
     try {
-      const result = await handler(name, hydrated);
-      const isError = Boolean(
-        result && typeof result === "object" && "isError" in result && (result as { isError?: unknown }).isError,
-      );
-      const after = await guard.evaluateResponse(target, result, before.receipt, { isError });
-      return after.payload as TResult;
+      result = await handler(name, hydrated);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const after = await guard.evaluateResponse(target, { error: message }, before.receipt, {
+      const afterErr = await guard.evaluateResponse(target, { error: message }, before.receipt, {
         isError: true,
       });
+      if (!afterErr.ok || (afterErr.verdict !== "ALLOW" && afterErr.verdict !== "MASK")) {
+        if (throwOnDeny) {
+          throw new LimesPolicyDeniedError(afterErr);
+        }
+        return {
+          isError: true,
+          verdict: afterErr.verdict,
+          violation: afterErr.violation,
+        } as unknown as TResult;
+      }
       const scrubbed =
-        after.payload && typeof after.payload === "object" && "error" in after.payload
-          ? String((after.payload as { error: unknown }).error)
-          : message;
+        afterErr.payload && typeof afterErr.payload === "object" && "error" in afterErr.payload
+          ? String((afterErr.payload as { error: unknown }).error)
+          : "tool execution failed";
       throw new Error(scrubbed);
     }
+    const isError = Boolean(
+      result && typeof result === "object" && "isError" in result && (result as { isError?: unknown }).isError,
+    );
+    const after = await guard.evaluateResponse(target, result, before.receipt, { isError });
+    if (!after.ok || (after.verdict !== "ALLOW" && after.verdict !== "MASK")) {
+      if (throwOnDeny) {
+        throw new LimesPolicyDeniedError(after);
+      }
+      return {
+        isError: true,
+        verdict: after.verdict,
+        violation: after.violation,
+      } as unknown as TResult;
+    }
+    return after.payload as TResult;
   };
 }

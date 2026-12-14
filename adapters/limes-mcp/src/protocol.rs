@@ -81,42 +81,17 @@ fn parse_one(value: &Value) -> Result<Inbound, Value> {
     }
 }
 
-/// Maps an MCP method and params onto a LIMES capability, when the method is governed.
+/// Maps an MCP method and params onto a LIMES capability.
+///
+/// Handshake methods are not capabilities. A governed method with a missing or
+/// unusable name returns [`None`], which the gateway must deny.
 #[must_use]
 pub fn classify(method: &str, params: &Value) -> Option<CapabilityCall> {
-    let obj = params.as_object();
     match method {
-        "tools/call" => {
-            let name = obj.and_then(|m| m.get("name")).and_then(Value::as_str)?;
-            let target = QualifiedIdent::parse(name).ok()?;
-            let arguments = obj
-                .and_then(|m| m.get("arguments"))
-                .cloned()
-                .unwrap_or_else(|| Value::Object(Map::new()));
-            Some(CapabilityCall {
-                kind: CapabilityKind::Tool,
-                target,
-                arguments,
-            })
-        }
-        "resources/read" | "resources/subscribe" => {
-            let uri = obj.and_then(|m| m.get("uri")).and_then(Value::as_str)?;
-            let target = QualifiedIdent::parse(uri).ok()?;
-            Some(CapabilityCall {
-                kind: CapabilityKind::Resource,
-                target,
-                arguments: params.clone(),
-            })
-        }
-        "prompts/get" => {
-            let name = obj.and_then(|m| m.get("name")).and_then(Value::as_str)?;
-            let target = QualifiedIdent::parse(name).ok()?;
-            Some(CapabilityCall {
-                kind: CapabilityKind::Prompt,
-                target,
-                arguments: params.clone(),
-            })
-        }
+        "tools/call" => classify_tool(params),
+        "resources/read" => classify_resource("resource::read", params),
+        "resources/subscribe" => classify_resource("resource::subscribe", params),
+        "prompts/get" => classify_prompt(params),
         "sampling/createMessage" => Some(CapabilityCall {
             kind: CapabilityKind::Sampling,
             target: QualifiedIdent::parse("sampling::createMessage").ok()?,
@@ -124,6 +99,51 @@ pub fn classify(method: &str, params: &Value) -> Option<CapabilityCall> {
         }),
         _ => None,
     }
+}
+
+/// Methods with no tool side effect. Everything else that [`classify`] misses is denied.
+#[must_use]
+pub(crate) fn is_mcp_handshake(method: &str) -> bool {
+    matches!(
+        method,
+        "initialize" | "ping" | "notifications/initialized" | "notifications/progress"
+    )
+}
+
+fn classify_tool(params: &Value) -> Option<CapabilityCall> {
+    let name = params.get("name").and_then(Value::as_str)?;
+    let target = QualifiedIdent::parse(name).ok()?;
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    Some(CapabilityCall {
+        kind: CapabilityKind::Tool,
+        target,
+        arguments,
+    })
+}
+
+fn classify_resource(fallback: &str, params: &Value) -> Option<CapabilityCall> {
+    let uri = params.get("uri").and_then(Value::as_str)?;
+    let target = QualifiedIdent::parse(uri)
+        .ok()
+        .or_else(|| QualifiedIdent::parse(fallback).ok())?;
+    Some(CapabilityCall {
+        kind: CapabilityKind::Resource,
+        target,
+        arguments: params.clone(),
+    })
+}
+
+fn classify_prompt(params: &Value) -> Option<CapabilityCall> {
+    let name = params.get("name").and_then(Value::as_str)?;
+    let target = QualifiedIdent::parse(name).ok()?;
+    Some(CapabilityCall {
+        kind: CapabilityKind::Prompt,
+        target,
+        arguments: params.clone(),
+    })
 }
 
 /// JSON-RPC success result.

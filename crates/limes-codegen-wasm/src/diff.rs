@@ -350,6 +350,7 @@ fn differential_reference_policy_trace() {
 
     let mut last_receipt = ReservationReceipt {
         reservations: Vec::new(),
+        tracked_short: false,
     };
     for step in steps {
         if step.phase == EnvelopePhase::BeforeCall {
@@ -386,6 +387,7 @@ fn differential_reference_policy_trace() {
             assert_eq!(&wasm_state[..canonical.len()], canonical.as_slice());
             last_receipt = ReservationReceipt {
                 reservations: Vec::new(),
+                tracked_short: false,
             };
         }
     }
@@ -454,6 +456,34 @@ fn sliding_window_ring_matches_simulator() {
             "ring step {i}"
         );
     }
+    let mut allows = 0_u32;
+    // Re-run is unnecessary: the loop above already compared every step.
+    // Count is checked by replaying the same policy on a fresh simulator.
+    let mut check = EfaSessionState::new(&program);
+    for i in 0..20_u64 {
+        let before = envelope(
+            i * 2,
+            1_000 + i * 60_000,
+            "pay::send",
+            EnvelopePhase::BeforeCall,
+            json!({"amount": 1}),
+            false,
+        );
+        let outcome = evaluate_before_call(&program, &mut check, &before, &vault);
+        if outcome.verdict != Verdict::Deny {
+            allows += 1;
+            let after = envelope(
+                i * 2 + 1,
+                1_010 + i * 60_000,
+                "pay::send",
+                EnvelopePhase::AfterCall,
+                json!({}),
+                false,
+            );
+            evaluate_after_call(&program, &mut check, &after, &outcome.receipt, &vault);
+        }
+    }
+    assert_eq!(allows, 16, "the 17th in-window event must be denied");
 }
 
 #[test]

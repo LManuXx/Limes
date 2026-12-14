@@ -580,7 +580,10 @@ fn shadow_draft_is_verified_and_cannot_open_external_mail() {
     .unwrap();
     assert_eq!(up.calls().len(), 2, "shadow mode forwards denied mail");
     let draft = gw.shadow_draft().unwrap();
-    assert!(draft.contains("MetaNoExternalPii"));
+    assert!(
+        !draft.contains("mail::send"),
+        "mail has no path or url argument, so the draft must not allow it: {draft}"
+    );
     assert!(draft.contains("default deny"));
     let hir = compile_str_to_hir(&draft).unwrap();
     let program = lower_hir_to_efa(&hir).unwrap();
@@ -659,7 +662,7 @@ fn a8_shell_ast_blocks_obfuscation_subshell_network_and_escape() {
     ]);
     let r1 = gw
         .handle(
-            &call(1, "shell::exec", json!({"cmd": "cargo test | rg FAILED"})),
+            &call(1, "shell::exec", json!({"cmd": "git status | rg FAILED"})),
             &mut ok_up,
         )
         .unwrap();
@@ -1430,14 +1433,22 @@ fn m8_hitl_tty_and_webhook_approvals_preserve_lattice_and_fail_closed() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let server = thread::spawn(move || {
-        for approved in [true, false] {
+        for step in [0_u8, 1, 2] {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0_u8; 4096];
-            let _ = stream.read(&mut buf);
-            let body = if approved {
-                r#"{"approved":true}"#
-            } else {
-                r#"{"approved":false,"reason":"risk team rejected"}"#
+            let mut buf = [0_u8; 8192];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let hash = raw
+                .split("\"envelope_hash_hex\":\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap_or("");
+            let secret = "phase0-webhook-secret";
+            let mac = limes_mcp::webhook_mac_hex(secret, hash.as_bytes());
+            let body = match step {
+                0 => format!(r#"{{"approved":true,"mac":"{mac}"}}"#),
+                1 => r#"{"approved":false,"reason":"risk team rejected"}"#.to_owned(),
+                _ => r#"{"approved":true}"#.to_owned(),
             };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1448,7 +1459,9 @@ fn m8_hitl_tty_and_webhook_approvals_preserve_lattice_and_fail_closed() {
         }
     });
 
-    let webhook = HttpWebhookApprover::parse_url(&format!("http://{addr}/approve")).unwrap();
+    let webhook =
+        HttpWebhookApprover::parse_url(&format!("http://{addr}/approve"), "phase0-webhook-secret")
+            .unwrap();
     gw.set_approval_handler(Box::new(webhook));
     let mut bank_wh = Script::new(vec![tool_result(7, json!({"paid": true}))]);
     let wh_ok = gw
@@ -1474,6 +1487,20 @@ fn m8_hitl_tty_and_webhook_approvals_preserve_lattice_and_fail_closed() {
         )
         .unwrap();
     assert_eq!(wh_deny[0]["result"]["limes_decision"], "REQUIRE_APPROVAL");
+
+    let mut bank_plain = Script::new(vec![]);
+    let wh_plain = gw
+        .handle(
+            &call(
+                9,
+                "banking::sepa_payout",
+                json!({"destination_iban": token, "amount": 40}),
+            ),
+            &mut bank_plain,
+        )
+        .unwrap();
+    assert_eq!(wh_plain[0]["result"]["limes_decision"], "REQUIRE_APPROVAL");
+    assert!(bank_plain.seen.is_empty());
     server.join().unwrap();
 }
 
@@ -1776,6 +1803,20 @@ fn m9_envoy_proxy_wasm_real_wasm32_binary_executes_and_blocks_attack() {
         )
         .unwrap();
 
+    linker
+        .func_wrap(
+            "env",
+            "proxy_set_buffer_bytes",
+            |_caller: Caller<'_, EnvoyHostState>,
+             _buf_type: u32,
+             _start: i32,
+             _length: i32,
+             _data: i32,
+             _data_size: i32|
+             -> u32 { 0 },
+        )
+        .unwrap();
+
     let instance = linker.instantiate(&mut store, &module).unwrap();
     let on_configure = instance
         .get_typed_func::<(u32, i32), u32>(&mut store, "proxy_on_configure")
@@ -1794,7 +1835,7 @@ fn m9_envoy_proxy_wasm_real_wasm32_binary_executes_and_blocks_attack() {
     assert_eq!(on_configure.call(&mut store, (1, cfg_len)).unwrap(), 1);
 
     // 1. Safe shell command -> ACTION_CONTINUE (0)
-    let safe_rpc = call(1, "shell::exec", json!({"cmd": "cargo test | rg FAILED"})).to_string();
+    let safe_rpc = call(1, "shell::exec", json!({"cmd": "git status | rg FAILED"})).to_string();
     store.data_mut().request_body = safe_rpc.into_bytes();
     let len1 = store.data().request_body.len() as i32;
     assert_eq!(on_req_headers.call(&mut store, (10, 0, 0)).unwrap(), 0);

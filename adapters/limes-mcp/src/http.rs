@@ -3,10 +3,10 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -160,6 +160,9 @@ pub fn http_roundtrip(
     http_roundtrip_bytes(gateway, raw_request.as_bytes(), upstream)
 }
 
+/// Monotonic counter isolating loopback HTTP requests that omit `Mcp-Session-Id`.
+static LOOPBACK_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 fn http_roundtrip_bytes(
     gateway: &mut McpGateway,
     raw_request: &[u8],
@@ -174,8 +177,12 @@ fn http_roundtrip_bytes(
             return Err(GatewayError::Startup(msg));
         }
     };
+    let effective_session_id: Option<String>;
     if let Some(auth) = gateway.http_auth().cloned() {
-        let now_s = gateway.clock_ms() / 1_000;
+        let now_s = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => elapsed.as_secs(),
+            Err(_) => return Ok(format_unauthorized_response("clock unavailable")),
+        };
         let Some(ref header) = parsed.authorization else {
             return Ok(format_unauthorized_response("missing Authorization header"));
         };
@@ -187,16 +194,33 @@ fn http_roundtrip_bytes(
                 return Ok(format_unauthorized_response(&err.0));
             }
         }
-    }
-    if let Some(session_id) = parsed.session_id.as_deref() {
+        let Some(session_id) = parsed.session_id.as_deref() else {
+            return Ok(format_unauthorized_response("missing Mcp-Session-Id"));
+        };
+        let principal = gateway.principal_id().to_owned();
+        if let Err(err) = gateway.bind_authenticated_session(session_id, &principal) {
+            return Ok(format_unauthorized_response(&err));
+        }
+        effective_session_id = Some(session_id.to_owned());
+    } else if let Some(session_id) = parsed.session_id.as_deref() {
         gateway.set_session_id(session_id);
+        effective_session_id = Some(session_id.to_owned());
+    } else {
+        // Assign a fresh ephemeral session ID so unauthenticated loopback callers
+        // that omit `Mcp-Session-Id` never inherit a prior caller's session/vault (F3).
+        let fresh = format!(
+            "loopback-{}",
+            LOOPBACK_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        gateway.set_session_id(&fresh);
+        effective_session_id = Some(fresh);
     }
     let value: Value = serde_json::from_slice(&parsed.body)
         .map_err(|err| GatewayError::Startup(err.to_string()))?;
     let response = handle_http_body(gateway, &value, upstream)?;
     Ok(format_http_response(
         &response.to_string(),
-        parsed.session_id.as_deref(),
+        effective_session_id.as_deref(),
         parsed.wants_sse,
     ))
 }
@@ -1024,6 +1048,44 @@ policy HttpTest {
                 .pointer("/result/isError")
                 .and_then(Value::as_bool),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn loopback_requests_without_session_id_are_isolated_from_prior_sessions() {
+        let mut gw = make_gateway();
+        let mut upstream = EchoUpstream;
+        let json_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"crm::read","arguments":{}}}"#;
+
+        // First client sets Mcp-Session-Id: sess-a.
+        let req_a = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: sess-a\r\nContent-Length: {}\r\n\r\n{json_body}",
+            json_body.len()
+        );
+        let resp_a = http_roundtrip(&mut gw, &req_a, &mut upstream).unwrap();
+        assert!(resp_a.contains("Mcp-Session-Id: sess-a\r\n"), "{resp_a}");
+
+        // Second client omits Mcp-Session-Id -> MUST NOT inherit `sess-a`!
+        let req_anon_1 = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{json_body}",
+            json_body.len()
+        );
+        let resp_1 = http_roundtrip(&mut gw, &req_anon_1, &mut upstream).unwrap();
+        let sid_1 = gw.session_id().to_owned();
+        assert_ne!(sid_1, "sess-a");
+        assert!(sid_1.starts_with("loopback-"), "{sid_1}");
+        assert!(
+            resp_1.contains(&format!("Mcp-Session-Id: {sid_1}\r\n")),
+            "{resp_1}"
+        );
+
+        // Third anonymous client receives a distinct session ID too.
+        let resp_2 = http_roundtrip(&mut gw, &req_anon_1, &mut upstream).unwrap();
+        let sid_2 = gw.session_id().to_owned();
+        assert_ne!(sid_2, sid_1);
+        assert!(
+            resp_2.contains(&format!("Mcp-Session-Id: {sid_2}\r\n")),
+            "{resp_2}"
         );
     }
 }

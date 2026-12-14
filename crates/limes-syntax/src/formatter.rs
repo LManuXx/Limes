@@ -201,6 +201,9 @@ fn fmt_effect(out: &mut String, eff: &EffectStmt) {
                 MaskSelector::Pattern(pat) => {
                     let _ = write!(out, "pattern \"{}\"", escape_str(pat));
                 }
+                MaskSelector::SecretsAuto => {
+                    out.push_str("secrets_auto");
+                }
             }
             let _ = writeln!(out, " as vault_token({vault_level})");
         }
@@ -208,17 +211,30 @@ fn fmt_effect(out: &mut String, eff: &EffectStmt) {
 }
 
 fn fmt_lattice_spec(out: &mut String, spec: &LatticeSpec) {
-    match (spec.confidentiality, spec.integrity) {
-        (Some(c), Some(i)) => {
-            let _ = write!(out, "confidentiality = {c}, integrity = {i}");
+    let mut need_comma = false;
+    if let Some(c) = spec.confidentiality {
+        let _ = write!(out, "confidentiality = {c}");
+        need_comma = true;
+    }
+    if let Some(i) = spec.integrity {
+        if need_comma {
+            out.push_str(", ");
         }
-        (Some(c), None) => {
-            let _ = write!(out, "confidentiality = {c}");
+        let _ = write!(out, "integrity = {i}");
+        need_comma = true;
+    }
+    if !spec.compartments.is_empty() {
+        if need_comma {
+            out.push_str(", ");
         }
-        (None, Some(i)) => {
-            let _ = write!(out, "integrity = {i}");
+        out.push_str("compartments = [");
+        for (idx, name) in spec.compartments.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "\"{}\"", escape_str(name));
         }
-        (None, None) => {}
+        out.push(']');
     }
 }
 
@@ -269,6 +285,9 @@ fn fmt_expr(out: &mut String, expr: &Expr) {
         }
         Expr::SessionConfidentiality(_) => out.push_str("session.confidentiality"),
         Expr::SessionIntegrity(_) => out.push_str("session.integrity"),
+        Expr::SessionHasCompartment { name, .. } => {
+            let _ = write!(out, "session.has_compartment(\"{}\")", escape_str(name));
+        }
         Expr::CalledBefore { target, .. } => {
             let _ = write!(out, "called_before({target})");
         }

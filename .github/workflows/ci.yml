@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTDOCFLAGS: "-D warnings"
+
+jobs:
+  rust-core:
+    name: Rust Core, Clippy, Docs & Adversarial Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Strict Clippy (zero-panic, zero-unsafe, zero-float)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Full Workspace & Adversarial Tests
+        run: cargo test --workspace
+
+      - name: Documentation check (missing_docs = deny)
+        run: cargo doc --workspace --no-deps
+
+      - name: Build Envoy Proxy-Wasm v0.2.1 Filter (wasm32-unknown-unknown)
+        run: cargo build --release --target wasm32-unknown-unknown --manifest-path adapters/limes-envoy-wasm/Cargo.toml
+
+  sdk-python:
+    name: Python SDK (ctypes -> liblimes_cabi)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build C-ABI shared library
+        run: cargo build --release -p limes-cabi
+
+      - name: Run Python SDK test suite
+        run: PYTHONPATH=bindings/python python3 -m unittest discover -v -s bindings/python/tests
+
+  sdk-node:
+    name: TypeScript / Node.js SDK (@limes-guard/sdk)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build limes binary
+        run: cargo build --release -p limes-cli
+
+      - name: Run Node.js SDK test suite
+        run: node --test bindings/node/test/limes_guard.test.mjs

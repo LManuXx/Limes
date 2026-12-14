@@ -1,0 +1,18 @@
+[package]
+name = "limes-lsp"
+description = "Pure-Rust Language Server Protocol (LSP) engine for .limes policies with real-time syntax, HIR, formal verification diagnostics, formatting, hover, and completion."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+limes-efa.workspace = true
+limes-hir.workspace = true
+limes-syntax.workspace = true
+limes-verify.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

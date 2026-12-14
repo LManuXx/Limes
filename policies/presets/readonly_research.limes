@@ -1,0 +1,53 @@
+policy ReadonlyResearchPreset version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool fs::read {
+    allow_call
+    on_result {
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool git::status {
+    allow_call
+  }
+
+  tool git::diff {
+    allow_call
+  }
+
+  tool web::fetch {
+    allow_call
+    on_result {
+      taint integrity = UNTRUSTED, compartment = "web_research"
+    }
+  }
+
+  rule ReadInsideWorkspace {
+    deny tool fs::read(path)
+      when not path_within(path, "/workspace")
+      message "LIMES: fs::read escapes /workspace."
+  }
+
+  rule DenySensitiveFiles {
+    deny tool fs::read(path)
+      when matches(canonical_path(path), "(^|/)(\\.env(\\..+)?|id_rsa|id_ed25519|.*\\.(pem|key))$")
+      message "LIMES: reading secret/key files is forbidden."
+  }
+
+  rule RequireHttpsWebFetch {
+    deny tool web::fetch(url)
+      when url_scheme(url) != "https"
+      message "LIMES: web::fetch only permits https URLs."
+  }
+
+  rule BlockLocalSsrfHosts {
+    deny tool web::fetch(url)
+      when url_host(url) in ["localhost", "127.0.0.1", "0.0.0.0", "169.254.169.254", "::1"]
+      message "LIMES: loopback and metadata SSRF hosts are forbidden."
+  }
+
+  limit count(web::fetch) <= 25 per session
+    message "LIMES: web::fetch session rate limit reached."
+}

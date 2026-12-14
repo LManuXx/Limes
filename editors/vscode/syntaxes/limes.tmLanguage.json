@@ -1,0 +1,69 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "LIMES",
+  "scopeName": "source.limes",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#keywords" },
+    { "include": "#lattice" },
+    { "include": "#builtins" },
+    { "include": "#numbers" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.limes", "match": "//.*$" },
+        { "name": "comment.block.limes", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.limes",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        { "name": "constant.character.escape.limes", "match": "\\\\." }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.limes",
+          "match": "\\b(policy|version|default|pin_schemas|import|tool|resource|prompt|sampling|allow_call|clearance|hydrate|fields|pattern|secrets_auto|on_result|on_error|taint|commit_history|mask|as|vault_token|confidentiality|integrity|compartment|compartments|rule|when|message|limit|count|sum|per|scope|session|principal|global|allow|deny|require_approval|and|or|not|in)\\b"
+        },
+        {
+          "name": "constant.language.boolean.limes",
+          "match": "\\b(true|false)\\b"
+        }
+      ]
+    },
+    "lattice": {
+      "patterns": [
+        {
+          "name": "constant.language.lattice.limes",
+          "match": "\\b(PUBLIC|INTERNAL|CONFIDENTIAL|PII|SECRET|UNTRUSTED|EXTERNAL_VERIFIED|TRUSTED_USER|SYSTEM)\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.limes",
+          "match": "\\b(called_before|has_vault_label|has_compartment|email_domains|url_host|url_scheme|canonical_path|path_within|starts_with|ends_with|matches|len|shell_commands|shell_no_subshell|shell_no_network|shell_paths_within)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        { "name": "constant.numeric.duration.limes", "match": "\\b[0-9]+[smhd]\\b" },
+        { "name": "constant.numeric.fixed.limes", "match": "-?\\b[0-9]+(\\.[0-9]+)?\\b" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.limes", "match": "(::|==|!=|<=|>=|<|>|=)" }
+      ]
+    }
+  }
+}

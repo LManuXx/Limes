@@ -6,7 +6,8 @@
 
 use limes_efa::{EfaProgram, VaultLabelLookup};
 use limes_extractors::{
-    canonical_lexical_path, email_domains_all_in, extract_url_host, extract_url_scheme, path_within,
+    canonical_lexical_path, email_domains_all_in, extract_url_host, extract_url_scheme,
+    path_within, shell_commands_in, shell_no_network, shell_no_subshell, shell_paths_within,
 };
 use limes_hir::{HirConst, HirExpr, HirLimitMetric, HirScalar};
 use limes_syntax::CompOp;
@@ -44,8 +45,10 @@ pub(crate) struct CEffect {
     pub index: u16,
     pub result_conf: Option<u8>,
     pub result_integ: Option<u8>,
+    pub result_comp: u32,
     pub error_conf: Option<u8>,
     pub error_integ: Option<u8>,
+    pub error_comp: u32,
     pub history_bit: Option<u16>,
     pub commit: CommitMode,
 }
@@ -72,6 +75,7 @@ pub(crate) enum CExpr {
     SessionInteg { op: CompOp, level: u8 },
     ConfIn(Vec<u8>),
     IntegIn(Vec<u8>),
+    HasCompartment(u32),
     History(Option<u16>),
     Atom(u16),
 }
@@ -131,8 +135,10 @@ pub(crate) fn compile_policy(program: &EfaProgram) -> Result<CompiledPolicy, Cod
             index,
             result_conf: cap.on_result.taint_conf.map(|c| c as u8),
             result_integ: cap.on_result.taint_integ.map(|c| c as u8),
+            result_comp: cap.on_result.taint_compartments.0,
             error_conf: cap.on_error.taint_conf.map(|c| c as u8),
             error_integ: cap.on_error.taint_integ.map(|c| c as u8),
+            error_comp: cap.on_error.taint_compartments.0,
             history_bit: cap.history_bit.map(|b| b.0),
             commit,
         });
@@ -204,6 +210,7 @@ fn compile_expr(
         HirExpr::SessionIntegIn(levels) => {
             CExpr::IntegIn(levels.iter().map(|l| *l as u8).collect())
         }
+        HirExpr::SessionHasCompartment(bit_mask) => CExpr::HasCompartment(*bit_mask),
         HirExpr::CalledBefore(target) => {
             CExpr::History(program.layout.history_bit_for(target).map(|b| b.0))
         }
@@ -535,6 +542,24 @@ fn eval_host_atom(
         } => {
             let value = eval_const(operand, payload)?;
             Ok(candidates.iter().any(|c| c == &value))
+        }
+        HirExpr::ShellCommandsIn {
+            command,
+            allowed_commands,
+        } => {
+            let cmd = eval_string(command, payload)?;
+            let refs: Vec<&str> = allowed_commands.iter().map(String::as_str).collect();
+            shell_commands_in(&cmd, &refs)
+        }
+        HirExpr::ShellNoSubshell(command) => shell_no_subshell(&eval_string(command, payload)?),
+        HirExpr::ShellNoNetwork(command) => shell_no_network(&eval_string(command, payload)?),
+        HirExpr::ShellPathsWithin {
+            command,
+            sandbox_root,
+        } => {
+            let cmd = eval_string(command, payload)?;
+            let root = eval_string(sandbox_root, payload)?;
+            shell_paths_within(&cmd, &root)
         }
         _ => Ok(false),
     }

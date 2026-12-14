@@ -1,0 +1,42 @@
+{
+  "name": "limes-lang",
+  "displayName": "LIMES Policy Language",
+  "description": "Syntax highlighting and real-time formal verification LSP integration for .limes AI agent security policies.",
+  "version": "0.1.0",
+  "publisher": "limes-project",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "limes",
+        "aliases": ["LIMES", "limes"],
+        "extensions": [".limes"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "limes",
+        "scopeName": "source.limes",
+        "path": "./syntaxes/limes.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "LIMES",
+      "properties": {
+        "limes.server.path": {
+          "type": "string",
+          "default": "limes",
+          "description": "Path to the `limes` CLI binary invoked with `limes lsp`."
+        }
+      }
+    }
+  }
+}

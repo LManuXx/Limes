@@ -193,11 +193,8 @@ pub fn parse_jsonrpc_call(item: &Value) -> Result<ParsedRpcCall, String> {
             })
         }
         "resources/read" | "resources/subscribe" => {
-            let target = resolve_optional_target(
-                params_obj,
-                &["target", "name", "uri"],
-                "mcp::resource",
-            )?;
+            let target =
+                resolve_optional_target(params_obj, &["target", "name", "uri"], "mcp::resource")?;
             Ok(ParsedRpcCall {
                 id,
                 kind: CapabilityKind::Resource,
@@ -228,8 +225,7 @@ pub fn parse_jsonrpc_call(item: &Value) -> Result<ParsedRpcCall, String> {
             })
         }
         "sampling/createMessage" => {
-            let target =
-                resolve_optional_target(params_obj, &["target", "name"], "mcp::sampling")?;
+            let target = resolve_optional_target(params_obj, &["target", "name"], "mcp::sampling")?;
             Ok(ParsedRpcCall {
                 id,
                 kind: CapabilityKind::Sampling,

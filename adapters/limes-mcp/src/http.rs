@@ -9,6 +9,8 @@ use serde_json::Value;
 use crate::gateway::{GatewayError, McpGateway, McpUpstream};
 
 const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
+const MAX_HEADER_BYTES: usize = 16_384;
+const MAX_SESSION_ID_BYTES: usize = 128;
 
 /// Remote Streamable HTTP MCP upstream sending `POST` requests over HTTP/1.1.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,8 +79,8 @@ impl HttpUpstream {
 
 impl McpUpstream for HttpUpstream {
     fn exchange(&mut self, request: &Value) -> Result<Value, GatewayError> {
-        let body =
-            serde_json::to_string(request).map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        let body = serde_json::to_string(request)
+            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
         let mut stream = TcpStream::connect(&self.addr)
             .map_err(|err| GatewayError::Upstream(err.to_string()))?;
         let raw_req = format!(
@@ -159,6 +161,20 @@ fn http_roundtrip_bytes(
             return Err(GatewayError::Startup(msg));
         }
     };
+    if let Some(auth) = gateway.http_auth().cloned() {
+        let now_s = gateway.clock_ms() / 1_000;
+        let Some(ref header) = parsed.authorization else {
+            return Ok(format_unauthorized_response("missing Authorization header"));
+        };
+        match auth.verify_authorization_header(header, now_s) {
+            Ok(verified) => {
+                gateway.set_principal_id(verified.principal_id);
+            }
+            Err(err) => {
+                return Ok(format_unauthorized_response(&err.0));
+            }
+        }
+    }
     if let Some(session_id) = parsed.session_id.as_deref() {
         gateway.set_session_id(session_id);
     }
@@ -289,25 +305,55 @@ enum HttpParseError {
 
 struct ParsedHttpRequest {
     session_id: Option<String>,
+    authorization: Option<String>,
     wants_sse: bool,
     body: Vec<u8>,
 }
 
 fn parse_http_request(raw: &[u8]) -> Result<ParsedHttpRequest, HttpParseError> {
     let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        if raw.len() > MAX_HEADER_BYTES {
+            return Err(HttpParseError::Malformed(
+                "HTTP headers exceed 16 KiB limit".to_owned(),
+            ));
+        }
         return Err(HttpParseError::Incomplete);
     };
+    if split > MAX_HEADER_BYTES {
+        return Err(HttpParseError::Malformed(
+            "HTTP headers exceed 16 KiB limit".to_owned(),
+        ));
+    }
     let head_bytes = raw.get(..split).unwrap_or(&[]);
     let rest_bytes = raw.get(split + 4..).unwrap_or(&[]);
     let head = std::str::from_utf8(head_bytes)
         .map_err(|_| HttpParseError::Malformed("non-UTF8 HTTP headers".to_owned()))?;
 
+    let mut lines = head.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return Err(HttpParseError::Malformed("empty HTTP request".to_owned()));
+    };
+    let mut parts = request_line.split(' ');
+    let (Some(method), Some(target), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(HttpParseError::Malformed(
+            "malformed HTTP request line".to_owned(),
+        ));
+    };
+    if method != "POST" || !target.starts_with('/') || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return Err(HttpParseError::Malformed(
+            "only POST /... HTTP/1.1 requests are supported".to_owned(),
+        ));
+    }
+
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     let mut session_id: Option<String> = None;
+    let mut authorization: Option<String> = None;
     let mut accept_values: Vec<String> = Vec::new();
 
-    for line in head.split("\r\n").skip(1) {
+    for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
@@ -318,6 +364,18 @@ fn parse_http_request(raw: &[u8]) -> Result<ParsedHttpRequest, HttpParseError> {
                 let len = val.parse::<usize>().map_err(|_| {
                     HttpParseError::Malformed("invalid Content-Length header".to_owned())
                 })?;
+                if len > MAX_HTTP_BODY_BYTES {
+                    return Err(HttpParseError::Malformed(
+                        "Content-Length exceeds 1 MiB limit".to_owned(),
+                    ));
+                }
+                if let Some(prev) = content_length
+                    && prev != len
+                {
+                    return Err(HttpParseError::Malformed(
+                        "conflicting Content-Length headers rejected (anti-smuggling)".to_owned(),
+                    ));
+                }
                 content_length = Some(len);
             }
             "transfer-encoding" => {
@@ -331,7 +389,22 @@ fn parse_http_request(raw: &[u8]) -> Result<ParsedHttpRequest, HttpParseError> {
             }
             "mcp-session-id" => {
                 if !val.is_empty() {
+                    if val.len() > MAX_SESSION_ID_BYTES
+                        || val.contains("..")
+                        || !val.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                        })
+                    {
+                        return Err(HttpParseError::Malformed(
+                            "invalid Mcp-Session-Id header".to_owned(),
+                        ));
+                    }
                     session_id = Some(val.to_owned());
+                }
+            }
+            "authorization" => {
+                if !val.is_empty() {
+                    authorization = Some(val.to_owned());
                 }
             }
             "accept" => {
@@ -339,6 +412,12 @@ fn parse_http_request(raw: &[u8]) -> Result<ParsedHttpRequest, HttpParseError> {
             }
             _ => {}
         }
+    }
+
+    if is_chunked && content_length.is_some() {
+        return Err(HttpParseError::Malformed(
+            "both Transfer-Encoding and Content-Length present (anti-smuggling)".to_owned(),
+        ));
     }
 
     let body = if is_chunked {
@@ -360,9 +439,27 @@ fn parse_http_request(raw: &[u8]) -> Result<ParsedHttpRequest, HttpParseError> {
 
     Ok(ParsedHttpRequest {
         session_id,
+        authorization,
         wants_sse: prefers_sse(&accept_values),
         body,
     })
+}
+
+fn format_unauthorized_response(reason: &str) -> String {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": Value::Null,
+        "error": {
+            "code": -32001,
+            "message": format!("LIMES_UNAUTHORIZED: {reason}"),
+        }
+    })
+    .to_string();
+    format!(
+        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nWWW-Authenticate: Bearer realm=\"limes\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
 }
 
 fn decode_chunked(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>, String> {
@@ -381,8 +478,8 @@ fn decode_chunked(data: &[u8]) -> Result<Option<(Vec<u8>, usize)>, String> {
         if hex_part.is_empty() {
             return Err("empty chunk size".to_owned());
         }
-        let chunk_len = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| "invalid hex chunk size".to_owned())?;
+        let chunk_len =
+            usize::from_str_radix(hex_part, 16).map_err(|_| "invalid hex chunk size".to_owned())?;
         pos = pos.saturating_add(line_end).saturating_add(2);
         if chunk_len == 0 {
             loop {
@@ -530,17 +627,14 @@ fn read_http_response(stream: &mut TcpStream) -> Result<ParsedHttpResponse, Gate
     }
 }
 
-fn try_parse_http_response(
-    raw: &[u8],
-    eof: bool,
-) -> Result<Option<ParsedHttpResponse>, String> {
+fn try_parse_http_response(raw: &[u8], eof: bool) -> Result<Option<ParsedHttpResponse>, String> {
     let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Ok(None);
     };
     let head_bytes = raw.get(..split).unwrap_or(&[]);
     let rest_bytes = raw.get(split + 4..).unwrap_or(&[]);
-    let head = std::str::from_utf8(head_bytes)
-        .map_err(|_| "non-UTF8 HTTP response headers".to_owned())?;
+    let head =
+        std::str::from_utf8(head_bytes).map_err(|_| "non-UTF8 HTTP response headers".to_owned())?;
     let mut lines = head.split("\r\n");
     let status_line = lines
         .next()
@@ -631,16 +725,13 @@ fn parse_sse_json(body: &[u8], expected_id: Option<&Value>) -> Result<Value, Gat
     }
     if !data_lines.is_empty() {
         let joined = data_lines.join("\n");
-        let value: Value = serde_json::from_str(&joined)
-            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        let value: Value =
+            serde_json::from_str(&joined).map_err(|err| GatewayError::Upstream(err.to_string()))?;
         events.push(value);
     }
 
     if let Some(id) = expected_id
-        && let Some(matched) = events
-            .iter()
-            .find(|ev| ev.get("id") == Some(id))
-            .cloned()
+        && let Some(matched) = events.iter().find(|ev| ev.get("id") == Some(id)).cloned()
     {
         return Ok(matched);
     }
@@ -711,8 +802,7 @@ policy HttpTest {
     fn http_roundtrip_handles_session_id_and_sse_negotiation() {
         let mut gw = make_gateway();
         let mut upstream = EchoUpstream;
-        let json_body =
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"crm::read","arguments":{}}}"#;
+        let json_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"crm::read","arguments":{}}}"#;
 
         let sse_req = format!(
             "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: sess-42\r\nAccept: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
@@ -808,7 +898,9 @@ policy HttpTest {
         }
         let responses = reply.unwrap_or_else(|| panic!("serve_http unreachable: {last_err:?}"));
         assert_eq!(
-            responses[0].pointer("/result/content/0/text").and_then(Value::as_str),
+            responses[0]
+                .pointer("/result/content/0/text")
+                .and_then(Value::as_str),
             Some("called:crm::read")
         );
 
@@ -821,7 +913,9 @@ policy HttpTest {
         });
         let denied_resp = frontend_gw.handle(&denied, &mut http_upstream).unwrap();
         assert_eq!(
-            denied_resp[0].pointer("/result/isError").and_then(Value::as_bool),
+            denied_resp[0]
+                .pointer("/result/isError")
+                .and_then(Value::as_bool),
             Some(true)
         );
     }

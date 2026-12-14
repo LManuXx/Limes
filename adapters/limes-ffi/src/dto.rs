@@ -297,13 +297,94 @@ impl AuditExportResponse {
     }
 }
 
+/// Request payload accepted by `endorse_session` (M6.1/M9).
+#[derive(Debug, Clone, Deserialize)]
+pub struct EndorseSessionRequest {
+    /// Target session identifier.
+    pub session_id: String,
+    /// Authenticated principal recording the endorsement.
+    pub principal_id: String,
+    /// Monotonic endorsement sequence number.
+    pub sequence_no: u64,
+    /// Target integrity level (`UNTRUSTED`, `EXTERNAL_VERIFIED`, `INTERNAL`, `TRUSTED_USER`, `SYSTEM`).
+    pub target_integrity: limes_types::IntegrityLevel,
+    /// Bitmask of compartments to clear (`0` keeps all).
+    #[serde(default)]
+    pub clear_compartments: u32,
+    /// Audit reason string.
+    pub reason: String,
+    /// Host timestamp in Unix milliseconds.
+    pub timestamp_ms: u64,
+    /// 128-character hex-encoded Ed25519 signature over the endorsement payload.
+    pub signature_hex: String,
+}
+
+/// Request payload accepted by `fork_session` (M6.1/M9).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForkSessionRequest {
+    /// Parent session identifier whose confidentiality is inherited.
+    pub parent_session_id: String,
+    /// New child session identifier isolated in integrity.
+    pub child_session_id: String,
+}
+
+/// Response returned by `endorse_session`, `fork_session`, and `session_label`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionLabelResponse {
+    /// Whether the operation succeeded.
+    pub ok: bool,
+    /// Ambient confidentiality level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidentiality: Option<String>,
+    /// Ambient integrity level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<String>,
+    /// Active compartment bitmask.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compartments: Option<u32>,
+    /// Fail-closed verdict on failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
+    /// Diagnostic error message on failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl SessionLabelResponse {
+    /// Builds a successful label response.
+    #[must_use]
+    pub fn success(label: limes_types::SecurityLabel) -> Self {
+        Self {
+            ok: true,
+            confidentiality: Some(label.confidentiality.as_str().to_owned()),
+            integrity: Some(label.integrity.as_str().to_owned()),
+            compartments: Some(label.compartments.0),
+            verdict: None,
+            error: None,
+        }
+    }
+
+    /// Builds a fail-closed error response.
+    #[must_use]
+    pub fn failure(error: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            confidentiality: None,
+            integrity: None,
+            compartments: None,
+            verdict: Some(Verdict::Deny),
+            error: Some(error.into()),
+        }
+    }
+}
+
 /// Parses a 64-character hex string into an Ed25519 [`SigningKey`].
 ///
 /// # Errors
 /// Returns an error if the string is invalid hex or not 32 bytes.
 pub fn parse_signing_key_hex(hex_str: &str) -> Result<SigningKey, String> {
-    let bytes = hex::decode(hex_str.trim())
-        .map_err(|err| format!("invalid signing_key_hex: {err}"))?;
+    let bytes =
+        hex::decode(hex_str.trim()).map_err(|err| format!("invalid signing_key_hex: {err}"))?;
     let key_bytes: [u8; 32] = bytes
         .try_into()
         .map_err(|_| "signing_key_hex must decode to exactly 32 bytes".to_owned())?;

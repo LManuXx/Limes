@@ -1,0 +1,27 @@
+[package]
+name = "limes-envoy-wasm"
+description = "Deployable Proxy-Wasm v0.2.1 HTTP L7 filter for Envoy and Istio compiled directly to wasm32-unknown-unknown."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+authors = ["Manuel Neto Romero"]
+license = "Apache-2.0"
+
+[workspace]
+
+[lib]
+name = "limes_envoy_wasm"
+crate-type = ["cdylib"]
+
+[dependencies]
+limes-efa = { path = "../../crates/limes-efa" }
+limes-hir = { path = "../../crates/limes-hir" }
+limes-types = { path = "../../crates/limes-types" }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

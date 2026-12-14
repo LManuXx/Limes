@@ -1,0 +1,502 @@
+//! Deterministic POSIX shell lexical/AST analyzer for **LIMES** (M6.2).
+//!
+//! Performs zero host execution and operates fail-closed on malformed quotes,
+//! NUL bytes, variable-expanded command names, subshell substitutions, and
+//! obfuscated execution primitives (`eval`, `bash -c`, `base64 -d | sh`).
+
+use limes_types::LimesError;
+
+use crate::path::path_within;
+
+/// Known network / data-exfiltration command basenames.
+const NETWORK_COMMANDS: &[&str] = &[
+    "curl", "wget", "nc", "ncat", "netcat", "socat", "ssh", "scp", "sftp", "rsync", "ftp",
+    "telnet", "dig", "nslookup", "host", "ping", "nmap", "http", "xh", "tftp", "lynx", "w3m",
+];
+
+/// Dynamic shell/interpreter execution primitives that defeat static command
+/// allowlisting if permitted unchecked.
+const OBFUSCATION_COMMANDS: &[&str] = &[
+    "eval", "exec", "source", ".", "sh", "bash", "zsh", "dash", "ksh", "csh", "fish", "env",
+    "xargs", "command", "builtin", "sudo", "su", "doas", "nohup", "timeout", "stdbuf", "nice",
+    "chroot", "nsenter", "strace", "ltrace", "gdb",
+];
+
+/// Structural analysis of a POSIX shell command string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellAnalysis {
+    /// Canonical basenames of every executable invoked in the command.
+    pub commands: Vec<String>,
+    /// All non-command arguments and redirection targets extracted.
+    pub args: Vec<String>,
+    /// Whether command substitution (`$(...)`, `` `...` ``), process
+    /// substitution (`<(...)`), or subshell grouping `(...)` was detected.
+    pub has_subshell: bool,
+    /// Whether I/O redirection (`>`, `>>`, `<`, `<<`) was detected.
+    pub has_redirection: bool,
+    /// Whether dynamic execution / obfuscation (`eval`, `sh`, `$CMD`, `$IFS`)
+    /// was detected.
+    pub has_obfuscation: bool,
+    /// Whether a known network/exfiltration utility or `/dev/tcp` device was
+    /// detected.
+    pub has_network: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellToken {
+    Word(String),
+    Separator,
+    Redirect,
+    SubshellMarker,
+}
+
+/// Parses and analyzes a POSIX shell command string without executing anything.
+///
+/// # Security Properties (Fail-Closed)
+/// - Rejects empty commands, NUL bytes, control characters (other than `\t`,
+///   `\n`, `\r`), unbalanced quotes, and dangling escape backslashes.
+/// - Detects command substitution (`$(...)` and backticks) even inside double
+///   quotes.
+/// - Flags variable-expanded command names (e.g. `$CMD`, `${SHELL}`) and
+///   `$IFS` smuggling as obfuscation.
+///
+/// # Errors
+/// Returns [`LimesError::ExtractorFailure`] if the shell syntax is malformed.
+pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
+    if raw.trim().is_empty() {
+        return Err(shell_err("empty shell command"));
+    }
+    if raw
+        .bytes()
+        .any(|b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7F)
+    {
+        return Err(shell_err(
+            "NUL or control characters are forbidden in shell commands",
+        ));
+    }
+
+    let (tokens, mut has_subshell, mut has_obfuscation) = tokenize_shell(raw)?;
+    let mut commands = Vec::new();
+    let mut args = Vec::new();
+    let mut has_redirection = false;
+    let mut has_network = false;
+
+    let mut expect_command = true;
+    let mut expect_redirect_target = false;
+
+    for token in tokens {
+        match token {
+            ShellToken::Separator => {
+                if expect_redirect_target {
+                    return Err(shell_err("redirection missing target path"));
+                }
+                expect_command = true;
+            }
+            ShellToken::Redirect => {
+                has_redirection = true;
+                expect_redirect_target = true;
+            }
+            ShellToken::SubshellMarker => {
+                has_subshell = true;
+            }
+            ShellToken::Word(word) => {
+                if word.contains("/dev/tcp/") || word.contains("/dev/udp/") {
+                    has_network = true;
+                }
+                if word.contains("$IFS") || word.contains("${IFS") {
+                    has_obfuscation = true;
+                }
+
+                if expect_redirect_target {
+                    args.push(word);
+                    expect_redirect_target = false;
+                    continue;
+                }
+
+                if expect_command {
+                    // Leading VAR=value environment assignment before command.
+                    if let Some((_, rhs)) = split_env_assignment(&word) {
+                        if rhs.contains("/dev/tcp/") || rhs.contains("/dev/udp/") {
+                            has_network = true;
+                        }
+                        if rhs.contains("$(") || rhs.contains('`') || rhs.contains("$IFS") {
+                            has_obfuscation = true;
+                        }
+                        if !rhs.is_empty() {
+                            args.push(rhs.to_owned());
+                        }
+                        continue;
+                    }
+                    if word.starts_with('$') || word.contains("${") {
+                        has_obfuscation = true;
+                    }
+                    let base = command_basename(&word);
+                    if NETWORK_COMMANDS.contains(&base) {
+                        has_network = true;
+                    }
+                    if OBFUSCATION_COMMANDS.contains(&base) {
+                        has_obfuscation = true;
+                    }
+                    commands.push(base.to_owned());
+                    expect_command = false;
+                } else {
+                    args.push(word);
+                }
+            }
+        }
+    }
+
+    if expect_redirect_target {
+        return Err(shell_err("trailing redirection without target"));
+    }
+    if commands.is_empty() {
+        return Err(shell_err("no executable command found"));
+    }
+
+    Ok(ShellAnalysis {
+        commands,
+        args,
+        has_subshell,
+        has_redirection,
+        has_obfuscation,
+        has_network,
+    })
+}
+
+/// Returns `Ok(true)` iff every executable in `cmd` is explicitly listed in
+/// `allowed`, with no subshells and no obfuscated execution primitives.
+///
+/// # Errors
+/// Returns [`LimesError::ExtractorFailure`] if `cmd` cannot be parsed.
+pub fn shell_commands_in(cmd: &str, allowed: &[&str]) -> Result<bool, LimesError> {
+    let analysis = analyze_shell_command(cmd)?;
+    if analysis.has_subshell || analysis.has_obfuscation {
+        return Ok(false);
+    }
+    Ok(analysis
+        .commands
+        .iter()
+        .all(|c| allowed.contains(&c.as_str())))
+}
+
+/// Returns `Ok(true)` iff `cmd` contains no subshells, command substitutions,
+/// or obfuscated execution primitives.
+///
+/// # Errors
+/// Returns [`LimesError::ExtractorFailure`] if `cmd` cannot be parsed.
+pub fn shell_no_subshell(cmd: &str) -> Result<bool, LimesError> {
+    let analysis = analyze_shell_command(cmd)?;
+    Ok(!analysis.has_subshell && !analysis.has_obfuscation)
+}
+
+/// Returns `Ok(true)` iff `cmd` invokes no known network/exfiltration utility,
+/// does not access `/dev/tcp` or `/dev/udp`, and contains no subshells or
+/// obfuscation.
+///
+/// # Errors
+/// Returns [`LimesError::ExtractorFailure`] if `cmd` cannot be parsed.
+pub fn shell_no_network(cmd: &str) -> Result<bool, LimesError> {
+    let analysis = analyze_shell_command(cmd)?;
+    Ok(!analysis.has_network && !analysis.has_subshell && !analysis.has_obfuscation)
+}
+
+/// Returns `Ok(true)` iff every path-like argument and redirection target in
+/// `cmd` stays strictly inside `sandbox_root`, with no subshells, home
+/// expansion (`~`), variable-expanded paths (`$HOME`), or obfuscation.
+///
+/// # Errors
+/// Returns [`LimesError::ExtractorFailure`] if `cmd` or `sandbox_root` is
+/// malformed.
+pub fn shell_paths_within(cmd: &str, sandbox_root: &str) -> Result<bool, LimesError> {
+    let analysis = analyze_shell_command(cmd)?;
+    if analysis.has_subshell || analysis.has_obfuscation {
+        return Ok(false);
+    }
+
+    for arg in &analysis.args {
+        // Any variable expansion in arguments could expand to an arbitrary
+        // path outside the sandbox (e.g. `P=/etc/passwd cat $P` or `$HOME`).
+        if arg.contains('$') {
+            return Ok(false);
+        }
+        let Some(path_val) = extract_path_value(arg) else {
+            continue;
+        };
+        if path_val.starts_with('~') || path_val.contains('\\') {
+            return Ok(false);
+        }
+        let candidate = if path_val.starts_with('/') {
+            path_val.to_owned()
+        } else {
+            let trimmed_root = sandbox_root.trim_end_matches('/');
+            format!("{trimmed_root}/{path_val}")
+        };
+        if !path_within(&candidate, sandbox_root)? {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
+fn extract_path_value(arg: &str) -> Option<&str> {
+    if arg.starts_with('-') {
+        if let Some((_, val)) = arg.split_once('=') {
+            return looks_like_path_raw(val).then_some(val);
+        }
+        // Attached short-flag paths such as `-C/etc`, `-o/tmp/pwn`, `-f../../etc/passwd`.
+        if let Some(idx) = arg.find(['/', '~', '\\']) {
+            let val = arg.get(idx..)?;
+            return looks_like_path_raw(val).then_some(val);
+        }
+        if let Some(idx) = arg.find("..") {
+            let val = arg.get(idx..)?;
+            return looks_like_path_raw(val).then_some(val);
+        }
+        return None;
+    }
+    looks_like_path_raw(arg).then_some(arg)
+}
+
+fn looks_like_path_raw(s: &str) -> bool {
+    s.starts_with('/')
+        || s.starts_with('~')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s == ".."
+        || s.contains('/')
+        || s.contains('\\')
+        || s.contains("$HOME")
+        || s.contains("${HOME")
+}
+
+fn split_env_assignment(word: &str) -> Option<(&str, &str)> {
+    let (lhs, rhs) = word.split_once('=')?;
+    let mut chars = lhs.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Some((lhs, rhs))
+    } else {
+        None
+    }
+}
+
+fn command_basename(word: &str) -> &str {
+    match word.rsplit_once('/') {
+        Some((_, base)) if !base.is_empty() => base,
+        _ => word,
+    }
+}
+
+fn tokenize_shell(raw: &str) -> Result<(Vec<ShellToken>, bool, bool), LimesError> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut has_word = false;
+    let mut has_subshell = false;
+    let mut has_obfuscation = false;
+
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            ' ' | '\t' | '\r' => {
+                flush_word(&mut tokens, &mut current, &mut has_word);
+            }
+            '\n' | ';' => {
+                flush_word(&mut tokens, &mut current, &mut has_word);
+                tokens.push(ShellToken::Separator);
+            }
+            '|' => {
+                flush_word(&mut tokens, &mut current, &mut has_word);
+                let _ = chars.next_if_eq(&'|');
+                tokens.push(ShellToken::Separator);
+            }
+            '&' => {
+                flush_word(&mut tokens, &mut current, &mut has_word);
+                if chars.next_if_eq(&'>').is_some() {
+                    tokens.push(ShellToken::Redirect);
+                } else {
+                    let _ = chars.next_if_eq(&'&');
+                    tokens.push(ShellToken::Separator);
+                }
+            }
+            '>' => {
+                flush_word(&mut tokens, &mut current, &mut has_word);
+                if chars.next_if_eq(&'(').is_some() {
+                    has_subshell = true;
+                    tokens.push(ShellToken::SubshellMarker);
+                } else {
+                    let _ = chars.next_if_eq(&'>');
+                    tokens.push(ShellToken::Redirect);
+                }
+            }
+            '<' => {
+                flush_word(&mut tokens, &mut current, &mut has_word);
+                if chars.next_if_eq(&'(').is_some() {
+                    has_subshell = true;
+                    tokens.push(ShellToken::SubshellMarker);
+                } else {
+                    let _ = chars.next_if_eq(&'<');
+                    tokens.push(ShellToken::Redirect);
+                }
+            }
+            '(' | ')' => {
+                flush_word(&mut tokens, &mut current, &mut has_word);
+                has_subshell = true;
+                tokens.push(ShellToken::SubshellMarker);
+            }
+            '`' => {
+                has_subshell = true;
+                tokens.push(ShellToken::SubshellMarker);
+            }
+            '\'' => {
+                has_word = true;
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    if inner == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    current.push(inner);
+                }
+                if !closed {
+                    return Err(shell_err("unterminated single-quoted string"));
+                }
+            }
+            '"' => {
+                has_word = true;
+                let mut closed = false;
+                while let Some(inner) = chars.next() {
+                    match inner {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => {
+                            let Some(escaped) = chars.next() else {
+                                return Err(shell_err("dangling backslash inside double quotes"));
+                            };
+                            current.push(escaped);
+                        }
+                        '$' if chars.peek() == Some(&'(') => {
+                            has_subshell = true;
+                            current.push('$');
+                        }
+                        '`' => {
+                            has_subshell = true;
+                            current.push('`');
+                        }
+                        other => current.push(other),
+                    }
+                }
+                if !closed {
+                    return Err(shell_err("unterminated double-quoted string"));
+                }
+            }
+            '\\' => {
+                let Some(escaped) = chars.next() else {
+                    return Err(shell_err("dangling escape backslash"));
+                };
+                has_word = true;
+                current.push(escaped);
+            }
+            '$' => {
+                has_word = true;
+                if chars.peek() == Some(&'(') {
+                    has_subshell = true;
+                } else if matches!(chars.peek(), Some(&'\'' | &'"')) {
+                    // ANSI-C quoting ($'\x72\x6d') or locale quoting ($"...") can
+                    // smuggle arbitrary hex/octal escapes for commands or paths.
+                    has_obfuscation = true;
+                }
+                current.push('$');
+            }
+            '#' if !has_word => {
+                // Comment until newline.
+                for inner in chars.by_ref() {
+                    if inner == '\n' {
+                        tokens.push(ShellToken::Separator);
+                        break;
+                    }
+                }
+            }
+            other => {
+                // Handle fd-prefixed redirection like `2>/dev/null`.
+                if !has_word && other.is_ascii_digit() && matches!(chars.peek(), Some(&'>' | &'<'))
+                {
+                    let Some(op) = chars.next() else {
+                        return Err(shell_err("unexpected end of redirection"));
+                    };
+                    if op == '>' {
+                        let _ = chars.next_if_eq(&'>');
+                    } else {
+                        let _ = chars.next_if_eq(&'<');
+                    }
+                    tokens.push(ShellToken::Redirect);
+                    continue;
+                }
+                has_word = true;
+                current.push(other);
+            }
+        }
+    }
+
+    flush_word(&mut tokens, &mut current, &mut has_word);
+    // Flag `python -c` / `node -e` / `perl -e` inline code execution as obfuscation.
+    if contains_inline_interpreter_exec(&tokens) {
+        has_obfuscation = true;
+    }
+
+    Ok((tokens, has_subshell, has_obfuscation))
+}
+
+fn contains_inline_interpreter_exec(tokens: &[ShellToken]) -> bool {
+    let mut active_interpreter = false;
+    let mut active_find = false;
+    for tok in tokens {
+        match tok {
+            ShellToken::Separator => {
+                active_interpreter = false;
+                active_find = false;
+            }
+            ShellToken::Word(w) => {
+                let base = command_basename(w);
+                if base.starts_with("python")
+                    || matches!(base, "node" | "perl" | "ruby" | "php" | "awk" | "gawk")
+                {
+                    active_interpreter = true;
+                } else if base == "find" {
+                    active_find = true;
+                } else if (active_interpreter
+                    && matches!(w.as_str(), "-c" | "-e" | "-r" | "--eval" | "-p" | "--print"))
+                    || (active_find
+                        && matches!(
+                            w.as_str(),
+                            "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete"
+                        ))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn flush_word(tokens: &mut Vec<ShellToken>, current: &mut String, has_word: &mut bool) {
+    if *has_word {
+        let word = core::mem::take(current);
+        tokens.push(ShellToken::Word(word));
+        *has_word = false;
+    }
+}
+
+fn shell_err(reason: &str) -> LimesError {
+    LimesError::ExtractorFailure {
+        extractor: "shell",
+        reason: reason.to_owned(),
+    }
+}

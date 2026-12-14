@@ -424,10 +424,14 @@ impl Parser<'_> {
                         let (pat, _) = self.expect_string("regex pattern string")?;
                         MaskSelector::Pattern(pat)
                     }
+                    TokenKind::KwSecretsAuto => {
+                        let _ = self.advance();
+                        MaskSelector::SecretsAuto
+                    }
                     _ => {
                         return Err(self.err_at(
                             selector_tok.span,
-                            "expected 'fields' or 'pattern' after 'mask'",
+                            "expected 'fields', 'pattern', or 'secrets_auto' after 'mask'",
                         ));
                     }
                 };
@@ -452,52 +456,90 @@ impl Parser<'_> {
 
     fn parse_lattice_spec(&mut self) -> Result<LatticeSpec, SyntaxError> {
         let first = self.peek().clone();
-        match first.kind {
-            TokenKind::KwConfidentiality => {
-                let _ = self.advance();
-                self.expect_kind(&TokenKind::Assign, "'=' after 'confidentiality'")?;
-                let (conf, mut end_span) = self.parse_conf_level()?;
-                let integ = if matches!(self.peek().kind, TokenKind::Comma) {
+        let mut confidentiality = None;
+        let mut integrity = None;
+        let mut compartments = Vec::new();
+        let mut end_span = first.span;
+        let mut parsed_any = false;
+
+        loop {
+            let tok = self.peek().clone();
+            match tok.kind {
+                TokenKind::KwConfidentiality => {
+                    if confidentiality.is_some() {
+                        return Err(
+                            self.err_at(tok.span, "duplicate 'confidentiality' in lattice spec")
+                        );
+                    }
                     let _ = self.advance();
-                    self.expect_kind(&TokenKind::KwIntegrity, "'integrity' after ','")?;
-                    self.expect_kind(&TokenKind::Assign, "'=' after 'integrity'")?;
-                    let (il, sp) = self.parse_integ_level()?;
-                    end_span = sp;
-                    Some(il)
-                } else {
-                    None
-                };
-                Ok(LatticeSpec {
-                    confidentiality: Some(conf),
-                    integrity: integ,
-                    span: first.span.merge(end_span),
-                })
-            }
-            TokenKind::KwIntegrity => {
-                let _ = self.advance();
-                self.expect_kind(&TokenKind::Assign, "'=' after 'integrity'")?;
-                let (integ, mut end_span) = self.parse_integ_level()?;
-                let conf = if matches!(self.peek().kind, TokenKind::Comma) {
-                    let _ = self.advance();
-                    self.expect_kind(&TokenKind::KwConfidentiality, "'confidentiality' after ','")?;
                     self.expect_kind(&TokenKind::Assign, "'=' after 'confidentiality'")?;
-                    let (cl, sp) = self.parse_conf_level()?;
+                    let (conf, sp) = self.parse_conf_level()?;
+                    confidentiality = Some(conf);
                     end_span = sp;
-                    Some(cl)
-                } else {
-                    None
-                };
-                Ok(LatticeSpec {
-                    confidentiality: conf,
-                    integrity: Some(integ),
-                    span: first.span.merge(end_span),
-                })
+                    parsed_any = true;
+                }
+                TokenKind::KwIntegrity => {
+                    if integrity.is_some() {
+                        return Err(self.err_at(tok.span, "duplicate 'integrity' in lattice spec"));
+                    }
+                    let _ = self.advance();
+                    self.expect_kind(&TokenKind::Assign, "'=' after 'integrity'")?;
+                    let (integ, sp) = self.parse_integ_level()?;
+                    integrity = Some(integ);
+                    end_span = sp;
+                    parsed_any = true;
+                }
+                TokenKind::KwCompartment => {
+                    let _ = self.advance();
+                    self.expect_kind(&TokenKind::Assign, "'=' after 'compartment'")?;
+                    let (name, sp) = self.expect_string("compartment name")?;
+                    if !compartments.contains(&name) {
+                        compartments.push(name);
+                    }
+                    end_span = sp;
+                    parsed_any = true;
+                }
+                TokenKind::KwCompartments => {
+                    let _ = self.advance();
+                    self.expect_kind(&TokenKind::Assign, "'=' after 'compartments'")?;
+                    self.expect_kind(&TokenKind::LBracket, "'[' opening compartment list")?;
+                    while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
+                        let (name, _) = self.expect_string("compartment name")?;
+                        if !compartments.contains(&name) {
+                            compartments.push(name);
+                        }
+                        if matches!(self.peek().kind, TokenKind::Comma) {
+                            let _ = self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                    end_span =
+                        self.expect_kind(&TokenKind::RBracket, "']' closing compartment list")?;
+                    parsed_any = true;
+                }
+                _ if !parsed_any => {
+                    return Err(self.err_at(
+                        tok.span,
+                        "expected 'confidentiality = ...', 'integrity = ...', or 'compartment = ...'",
+                    ));
+                }
+                _ => break,
             }
-            _ => Err(self.err_at(
-                first.span,
-                "expected 'confidentiality = ...' or 'integrity = ...'",
-            )),
+
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                let _ = self.advance();
+            } else {
+                break;
+            }
         }
+
+        Ok(LatticeSpec {
+            confidentiality,
+            integrity,
+            compartments,
+            span: first.span.merge(end_span),
+        })
     }
 
     fn parse_conf_level(&mut self) -> Result<(ConfidentialityLevel, Span), SyntaxError> {
@@ -877,9 +919,22 @@ impl Parser<'_> {
                         let _ = self.advance();
                         Ok(Expr::SessionIntegrity(tok.span.merge(attr.span)))
                     }
+                    TokenKind::KwHasCompartment => {
+                        let _ = self.advance();
+                        self.expect_kind(&TokenKind::LParen, "'(' after 'session.has_compartment'")?;
+                        let (name, _) = self.expect_string("compartment name")?;
+                        let end = self.expect_kind(
+                            &TokenKind::RParen,
+                            "')' closing 'session.has_compartment'",
+                        )?;
+                        Ok(Expr::SessionHasCompartment {
+                            name,
+                            span: tok.span.merge(end),
+                        })
+                    }
                     _ => Err(self.err_at(
                         attr.span,
-                        "expected 'confidentiality' or 'integrity' after 'session.'",
+                        "expected 'confidentiality', 'integrity', or 'has_compartment' after 'session.'",
                     )),
                 }
             }
@@ -1044,6 +1099,7 @@ fn with_updated_span(expr: Expr, span: Span) -> Expr {
         },
         Expr::SessionConfidentiality(_) => Expr::SessionConfidentiality(span),
         Expr::SessionIntegrity(_) => Expr::SessionIntegrity(span),
+        Expr::SessionHasCompartment { name, .. } => Expr::SessionHasCompartment { name, span },
         Expr::CalledBefore { target, .. } => Expr::CalledBefore { target, span },
         Expr::HasVaultLabel { field, level, .. } => Expr::HasVaultLabel { field, level, span },
         Expr::BuiltinCall { func, args, .. } => Expr::BuiltinCall { func, args, span },

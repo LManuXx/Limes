@@ -1,16 +1,23 @@
 //! Monolithic `limes` command-line entrypoint.
 
+mod presets;
+
 use std::fs;
+use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 use ed25519_dalek::SigningKey;
 use limes_audit::{AuditRecord, PrincipalBudgetStore, verify_audit_log};
 use limes_codegen_wasm::compile_to_wasm;
+use limes_config::compile_toml_to_limes;
 use limes_efa::lower_hir_to_efa;
+use limes_ffi::SdkEngineRegistry;
 use limes_hir::compile_str_to_hir;
+use limes_lsp::LspServer;
 use limes_mcp::{
-    GatewayConfig, HttpUpstream, McpGateway, McpUpstream, SchemaLock, StdioUpstream,
+    GatewayConfig, GatewayTopology, HttpUpstream, HttpWebhookApprover, InteractiveTtyApprover,
+    JwtEdDsaAuthenticator, McpGateway, McpUpstream, SchemaLock, StdioUpstream,
     run_stdio_with_upstream, serve_http,
 };
 use limes_syntax::{format_policy, parse_policy};
@@ -30,15 +37,23 @@ fn main() -> ExitCode {
         Some("lock") => cmd_lock(args.get(1..).unwrap_or(&[])),
         Some("proxy") => cmd_proxy(args.get(1..).unwrap_or(&[])),
         Some("audit") => cmd_audit(args.get(1..).unwrap_or(&[])),
+        Some("preset") => cmd_preset(args.get(1..).unwrap_or(&[])),
+        Some("config") => cmd_config(args.get(1..).unwrap_or(&[])),
+        Some("lsp") => cmd_lsp(),
+        Some("bridge") => cmd_bridge(),
         _ => {
             eprintln!(
                 "limes {v} — deterministic boundaries for agents\n\
                  usage:\n  \
                  limes fmt <policy.limes> [--check]\n  \
-                 limes verify <policy.limes>\n  \
-                 limes compile <policy.limes> -o <policy.wasm>\n  \
+                 limes verify <policy.limes|limes.toml>\n  \
+                 limes compile <policy.limes|limes.toml> -o <policy.wasm>\n  \
                  limes lock <tools.json> -o <limes.lock>\n  \
-                 limes proxy --policy <policy.limes> [--lock limes.lock] [--audit audit.jsonl] [--shadow] [--shadow-domain <dom>] [--shadow-out <draft.limes>] [--listen-http <host:port>] [--upstream-http <url> | -- <mcp-server...>]\n  \
+                 limes preset list | show <name>\n  \
+                 limes config emit <limes.toml> [-o <policy.limes>]\n  \
+                 limes lsp\n  \
+                 limes bridge\n  \
+                 limes proxy (--policy <policy.limes|limes.toml> | --preset <name>) [--lock limes.lock] [--audit audit.jsonl] [--shadow] [--shadow-domain <dom>] [--shadow-out <draft.limes>] [--shadow-lock <limes.lock>] [--hitl tty | --hitl-webhook <url>] [--auth-jwt-pubkey <hex> [--auth-jwt-issuer <iss>]] [--listen-http <host:port>] [--gateway-config <gateway.toml> | --upstream-http <url> | -- <mcp-server...>]\n  \
                  limes audit verify <audit.jsonl> --pubkey <hex>",
                 v = env!("CARGO_PKG_VERSION")
             );
@@ -126,7 +141,7 @@ fn cmd_compile(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let source = match fs::read_to_string(path) {
+    let source = match read_policy_source(path) {
         Ok(text) => text,
         Err(err) => {
             eprintln!("limes compile: {err}");
@@ -220,41 +235,73 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
         ),
         None => (args, Vec::new(), false),
     };
-    let policy = match flag_value(proxy_args, "--policy") {
-        Some(path) => path,
-        None => {
-            eprintln!("limes proxy: missing --policy");
+    let policy = flag_value(proxy_args, "--policy");
+    let preset = flag_value(proxy_args, "--preset");
+    let source = match (policy.as_deref(), preset.as_deref()) {
+        (Some(_), Some(_)) => {
+            eprintln!("limes proxy: specify either --policy or --preset, not both");
             return ExitCode::from(2);
         }
+        (None, None) => {
+            eprintln!("limes proxy: missing --policy <path> or --preset <name>");
+            return ExitCode::from(2);
+        }
+        (Some(path), None) => match read_policy_source(path) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!("limes proxy: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        (None, Some(name)) => match presets::find_preset(name) {
+            Some(spec) => spec.source.to_owned(),
+            None => {
+                eprintln!(
+                    "limes proxy: unknown preset '{name}' (run `limes preset list` to see available presets)"
+                );
+                return ExitCode::from(2);
+            }
+        },
     };
     let listen_http = flag_value(proxy_args, "--listen-http");
     let upstream_http = flag_value(proxy_args, "--upstream-http");
+    let gateway_cfg_path = flag_value(proxy_args, "--gateway-config");
+    let hitl_mode = flag_value(proxy_args, "--hitl");
+    let hitl_webhook = flag_value(proxy_args, "--hitl-webhook");
+    let auth_jwt_pubkey = flag_value(proxy_args, "--auth-jwt-pubkey");
+    let auth_jwt_issuer = flag_value(proxy_args, "--auth-jwt-issuer");
+
+    if hitl_mode.is_some() && hitl_webhook.is_some() {
+        eprintln!("limes proxy: specify either --hitl or --hitl-webhook, not both");
+        return ExitCode::from(2);
+    }
     if saw_separator && command.is_empty() {
         eprintln!("limes proxy: empty MCP server command");
         return ExitCode::from(2);
     }
-    if upstream_http.is_some() && !command.is_empty() {
-        eprintln!("limes proxy: specify either --upstream-http or -- <mcp-server...>, not both");
+    let upstream_sources = usize::from(upstream_http.is_some())
+        + usize::from(!command.is_empty())
+        + usize::from(gateway_cfg_path.is_some());
+    if upstream_sources > 1 {
+        eprintln!(
+            "limes proxy: specify only one of --gateway-config, --upstream-http, or -- <mcp-server...>"
+        );
         return ExitCode::from(2);
     }
-    if upstream_http.is_none() && command.is_empty() {
-        eprintln!("limes proxy: missing -- <mcp-server...> or --upstream-http <url>");
+    if upstream_sources == 0 {
+        eprintln!(
+            "limes proxy: missing -- <mcp-server...>, --upstream-http <url>, or --gateway-config <path>"
+        );
         return ExitCode::from(2);
     }
     let shadow = proxy_args.iter().any(|a| a == "--shadow");
     let shadow_out = flag_value(proxy_args, "--shadow-out");
-    if shadow_out.is_some() && !shadow {
-        eprintln!("limes proxy: --shadow-out requires --shadow");
+    let shadow_lock = flag_value(proxy_args, "--shadow-lock");
+    if (shadow_out.is_some() || shadow_lock.is_some()) && !shadow {
+        eprintln!("limes proxy: --shadow-out and --shadow-lock require --shadow");
         return ExitCode::from(2);
     }
     let shadow_domains = flag_values(proxy_args, "--shadow-domain");
-    let source = match fs::read_to_string(&policy) {
-        Ok(text) => text,
-        Err(err) => {
-            eprintln!("limes proxy: {err}");
-            return ExitCode::from(1);
-        }
-    };
     let lock = if let Some(path) = flag_value(proxy_args, "--lock") {
         match SchemaLock::load(Path::new(&path)) {
             Ok(lock) => Some(lock),
@@ -301,7 +348,70 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
     if !shadow_domains.is_empty() {
         gateway.set_shadow_domains(shadow_domains);
     }
-    let mut upstream: Box<dyn McpUpstream> = if let Some(url) = upstream_http {
+    if let Some(ref mode) = hitl_mode {
+        if mode != "tty" {
+            eprintln!("limes proxy: unsupported --hitl mode '{mode}' (expected 'tty')");
+            return ExitCode::from(2);
+        }
+        let tty = match fs::File::open("/dev/tty") {
+            Ok(file) => io::BufReader::new(file),
+            Err(err) => {
+                eprintln!("limes proxy: cannot open /dev/tty for HITL approval: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        gateway.set_approval_handler(Box::new(InteractiveTtyApprover::new(tty, io::stderr())));
+    } else if let Some(ref url) = hitl_webhook {
+        match HttpWebhookApprover::parse_url(url) {
+            Ok(approver) => gateway.set_approval_handler(Box::new(approver)),
+            Err(err) => {
+                eprintln!("limes proxy: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    if let Some(ref pubkey_hex) = auth_jwt_pubkey {
+        let Ok(bytes) = hex::decode(pubkey_hex.trim()) else {
+            eprintln!("limes proxy: --auth-jwt-pubkey must be 64 hex characters");
+            return ExitCode::from(2);
+        };
+        let Ok(arr): Result<[u8; 32], _> = bytes.try_into() else {
+            eprintln!("limes proxy: --auth-jwt-pubkey must be 32 bytes hex");
+            return ExitCode::from(2);
+        };
+        let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&arr) else {
+            eprintln!("limes proxy: invalid Ed25519 verifying key in --auth-jwt-pubkey");
+            return ExitCode::from(2);
+        };
+        let mut auth = JwtEdDsaAuthenticator::new(vk);
+        if let Some(ref iss) = auth_jwt_issuer {
+            auth = auth.with_issuer(iss.clone());
+        }
+        gateway.set_http_auth(auth);
+    }
+    let mut upstream: Box<dyn McpUpstream> = if let Some(cfg_path) = gateway_cfg_path {
+        let raw_cfg = match fs::read_to_string(&cfg_path) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!("limes proxy: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        let topology = match GatewayTopology::parse_toml(&raw_cfg) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("limes proxy: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        match topology.build_router() {
+            Ok(router) => Box::new(router),
+            Err(err) => {
+                eprintln!("limes proxy: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if let Some(url) = upstream_http {
         match HttpUpstream::parse_url(&url) {
             Ok(client) => Box::new(client),
             Err(err) => {
@@ -340,7 +450,184 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     }
+    if shadow && let Some(lock_path) = shadow_lock {
+        let lock = gateway.shadow_lock();
+        if let Err(err) = lock.save(Path::new(&lock_path)) {
+            eprintln!("limes proxy: {err}");
+            return ExitCode::from(1);
+        }
+    }
     ExitCode::SUCCESS
+}
+
+fn cmd_preset(args: &[String]) -> ExitCode {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            for p in presets::PRESETS {
+                println!("{:<20} {}", p.name, p.summary);
+            }
+            ExitCode::SUCCESS
+        }
+        Some("show") => {
+            let Some(name) = args.get(1) else {
+                eprintln!("limes preset show: missing preset name");
+                return ExitCode::from(2);
+            };
+            let Some(spec) = presets::find_preset(name) else {
+                eprintln!("limes preset show: unknown preset '{name}'");
+                return ExitCode::from(2);
+            };
+            print!("{}", spec.source);
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("usage: limes preset list | show <name>");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_config(args: &[String]) -> ExitCode {
+    if args.first().map(String::as_str) != Some("emit") {
+        eprintln!("usage: limes config emit <limes.toml> [-o <policy.limes>]");
+        return ExitCode::from(2);
+    }
+    let out = flag_value(args, "-o").or_else(|| flag_value(args, "--output"));
+    let Some(input) = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-') && out.as_deref() != Some(a.as_str()))
+    else {
+        eprintln!("limes config emit: missing limes.toml path");
+        return ExitCode::from(2);
+    };
+    let raw = match fs::read_to_string(input) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("limes config emit: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let limes = match compile_toml_to_limes(&raw) {
+        Ok(src) => src,
+        Err(err) => {
+            eprintln!("limes config emit: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(out_path) = out {
+        if let Err(err) = fs::write(&out_path, &limes) {
+            eprintln!("limes config emit: {err}");
+            return ExitCode::from(1);
+        }
+        println!("wrote {out_path}");
+    } else {
+        print!("{limes}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_lsp() -> ExitCode {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    let mut server = LspServer::new();
+    match server.run(&mut reader, &mut writer) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("limes lsp: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Persistent newline-delimited JSON-RPC bridge for Node/TypeScript and other
+/// out-of-process SDK clients (`limes bridge` — M9.2).
+fn cmd_bridge() -> ExitCode {
+    const MAX_LINE_BYTES: usize = 1_048_576;
+    let registry = SdkEngineRegistry::new();
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(err) => {
+                eprintln!("limes bridge: read error: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        if n == 0 {
+            return ExitCode::SUCCESS;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            let err = serde_json::json!({
+                "ok": false,
+                "verdict": "DENY",
+                "error": "bridge request exceeds 1 MiB limit",
+            });
+            if writeln!(writer, "{err}").is_err() || writer.flush().is_err() {
+                return ExitCode::from(1);
+            }
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let response_json = match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(req) => dispatch_bridge_request(&registry, &req),
+            Err(err) => serde_json::json!({
+                "ok": false,
+                "verdict": "DENY",
+                "error": format!("invalid bridge request JSON: {err}"),
+            })
+            .to_string(),
+        };
+        if writeln!(writer, "{response_json}").is_err() || writer.flush().is_err() {
+            return ExitCode::from(1);
+        }
+    }
+}
+
+fn dispatch_bridge_request(registry: &SdkEngineRegistry, req: &serde_json::Value) -> String {
+    let op = req
+        .get("op")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let handle = req
+        .get("handle")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let payload_str = req
+        .get("payload")
+        .map(serde_json::Value::to_string)
+        .unwrap_or_else(|| "{}".to_owned());
+
+    match op {
+        "create_engine" => registry.create_engine(&payload_str),
+        "evaluate_call" => registry.evaluate_call(handle, &payload_str),
+        "evaluate_call_with_grant" => registry.evaluate_call_with_grant(handle, &payload_str),
+        "evaluate_response" => registry.evaluate_response(handle, &payload_str),
+        "endorse_session" => registry.endorse_session(handle, &payload_str),
+        "fork_session" => registry.fork_session(handle, &payload_str),
+        "export_audit_records" => registry.export_audit_records(handle),
+        "destroy_engine" => serde_json::json!({
+            "ok": registry.destroy_engine(handle),
+        })
+        .to_string(),
+        other => serde_json::json!({
+            "ok": false,
+            "verdict": "DENY",
+            "error": format!("unknown bridge op '{other}'"),
+        })
+        .to_string(),
+    }
 }
 
 fn cmd_audit(args: &[String]) -> ExitCode {
@@ -406,8 +693,20 @@ fn cmd_audit(args: &[String]) -> ExitCode {
     }
 }
 
+fn read_policy_source(path: &str) -> Result<String, String> {
+    let raw = fs::read_to_string(path).map_err(|err| err.to_string())?;
+    if Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"))
+    {
+        compile_toml_to_limes(&raw).map_err(|err| err.to_string())
+    } else {
+        Ok(raw)
+    }
+}
+
 fn load_and_verify(path: &str) -> Result<limes_verify::VerificationReport, String> {
-    let source = fs::read_to_string(path).map_err(|err| err.to_string())?;
+    let source = read_policy_source(path)?;
     let hir = compile_str_to_hir(&source).map_err(|err| err.to_string())?;
     let program = lower_hir_to_efa(&hir).map_err(|err| err.to_string())?;
     Ok(verify_efa_program(&program, &[]))

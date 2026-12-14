@@ -71,6 +71,14 @@ pub enum TokenKind {
     KwFields,
     /// `pattern`
     KwPattern,
+    /// `secrets_auto`
+    KwSecretsAuto,
+    /// `compartment`
+    KwCompartment,
+    /// `compartments`
+    KwCompartments,
+    /// `has_compartment`
+    KwHasCompartment,
     /// `on_result`
     KwOnResult,
     /// `on_error`
@@ -594,6 +602,10 @@ fn classify_word(word: &str) -> TokenKind {
         "hydrate" => TokenKind::KwHydrate,
         "fields" => TokenKind::KwFields,
         "pattern" => TokenKind::KwPattern,
+        "secrets_auto" => TokenKind::KwSecretsAuto,
+        "compartment" => TokenKind::KwCompartment,
+        "compartments" => TokenKind::KwCompartments,
+        "has_compartment" => TokenKind::KwHasCompartment,
         "on_result" => TokenKind::KwOnResult,
         "on_error" => TokenKind::KwOnError,
         "taint" => TokenKind::KwTaint,
@@ -640,6 +652,10 @@ fn classify_word(word: &str) -> TokenKind {
         "ends_with" => TokenKind::Builtin(BuiltinFn::EndsWith),
         "matches" => TokenKind::Builtin(BuiltinFn::Matches),
         "len" => TokenKind::Builtin(BuiltinFn::Len),
+        "shell_commands" => TokenKind::Builtin(BuiltinFn::ShellCommands),
+        "shell_no_subshell" => TokenKind::Builtin(BuiltinFn::ShellNoSubshell),
+        "shell_no_network" => TokenKind::Builtin(BuiltinFn::ShellNoNetwork),
+        "shell_paths_within" => TokenKind::Builtin(BuiltinFn::ShellPathsWithin),
         other => TokenKind::Ident(other.to_owned()),
     }
 }

@@ -9,8 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use limes_efa::{EfaCapabilitySpec, EfaProgram};
 use limes_hir::{HirExpr, HirLimitMetric, HirRule};
 use limes_types::{
-    CapabilityKind, ConfidentialityLevel, DefaultPosture, IntegrityLevel, QualifiedIdent,
-    SecurityLabel, Verdict,
+    CapabilityKind, ConfidentialityLevel, DefaultPosture, IntegrityLevel, QualifiedIdent, Verdict,
 };
 use serde_json::{Value, json};
 
@@ -217,6 +216,7 @@ fn explore_reachable_states(
             if let Some(i) = cap.on_result.taint_integ {
                 base_next.integ = base_next.integ.contaminate(i);
             }
+            base_next.compartments |= cap.on_result.taint_compartments.0;
 
             // Transition without history bit (or with unconditional history bit)
             if let Some(bit) = cap.history_bit {
@@ -399,8 +399,8 @@ fn check_rules_pass1(
         let mut shadowed_by_clearance = false;
 
         for &state in reachable.keys() {
-            let clearance_ok = explicit_clearance
-                .is_none_or(|cl| SecurityLabel::new(state.conf, state.integ).can_flow_to(cl));
+            let clearance_ok =
+                explicit_clearance.is_none_or(|cl| state.security_label().can_flow_to(cl));
 
             if !clearance_ok && rule.verdict != Verdict::Deny {
                 // `clearance` already produces hard `DENY` in this state!
@@ -625,7 +625,7 @@ fn find_non_denied_call(
     extra_conjuncts: &[(&HirExpr, bool)],
 ) -> Option<PayloadWitness> {
     if let Some(clearance) = cap.explicit_clearance
-        && !SecurityLabel::new(state.conf, state.integ).can_flow_to(clearance)
+        && !state.security_label().can_flow_to(clearance)
     {
         return None;
     }

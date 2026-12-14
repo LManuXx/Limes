@@ -1,10 +1,14 @@
 # Rust / Cargo build artifacts
 /target/
+/adapters/limes-envoy-wasm/target/
+**/__pycache__/
+**/*.egg-info/
 **/*.rs.bk
 
 # Fuzzing & benchmark local outputs
 /tests/fuzz/corpus/
 /tests/fuzz/artifacts/
+/benchmarks/agentdojo/.venv/
 
 # LaTeX auxiliary files (keep compiled PDFs tracked in docs/paper/)
 *.aux

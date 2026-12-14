@@ -7,13 +7,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ed25519_dalek::SigningKey;
 use limes_audit::PrincipalBudgetStore;
 use limes_efa::lower_hir_to_efa;
-use limes_engine::{EngineOutcome, LimesEngine};
+use limes_engine::{EngineOutcome, GrantToken, LimesEngine, envelope_grant_hash, sign_grant};
 use limes_hir::compile_str_to_hir;
 use limes_types::{
     ActionEnvelope, CapabilityKind, DefaultPosture, EnvelopePhase, QualifiedIdent, Verdict,
 };
+use limes_verify::verify_efa_program;
 use serde_json::{Map, Value};
 
+use crate::auth::JwtEdDsaAuthenticator;
+use crate::hitl::{ApprovalDecision, ApprovalHandler, ApprovalRequest};
 use crate::lockfile::{SchemaLock, fingerprint_tool};
 use crate::protocol::{
     Inbound, classify, invalid_request, rpc_error, split_inbound, success, with_arguments,
@@ -75,6 +78,9 @@ pub trait McpUpstream {
 /// MCP firewall in front of [`LimesEngine`].
 pub struct McpGateway {
     engine: LimesEngine,
+    grant_signing_key: SigningKey,
+    approval_handler: Option<Box<dyn ApprovalHandler>>,
+    http_auth: Option<JwtEdDsaAuthenticator>,
     lock: Option<SchemaLock>,
     shadow: bool,
     shadow_domains: Vec<String>,
@@ -101,10 +107,14 @@ impl McpGateway {
             .map_err(|err| GatewayError::Startup(err.to_string()))?;
         let program =
             lower_hir_to_efa(&hir).map_err(|err| GatewayError::Startup(err.to_string()))?;
+        let grant_signing_key = config.signing_key.clone();
         let engine = LimesEngine::from_program(program, config.signing_key, config.wal)
             .map_err(|err| GatewayError::Startup(err.to_string()))?;
         Ok(Self {
             engine,
+            grant_signing_key,
+            approval_handler: None,
+            http_auth: None,
             lock: config.lock,
             shadow: config.shadow,
             shadow_domains: vec!["miempresa.com".to_owned()],
@@ -120,6 +130,51 @@ impl McpGateway {
             audited: 0,
             audit_path: config.audit_path,
         })
+    }
+
+    /// Attaches a Human-in-the-Loop approval handler for `RequireApproval` verdicts (M8.2).
+    pub fn set_approval_handler(&mut self, handler: Box<dyn ApprovalHandler>) {
+        self.approval_handler = Some(handler);
+    }
+
+    /// Enables mandatory EdDSA JWT Bearer authentication on Streamable HTTP endpoints (M8.3).
+    pub fn set_http_auth(&mut self, auth: JwtEdDsaAuthenticator) {
+        self.http_auth = Some(auth);
+    }
+
+    /// Active HTTP authenticator, if configured.
+    #[must_use]
+    pub fn http_auth(&self) -> Option<&JwtEdDsaAuthenticator> {
+        self.http_auth.as_ref()
+    }
+
+    /// Updates the authenticated `principal_id` used for principal-scoped budgets and auditing.
+    pub fn set_principal_id(&mut self, principal: impl Into<String>) {
+        self.principal_id = principal.into();
+    }
+
+    /// Atomically compiles, statically verifies, and hot-reloads a new `.limes`
+    /// policy without losing active sessions, vaults, audit chain, or WAL budgets (M8.3).
+    ///
+    /// # Errors
+    /// Returns [`GatewayError::Startup`] if parsing, verification, or WASM
+    /// compilation fails (leaving the previous policy intact).
+    pub fn reload_policy(&mut self, new_policy_src: &str) -> Result<(), GatewayError> {
+        let hir = compile_str_to_hir(new_policy_src)
+            .map_err(|err| GatewayError::Startup(err.to_string()))?;
+        let program =
+            lower_hir_to_efa(&hir).map_err(|err| GatewayError::Startup(err.to_string()))?;
+        let report = verify_efa_program(&program, &[]);
+        if !report.is_clean_of_errors() {
+            let mut msg = String::from("hot-reload refused: static verification errors:\n");
+            for finding in &report.findings {
+                msg.push_str(&finding.to_string());
+            }
+            return Err(GatewayError::Startup(msg));
+        }
+        self.engine
+            .reload_program(program)
+            .map_err(|err| GatewayError::Startup(err.to_string()))
     }
 
     /// Switches to a new session id while keeping the same principal and WAL.
@@ -188,6 +243,16 @@ impl McpGateway {
     /// Returns [`GatewayError::Shadow`] when verification fails. The draft is not returned.
     pub fn shadow_draft(&self) -> Result<String, GatewayError> {
         render_shadow_draft(&self.observed, &self.shadow_domains)
+    }
+
+    /// Exports a [`SchemaLock`] containing the SHA-256 fingerprints of all tools
+    /// observed in `tools/list` during this session ("Learn & Lock" — M7.2).
+    #[must_use]
+    pub fn shadow_lock(&self) -> SchemaLock {
+        SchemaLock {
+            schema_version: 1,
+            tools: self.pinned.clone(),
+        }
     }
 
     /// Handles one client message or a batch. Responses keep request order.
@@ -275,10 +340,12 @@ impl McpGateway {
                 serde_json::json!({"phase": "call"}),
             ));
         }
-        self.observed.push(Observation {
-            kind: call.kind,
-            target: call.target.to_string(),
-        });
+        let obs_idx = self.observed.len();
+        self.observed.push(Observation::from_call(
+            call.kind,
+            call.target.to_string(),
+            &call.arguments,
+        ));
         let envelope = self.envelope(
             call.kind,
             call.target.clone(),
@@ -286,7 +353,52 @@ impl McpGateway {
             EnvelopePhase::BeforeCall,
             false,
         );
-        let decision = self.engine.evaluate_call(envelope);
+        let mut decision = self.engine.evaluate_call(envelope.clone());
+        if decision.verdict == Verdict::RequireApproval
+            && !self.shadow
+            && self.approval_handler.is_some()
+        {
+            let lbl = self
+                .engine
+                .session_label(&envelope.session_id)
+                .unwrap_or_default();
+            let env_hash = envelope_grant_hash(&envelope);
+            let policy_msg = decision.violation.as_ref().map_or_else(
+                || "Human approval required".to_owned(),
+                |v| v.policy_message.clone(),
+            );
+            let req = ApprovalRequest {
+                session_id: envelope.session_id.clone(),
+                principal_id: envelope.principal_id.clone(),
+                sequence_no: envelope.sequence_no,
+                kind: envelope.kind.to_string(),
+                target: envelope.target.to_string(),
+                arguments: envelope.payload.clone(),
+                ambient_confidentiality: lbl.confidentiality.as_str().to_owned(),
+                ambient_integrity: lbl.integrity.as_str().to_owned(),
+                policy_message: policy_msg,
+                envelope_hash_hex: hex::encode(env_hash),
+            };
+            let hitl_outcome = self.approval_handler.as_mut().map_or(
+                ApprovalDecision::Deny {
+                    reason: "approval handler unavailable".to_owned(),
+                },
+                |handler| handler.request_approval(&req),
+            );
+            if let ApprovalDecision::Approve { external_signature } = hitl_outcome {
+                let grant = match external_signature {
+                    Some(sig) => GrantToken {
+                        session_id: envelope.session_id.clone(),
+                        sequence_no: envelope.sequence_no,
+                        envelope_hash: env_hash,
+                        signature: sig,
+                    },
+                    None => sign_grant(&self.grant_signing_key, &envelope),
+                };
+                self.engine.submit_grant(grant);
+                decision = self.engine.evaluate_call(envelope);
+            }
+        }
         let blocked = matches!(decision.verdict, Verdict::Deny | Verdict::RequireApproval);
         if blocked && !self.shadow {
             return Ok(success(&id, violation_result(&decision)));
@@ -298,6 +410,9 @@ impl McpGateway {
         let request = rpc_request(Some(id.clone()), method, &forwarded_params);
         let upstream_msg = upstream.exchange(&request)?;
         let (is_error, payload) = upstream_payload(&upstream_msg);
+        if let Some(obs) = self.observed.get_mut(obs_idx) {
+            obs.note_response(&payload);
+        }
         let after = self.envelope(
             call.kind,
             call.target,
@@ -346,6 +461,7 @@ impl McpGateway {
 
     fn detect_drift(&mut self, tools: &[Value]) -> Option<Value> {
         let mut mismatches = Vec::new();
+        let had_initial_pin = !self.pinned.is_empty();
         for tool in tools {
             let Some((name, hash)) = fingerprint_tool(tool) else {
                 continue;
@@ -365,7 +481,7 @@ impl McpGateway {
                         .push(serde_json::json!({"name": name, "reason": "changed_mid_session"}));
                     continue;
                 }
-            } else if !self.pinned.is_empty() && self.lock.is_none() {
+            } else if had_initial_pin && self.lock.is_none() {
                 mismatches
                     .push(serde_json::json!({"name": name, "reason": "appeared_mid_session"}));
                 continue;

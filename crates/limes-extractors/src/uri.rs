@@ -35,6 +35,13 @@ pub fn parse_canonical_url(raw: &str) -> Result<CanonicalUrl, LimesError> {
             "URL must not be empty or contain whitespace/control bytes",
         ));
     }
+    // Reject backslashes before WHATWG parsing to prevent RFC-3986 vs WHATWG
+    // host-confusion differentials such as `https://corp.com\@evil.org/steal`.
+    if trimmed.contains('\\') {
+        return Err(url_err(
+            "backslashes are forbidden in URLs to prevent parser-differential host spoofing",
+        ));
+    }
 
     let parsed = Url::parse(trimmed).map_err(|e| url_err(&format!("invalid URL: {e}")))?;
 

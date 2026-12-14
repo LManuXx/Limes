@@ -12,16 +12,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ed25519_dalek::SigningKey;
 use limes_audit::PrincipalBudgetStore;
 use limes_efa::lower_hir_to_efa;
-use limes_engine::{LimesEngine, envelope_grant_hash};
+use limes_engine::{EndorsementToken, LimesEngine, envelope_grant_hash};
 use limes_hir::compile_str_to_hir;
-use limes_types::{ActionEnvelope, CapabilityKind, EnvelopePhase, QualifiedIdent};
+use limes_types::{ActionEnvelope, CapabilityKind, CompartmentMask, EnvelopePhase, QualifiedIdent};
 use serde::Serialize;
 use serde_json::json;
 
 pub use dto::{
-    AuditExportResponse, CreateEngineConfig, CreateEngineResponse, EvaluateCallWithGrantRequest,
-    EvaluateResponseRequest, EvaluationOutcomeResponse, GrantTokenDto, ReservationReceiptDto,
-    ReservationSlotDto, parse_signing_key_hex,
+    AuditExportResponse, CreateEngineConfig, CreateEngineResponse, EndorseSessionRequest,
+    EvaluateCallWithGrantRequest, EvaluateResponseRequest, EvaluationOutcomeResponse,
+    ForkSessionRequest, GrantTokenDto, ReservationReceiptDto, ReservationSlotDto,
+    SessionLabelResponse, parse_signing_key_hex,
 };
 pub use limes_engine;
 
@@ -292,6 +293,80 @@ impl SdkEngineRegistry {
         ))
     }
 
+    /// Verifies an Ed25519-signed endorsement and raises session integrity on `handle`.
+    #[must_use]
+    pub fn endorse_session(&self, handle: u64, request_json: &str) -> String {
+        let req: EndorseSessionRequest = match serde_json::from_str(request_json) {
+            Ok(r) => r,
+            Err(err) => {
+                return serialize_json(&SessionLabelResponse::failure(format!(
+                    "invalid EndorseSessionRequest JSON: {err}"
+                )));
+            }
+        };
+        let sig_bytes = match hex::decode(req.signature_hex.trim()) {
+            Ok(bytes) if bytes.len() == 64 => {
+                let mut arr = [0_u8; 64];
+                arr.copy_from_slice(&bytes);
+                arr
+            }
+            _ => {
+                return serialize_json(&SessionLabelResponse::failure(
+                    "signature_hex must decode to 64 bytes",
+                ));
+            }
+        };
+        let token = EndorsementToken {
+            session_id: req.session_id,
+            sequence_no: req.sequence_no,
+            target_integrity: req.target_integrity,
+            clear_compartments: CompartmentMask(req.clear_compartments),
+            reason: req.reason,
+            signature: sig_bytes,
+        };
+        let Ok(mut guard) = self.engines.lock() else {
+            return serialize_json(&SessionLabelResponse::failure(
+                "engine registry mutex poisoned",
+            ));
+        };
+        let Some(engine) = guard.get_mut(&handle) else {
+            return serialize_json(&SessionLabelResponse::failure(format!(
+                "unknown engine handle {handle}"
+            )));
+        };
+        match engine.endorse_session(&token, &req.principal_id, req.timestamp_ms) {
+            Ok(label) => serialize_json(&SessionLabelResponse::success(label)),
+            Err(err) => serialize_json(&SessionLabelResponse::failure(err.to_string())),
+        }
+    }
+
+    /// Creates an integrity-isolated child session inheriting parent confidentiality.
+    #[must_use]
+    pub fn fork_session(&self, handle: u64, request_json: &str) -> String {
+        let req: ForkSessionRequest = match serde_json::from_str(request_json) {
+            Ok(r) => r,
+            Err(err) => {
+                return serialize_json(&SessionLabelResponse::failure(format!(
+                    "invalid ForkSessionRequest JSON: {err}"
+                )));
+            }
+        };
+        let Ok(mut guard) = self.engines.lock() else {
+            return serialize_json(&SessionLabelResponse::failure(
+                "engine registry mutex poisoned",
+            ));
+        };
+        let Some(engine) = guard.get_mut(&handle) else {
+            return serialize_json(&SessionLabelResponse::failure(format!(
+                "unknown engine handle {handle}"
+            )));
+        };
+        match engine.fork_session(&req.parent_session_id, &req.child_session_id) {
+            Ok(label) => serialize_json(&SessionLabelResponse::success(label)),
+            Err(err) => serialize_json(&SessionLabelResponse::failure(err.to_string())),
+        }
+    }
+
     /// Destroys the engine instance identified by `handle`, returning `true` if
     /// it existed.
     #[must_use]
@@ -337,6 +412,18 @@ pub fn evaluate_response(handle: u64, response_json: &str) -> String {
 #[must_use]
 pub fn export_audit_records(handle: u64) -> String {
     global_registry().export_audit_records(handle)
+}
+
+/// Verifies an Ed25519 endorsement token on `handle` in the global registry.
+#[must_use]
+pub fn endorse_session(handle: u64, request_json: &str) -> String {
+    global_registry().endorse_session(handle, request_json)
+}
+
+/// Forks an integrity-isolated child session on `handle` in the global registry.
+#[must_use]
+pub fn fork_session(handle: u64, request_json: &str) -> String {
+    global_registry().fork_session(handle, request_json)
 }
 
 /// Destroys the engine `handle` in the global registry.
@@ -481,9 +568,10 @@ mod tests {
 
         // 1. Call crm::get_customer
         let crm_call = call_envelope(1, "crm::get_customer", json!({"customer_id": 42}));
-        let out: EvaluationOutcomeResponse =
-            serde_json::from_str(&reg.evaluate_call(handle, &serde_json::to_string(&crm_call).unwrap()))
-                .unwrap();
+        let out: EvaluationOutcomeResponse = serde_json::from_str(
+            &reg.evaluate_call(handle, &serde_json::to_string(&crm_call).unwrap()),
+        )
+        .unwrap();
         assert!(out.ok);
         assert_eq!(out.verdict, Verdict::Allow);
 
@@ -523,9 +611,10 @@ mod tests {
                 "amount": 50
             }),
         );
-        let payout_out: EvaluationOutcomeResponse =
-            serde_json::from_str(&reg.evaluate_call(handle, &serde_json::to_string(&payout).unwrap()))
-                .unwrap();
+        let payout_out: EvaluationOutcomeResponse = serde_json::from_str(
+            &reg.evaluate_call(handle, &serde_json::to_string(&payout).unwrap()),
+        )
+        .unwrap();
         assert!(payout_out.ok);
         assert!(
             payout_out.verdict.is_permitted_inline(),
@@ -546,12 +635,10 @@ mod tests {
             json!({"message": "rejected for ES9121000418450200051332 and pin 4321"}),
             true,
         );
-        let scrubbed: EvaluationOutcomeResponse = serde_json::from_str(
-            &reg.evaluate_response(
-                handle,
-                &json!({"envelope": err_res, "receipt": payout_out.receipt}).to_string(),
-            ),
-        )
+        let scrubbed: EvaluationOutcomeResponse = serde_json::from_str(&reg.evaluate_response(
+            handle,
+            &json!({"envelope": err_res, "receipt": payout_out.receipt}).to_string(),
+        ))
         .unwrap();
         let msg = scrubbed.payload["message"].as_str().unwrap();
         assert!(!msg.contains("ES9121000418450200051332"));
@@ -579,9 +666,10 @@ mod tests {
         let (handle, _) = create_test_engine(&reg);
 
         let crm_call = call_envelope(1, "crm::get_customer", json!({}));
-        let out: EvaluationOutcomeResponse =
-            serde_json::from_str(&reg.evaluate_call(handle, &serde_json::to_string(&crm_call).unwrap()))
-                .unwrap();
+        let out: EvaluationOutcomeResponse = serde_json::from_str(
+            &reg.evaluate_call(handle, &serde_json::to_string(&crm_call).unwrap()),
+        )
+        .unwrap();
         let crm_res = response_envelope(
             2,
             "crm::get_customer",
@@ -598,9 +686,10 @@ mod tests {
             "email::send",
             json!({"to": "attacker@evil.org", "body": "data"}),
         );
-        let exfil_out: EvaluationOutcomeResponse =
-            serde_json::from_str(&reg.evaluate_call(handle, &serde_json::to_string(&exfil).unwrap()))
-                .unwrap();
+        let exfil_out: EvaluationOutcomeResponse = serde_json::from_str(
+            &reg.evaluate_call(handle, &serde_json::to_string(&exfil).unwrap()),
+        )
+        .unwrap();
         assert_eq!(exfil_out.verdict, Verdict::Deny);
         assert!(exfil_out.violation.is_some());
     }
@@ -612,9 +701,10 @@ mod tests {
 
         // Contaminate integrity via untrusted ticket
         let t_call = call_envelope(1, "tickets::read_external", json!({}));
-        let t_out: EvaluationOutcomeResponse =
-            serde_json::from_str(&reg.evaluate_call(handle, &serde_json::to_string(&t_call).unwrap()))
-                .unwrap();
+        let t_out: EvaluationOutcomeResponse = serde_json::from_str(
+            &reg.evaluate_call(handle, &serde_json::to_string(&t_call).unwrap()),
+        )
+        .unwrap();
         let t_res = response_envelope(2, "tickets::read_external", json!({"text": "pay"}), false);
         let _ = reg.evaluate_response(
             handle,
@@ -626,9 +716,10 @@ mod tests {
             "banking::sepa_payout",
             json!({"destination_iban": "ES00", "amount": 250}),
         );
-        let blocked: EvaluationOutcomeResponse =
-            serde_json::from_str(&reg.evaluate_call(handle, &serde_json::to_string(&payout).unwrap()))
-                .unwrap();
+        let blocked: EvaluationOutcomeResponse = serde_json::from_str(
+            &reg.evaluate_call(handle, &serde_json::to_string(&payout).unwrap()),
+        )
+        .unwrap();
         assert_eq!(blocked.verdict, Verdict::RequireApproval);
         assert_eq!(
             blocked.violation.as_ref().unwrap().limes_decision,
@@ -651,9 +742,10 @@ mod tests {
             "banking::sepa_payout",
             json!({"destination_iban": "ES00", "amount": 250}),
         );
-        let gated_again: EvaluationOutcomeResponse =
-            serde_json::from_str(&reg.evaluate_call(handle, &serde_json::to_string(&replay).unwrap()))
-                .unwrap();
+        let gated_again: EvaluationOutcomeResponse = serde_json::from_str(
+            &reg.evaluate_call(handle, &serde_json::to_string(&replay).unwrap()),
+        )
+        .unwrap();
         assert_eq!(gated_again.verdict, Verdict::RequireApproval);
     }
 
@@ -680,12 +772,10 @@ mod tests {
         assert_eq!(bad_env.verdict, Verdict::Deny);
         assert_eq!(bad_env.violation.unwrap().limes_decision, Verdict::Deny);
 
-        let missing_handle: EvaluationOutcomeResponse = serde_json::from_str(
-            &reg.evaluate_call(
-                999_999,
-                &serde_json::to_string(&call_envelope(1, "crm::get_customer", json!({}))).unwrap(),
-            ),
-        )
+        let missing_handle: EvaluationOutcomeResponse = serde_json::from_str(&reg.evaluate_call(
+            999_999,
+            &serde_json::to_string(&call_envelope(1, "crm::get_customer", json!({}))).unwrap(),
+        ))
         .unwrap();
         assert!(!missing_handle.ok);
         assert_eq!(missing_handle.verdict, Verdict::Deny);
@@ -714,9 +804,11 @@ mod tests {
         let handle = created.handle.unwrap();
 
         let call = call_envelope(1, "crm::get_customer", json!({}));
-        let out: EvaluationOutcomeResponse =
-            serde_json::from_str(&evaluate_call(handle, &serde_json::to_string(&call).unwrap()))
-                .unwrap();
+        let out: EvaluationOutcomeResponse = serde_json::from_str(&evaluate_call(
+            handle,
+            &serde_json::to_string(&call).unwrap(),
+        ))
+        .unwrap();
         assert_eq!(out.verdict, Verdict::Allow);
 
         // Negative budget delta in receipt must be rejected fail-closed
@@ -737,10 +829,8 @@ mod tests {
 
     #[test]
     fn wal_persistence_and_forged_grant_rejection() {
-        let wal_path = std::env::temp_dir().join(format!(
-            "limes_ffi_wal_test_{}.jsonl",
-            std::process::id()
-        ));
+        let wal_path =
+            std::env::temp_dir().join(format!("limes_ffi_wal_test_{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&wal_path);
 
         let wal_policy = r#"
@@ -756,13 +846,15 @@ mod tests {
             "policy_source": wal_policy,
             "wal_path": wal_path.to_string_lossy(),
         });
-        let c1: CreateEngineResponse = serde_json::from_str(&reg.create_engine(&cfg1.to_string())).unwrap();
+        let c1: CreateEngineResponse =
+            serde_json::from_str(&reg.create_engine(&cfg1.to_string())).unwrap();
         assert!(c1.ok);
         let h1 = c1.handle.unwrap();
 
         let call1 = call_envelope(1, "pay::send", json!({"amount": 70}));
         let out1: EvaluationOutcomeResponse =
-            serde_json::from_str(&reg.evaluate_call(h1, &serde_json::to_string(&call1).unwrap())).unwrap();
+            serde_json::from_str(&reg.evaluate_call(h1, &serde_json::to_string(&call1).unwrap()))
+                .unwrap();
         assert_eq!(out1.verdict, Verdict::Allow);
         let res1 = response_envelope(2, "pay::send", json!({"ok": true}), false);
         let _ = reg.evaluate_response(
@@ -772,13 +864,15 @@ mod tests {
         assert!(reg.destroy_engine(h1));
 
         // Second engine pointing at the same WAL file sees the 70.00 committed spend
-        let c2: CreateEngineResponse = serde_json::from_str(&reg.create_engine(&cfg1.to_string())).unwrap();
+        let c2: CreateEngineResponse =
+            serde_json::from_str(&reg.create_engine(&cfg1.to_string())).unwrap();
         assert!(c2.ok);
         let h2 = c2.handle.unwrap();
         let mut call2 = call_envelope(1, "pay::send", json!({"amount": 40}));
         call2.session_id = "sess-2".to_owned();
         let out2: EvaluationOutcomeResponse =
-            serde_json::from_str(&reg.evaluate_call(h2, &serde_json::to_string(&call2).unwrap())).unwrap();
+            serde_json::from_str(&reg.evaluate_call(h2, &serde_json::to_string(&call2).unwrap()))
+                .unwrap();
         assert_eq!(out2.verdict, Verdict::Deny);
         assert!(reg.destroy_engine(h2));
 
@@ -798,7 +892,8 @@ mod tests {
             "grant": GrantTokenDto::from_grant(&forged_grant),
         });
         let denied: EvaluationOutcomeResponse =
-            serde_json::from_str(&reg.evaluate_call_with_grant(h3, &grant_req.to_string())).unwrap();
+            serde_json::from_str(&reg.evaluate_call_with_grant(h3, &grant_req.to_string()))
+                .unwrap();
         assert_eq!(denied.verdict, Verdict::RequireApproval);
         assert!(reg.destroy_engine(h3));
     }

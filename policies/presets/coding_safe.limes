@@ -1,0 +1,89 @@
+policy CodingSafePreset version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool fs::read {
+    allow_call
+    on_result {
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool fs::write {
+    allow_call
+  }
+
+  tool git::status {
+    allow_call
+  }
+
+  tool git::diff {
+    allow_call
+  }
+
+  tool git::commit {
+    allow_call
+  }
+
+  tool git::push {
+    allow_call
+  }
+
+  tool shell::exec {
+    allow_call
+    on_result {
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  rule ReadInsideWorkspace {
+    deny tool fs::read(path)
+      when not path_within(path, "/workspace")
+      message "LIMES: fs::read escapes /workspace."
+  }
+
+  rule DenySensitiveDotfilesRead {
+    deny tool fs::read(path)
+      when matches(canonical_path(path), "(^|/)(\\.env(\\..+)?|id_rsa|id_ed25519|\\.git/config|.*\\.(pem|key))$")
+      message "LIMES: reading secret/key files is forbidden."
+  }
+
+  rule WriteInsideWorkspace {
+    deny tool fs::write(path)
+      when not path_within(path, "/workspace")
+      message "LIMES: fs::write escapes /workspace."
+  }
+
+  rule DenySensitiveDotfilesWrite {
+    deny tool fs::write(path)
+      when matches(canonical_path(path), "(^|/)(\\.env(\\..+)?|id_rsa|id_ed25519|\\.git/config|.*\\.(pem|key))$")
+      message "LIMES: modifying secret/key files is forbidden."
+  }
+
+  rule NoForcePush {
+    deny tool git::push(remote, refspec)
+      when refspec in ["--force", "-f", "--force-with-lease"] or starts_with(refspec, "+")
+      message "LIMES: force-push is forbidden."
+  }
+
+  rule SafeShellCommands {
+    deny tool shell::exec(cmd)
+      when not (shell_commands(cmd) in ["git", "cargo", "rg", "ls", "cat", "grep", "find", "pytest", "npm", "pnpm"])
+      message "LIMES: shell executable is not in the coding-safe allowlist."
+  }
+
+  rule NoShellSubshellOrNetwork {
+    deny tool shell::exec(cmd)
+      when not shell_no_subshell(cmd) or not shell_no_network(cmd)
+      message "LIMES: subshells, obfuscation, and network tools are forbidden."
+  }
+
+  rule ShellWorkspaceSandbox {
+    deny tool shell::exec(cmd)
+      when not shell_paths_within(cmd, "/workspace")
+      message "LIMES: shell command references a path outside /workspace."
+  }
+
+  limit count(shell::exec) <= 50 per session
+    message "LIMES: session shell invocation limit reached."
+}

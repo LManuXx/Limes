@@ -3,8 +3,9 @@
 use limes_extractors::LinearRegex;
 use limes_syntax::{CompOp, LogicalOp, Span};
 use limes_types::{
-    BudgetDelta, BudgetScope, CapabilityKind, ConfidentialityLevel, DefaultPosture, FieldPath,
-    FixedI64, IntegrityLevel, QualifiedIdent, SecurityLabel, Verdict, WindowSpec,
+    BudgetDelta, BudgetScope, CapabilityKind, CompartmentMask, ConfidentialityLevel,
+    DefaultPosture, FieldPath, FixedI64, IntegrityLevel, QualifiedIdent, SecurityLabel, Verdict,
+    WindowSpec,
 };
 
 /// Fully resolved, typechecked, and canonicalized `.limes` policy ready for
@@ -19,6 +20,8 @@ pub struct HirPolicy {
     pub default_posture: DefaultPosture,
     /// Whether `limes.lock` MCP schema pinning is active (`true` by default).
     pub pin_schemas: bool,
+    /// Ordered compartment names mapped deterministically to bit indices `0..32`.
+    pub compartment_names: Vec<String>,
     /// Consolidated capability specifications.
     pub capabilities: Vec<HirCapability>,
     /// Typechecked conditional verdict rules.
@@ -56,6 +59,8 @@ pub struct HirEffects {
     pub taint_conf: Option<ConfidentialityLevel>,
     /// Optional ambient integrity taint applied to open context.
     pub taint_integ: Option<IntegrityLevel>,
+    /// Compartment bitmask unioned into the ambient context label.
+    pub taint_compartments: CompartmentMask,
     /// Whether this phase commits `called_before` history (`None` = default on `on_result`,
     /// `Some(Some(pred))` = gated by result predicate).
     pub commit_history_guard: Option<Option<HirExpr>>,
@@ -79,6 +84,8 @@ pub enum HirMaskSelector {
     Fields(Vec<FieldPath>),
     /// Pre-compiled Thompson NFA/DFA regular expression.
     Pattern(LinearRegex),
+    /// Deterministic free-text secret detector (known prefixes, PEM, JWT, high entropy).
+    SecretsAuto,
 }
 
 /// Typechecked conditional verdict rule.
@@ -169,6 +176,8 @@ pub enum HirExpr {
     SessionConfIn(Vec<ConfidentialityLevel>),
     /// Ambient integrity membership (`session.integrity in [...]`).
     SessionIntegIn(Vec<IntegrityLevel>),
+    /// Ambient compartment bit test (`session.has_compartment("web_docs")`).
+    SessionHasCompartment(u32),
     /// Temporal prerequisite check (`called_before(ns::tool)`).
     CalledBefore(QualifiedIdent),
     /// Symbolic vault label check (`has_vault_label(path, LEVEL)`).
@@ -228,6 +237,24 @@ pub enum HirExpr {
         operand: HirScalar,
         /// Candidate scalar constants.
         candidates: Vec<HirConst>,
+    },
+    /// POSIX shell command allowlist (`shell_commands(cmd) in ["git", "cargo"]`).
+    ShellCommandsIn {
+        /// String scalar yielding the shell command.
+        command: HirScalar,
+        /// Allowed executable basenames.
+        allowed_commands: Vec<String>,
+    },
+    /// POSIX shell subshell/obfuscation prohibition (`shell_no_subshell(cmd)`).
+    ShellNoSubshell(HirScalar),
+    /// POSIX shell network utility prohibition (`shell_no_network(cmd)`).
+    ShellNoNetwork(HirScalar),
+    /// POSIX shell path sandbox containment (`shell_paths_within(cmd, "/workspace")`).
+    ShellPathsWithin {
+        /// String scalar yielding the shell command.
+        command: HirScalar,
+        /// Sandbox root scalar.
+        sandbox_root: HirScalar,
     },
 }
 

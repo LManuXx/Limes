@@ -213,6 +213,10 @@ pub struct StringDomain {
     pub url_host_eq: Option<String>,
     /// Forbidden `url_host(s)`.
     pub url_host_ne: Vec<String>,
+    /// Positive `url_host(s) in [...]` host allowlists.
+    pub url_host_in: Vec<Vec<String>>,
+    /// Negative `not (url_host(s) in [...])` host denylists.
+    pub url_host_not_in: Vec<Vec<String>>,
     /// Constraints on `url_scheme(s)`.
     pub url_scheme_eq: Option<String>,
     /// Forbidden `url_scheme(s)`.
@@ -278,10 +282,24 @@ impl StringDomain {
         // URL host/scheme aware candidates
         if self.url_host_eq.is_some()
             || !self.url_host_ne.is_empty()
+            || !self.url_host_in.is_empty()
+            || !self.url_host_not_in.is_empty()
             || self.url_scheme_eq.is_some()
             || !self.url_scheme_ne.is_empty()
         {
             let scheme = self.url_scheme_eq.as_deref().unwrap_or("https");
+            let alt_scheme = if scheme == "https" { "http" } else { "https" };
+            for list in &self.url_host_in {
+                for h in list {
+                    let host_fmt = if h.contains(':') && !h.starts_with('[') {
+                        format!("[{h}]")
+                    } else {
+                        h.clone()
+                    };
+                    candidates.push(format!("{scheme}://{host_fmt}/resource"));
+                    candidates.push(format!("{alt_scheme}://{host_fmt}/resource"));
+                }
+            }
             let host = self
                 .url_host_eq
                 .as_deref()
@@ -294,6 +312,14 @@ impl StringDomain {
         // Regex-synthesized candidates from `regex_syntax::hir::Hir`
         for re in &self.pos_regexes {
             if let Some(sample) = synthesize_hir_sample(re.hir()) {
+                for root in &self.pos_path_roots {
+                    let trimmed = sample.trim_start_matches('/');
+                    if root == "/" {
+                        candidates.push(format!("/{trimmed}"));
+                    } else {
+                        candidates.push(format!("{root}/{trimmed}"));
+                    }
+                }
                 if !longest_prefix.is_empty() || !longest_suffix.is_empty() {
                     candidates.push(format!("{longest_prefix}{sample}{longest_suffix}"));
                 }
@@ -449,6 +475,22 @@ impl StringDomain {
                 return false;
             };
             if &actual == bad_host {
+                return false;
+            }
+        }
+        for allowed in &self.url_host_in {
+            let Ok(actual) = extract_url_host(candidate) else {
+                return false;
+            };
+            if !allowed.iter().any(|h| h == &actual) {
+                return false;
+            }
+        }
+        for forbidden in &self.url_host_not_in {
+            let Ok(actual) = extract_url_host(candidate) else {
+                return false;
+            };
+            if forbidden.iter().any(|h| h == &actual) {
                 return false;
             }
         }

@@ -287,7 +287,8 @@ done"#;
 fn proxy_listen_http_and_upstream_http_handle_session_id_and_sse() {
     let backend_addr = free_addr();
     let proxy_addr = free_addr();
-    let policy_src = "policy HttpCli {\n  default deny\n  tool crm::read {\n    allow_call\n  }\n}\n";
+    let policy_src =
+        "policy HttpCli {\n  default deny\n  tool crm::read {\n    allow_call\n  }\n}\n";
 
     let backend_bind = backend_addr.clone();
     thread::spawn(move || {
@@ -324,8 +325,7 @@ fn proxy_listen_http_and_upstream_http_handle_session_id_and_sse() {
         .unwrap();
     let _guard = ChildGuard(child);
 
-    let allowed_body =
-        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"crm::read","arguments":{}}}"#;
+    let allowed_body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"crm::read","arguments":{}}}"#;
     let sse_req = format!(
         "POST /mcp HTTP/1.1\r\nHost: {proxy_addr}\r\nMcp-Session-Id: cli-sess-1\r\nAccept: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
         allowed_body.len(),
@@ -346,8 +346,7 @@ fn proxy_listen_http_and_upstream_http_handle_session_id_and_sse() {
     assert!(sse_resp.contains("event: message\ndata: "));
     assert!(sse_resp.contains("upstream:crm::read"));
 
-    let denied_body =
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell::exec","arguments":{}}}"#;
+    let denied_body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell::exec","arguments":{}}}"#;
     let json_req = format!(
         "POST /mcp HTTP/1.1\r\nHost: {proxy_addr}\r\nMcp-Session-Id: cli-sess-2\r\nAccept: application/json\r\nContent-Length: {}\r\n\r\n{}",
         denied_body.len(),
@@ -394,5 +393,163 @@ fn proxy_rejects_invalid_flag_combinations() {
         .unwrap();
     assert!(!both_upstreams.success());
 
+    let both_policy_and_preset = bin()
+        .args([
+            "proxy",
+            "--policy",
+            policy.to_str().unwrap(),
+            "--preset",
+            "coding-safe",
+            "--",
+            "true",
+        ])
+        .status()
+        .unwrap();
+    assert!(!both_policy_and_preset.success());
+
+    let unknown_preset = bin()
+        .args(["proxy", "--preset", "nonexistent-preset", "--", "true"])
+        .status()
+        .unwrap();
+    assert!(!unknown_preset.success());
+
     let _ = fs::remove_file(&policy);
+}
+
+#[test]
+fn presets_config_emit_toml_compile_and_lsp_end_to_end() {
+    // 1. Preset listing & inspection:
+    let list_out = bin().args(["preset", "list"]).output().unwrap();
+    assert!(list_out.status.success());
+    let list_txt = String::from_utf8_lossy(&list_out.stdout);
+    assert!(list_txt.contains("coding-safe"));
+    assert!(list_txt.contains("readonly-research"));
+    assert!(list_txt.contains("pii-guard"));
+
+    let show_out = bin()
+        .args(["preset", "show", "coding-safe"])
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+    assert!(String::from_utf8_lossy(&show_out.stdout).contains("policy CodingSafePreset"));
+
+    // 2. limes.toml -> emit, verify, and compile directly to policy.wasm:
+    let pid = std::process::id();
+    let toml_path = std::env::temp_dir().join(format!("limes-cli-{pid}-workspace.toml"));
+    let emitted_path = std::env::temp_dir().join(format!("limes-cli-{pid}-emitted.limes"));
+    let wasm_path = std::env::temp_dir().join(format!("limes-cli-{pid}-toml-policy.wasm"));
+    fs::write(
+        &toml_path,
+        r#"
+[policy]
+name = "CliTomlGuard"
+version = "1.0"
+default = "deny"
+pin_schemas = true
+
+[allow]
+tools = ["fs::read", "shell::exec"]
+
+[paths]
+tools = ["fs::read"]
+root = "/workspace"
+deny_sensitive_dotfiles = true
+
+[shell]
+tool = "shell::exec"
+allow_commands = ["git", "cargo", "rg"]
+no_subshell = true
+no_network = true
+paths_within = "/workspace"
+
+[secrets]
+auto_mask_tools = ["fs::read", "shell::exec"]
+
+[[limits]]
+tool = "shell::exec"
+max_count = 30
+per = "session"
+"#,
+    )
+    .unwrap();
+
+    let emit = bin()
+        .args([
+            "config",
+            "emit",
+            toml_path.to_str().unwrap(),
+            "-o",
+            emitted_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        emit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&emit.stderr)
+    );
+    let emitted = fs::read_to_string(&emitted_path).unwrap();
+    assert!(emitted.contains("policy CliTomlGuard"));
+
+    let ver = bin()
+        .args(["verify", toml_path.to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(ver.success());
+
+    let comp = bin()
+        .args([
+            "compile",
+            toml_path.to_str().unwrap(),
+            "-o",
+            wasm_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(comp.success());
+    assert!(wasm_path.is_file());
+
+    // 3. Live `limes lsp` process over stdio:
+    let mut child = bin()
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let open = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": "file:///test.limes",
+                "languageId": "limes",
+                "version": 1,
+                "text": "policy Shadow {\n  default deny\n  tool pay::send { allow_call }\n  rule BlockAll { deny tool pay::send(amount) }\n  rule Dead { require_approval tool pay::send(amount) when amount > 10.00 }\n}\n"
+            }
+        }
+    })
+    .to_string();
+    let shut = r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#;
+    let exit = r#"{"jsonrpc":"2.0","method":"exit"}"#;
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        for msg in [init, &open, shut, exit] {
+            write!(stdin, "Content-Length: {}\r\n\r\n{}", msg.len(), msg).unwrap();
+        }
+        stdin.flush().unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("limes-lsp"), "{stdout}");
+    assert!(stdout.contains("publishDiagnostics"), "{stdout}");
+    assert!(stdout.contains("verify"), "{stdout}");
+
+    let _ = fs::remove_file(&toml_path);
+    let _ = fs::remove_file(&emitted_path);
+    let _ = fs::remove_file(&wasm_path);
 }

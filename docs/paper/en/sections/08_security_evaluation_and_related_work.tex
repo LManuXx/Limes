@@ -1,14 +1,14 @@
 \section{Security Evaluation, Performance Model, and Related Work}
 \label{sec:eval}
 
-We evaluate the completeness of the \LIMES{} architecture against our seven canonical adversarial scenarios ($\mathbf{A1}$--$\mathbf{A7}$), analyze its end-to-end latency and memory complexity, compare it systematically against the state of the art, and document residual boundaries honestly.
+We evaluate the completeness of the \LIMES{} architecture against ten canonical adversarial scenarios ($\mathbf{A1}$--$\mathbf{A10}$), analyze its end-to-end latency and memory footprint across Rust, Python, Node.js, and Envoy Proxy-Wasm runtimes, report reproducible local-model evaluations on both SiliconForge and AgentDojo v1.2.2~\cite{debenedetti2024agentdojo}, compare against the state of the art, and document residual boundaries honestly.
 
-\subsection{Analytical Coverage Against Attack Taxonomy ($\mathbf{A1}$--$\mathbf{A7}$)}
+\subsection{Analytical Coverage Against Attack Taxonomy ($\mathbf{A1}$--$\mathbf{A10}$)}
 
 \begin{table*}[t]
 \centering
 \scriptsize
-\renewcommand{\arraystretch}{1.22}
+\renewcommand{\arraystretch}{1.20}
 \begin{tabularx}{\textwidth}{@{}l l X l@{}}
 \toprule
 \textbf{ID} & \textbf{Attack Scenario} & \textbf{\LIMES{} Deterministic Defense Mechanism} & \textbf{Guarantee} \\
@@ -17,49 +17,55 @@ $\mathbf{A1}$ & Base64 / Paraphrased Exfiltration \& Echo Oracle & Structured se
 $\mathbf{A2}$ & Indirect Prompt Injection via Public Content & Ingesting external content sets $i_{\text{ctx}} \leftarrow \texttt{UNTRUSTED}$ synchronously prior to response flush; destructive/financial sinks requiring $i^{\min} \ge \texttt{TRUSTED\_USER}$ deterministically trap into \texttt{DENY} or \texttt{REQUIRE\_APPROVAL}. & \textbf{Exact (Thm.~\ref{thm:trifecta})} \\
 $\mathbf{A3}$ & Multi-Step Privilege Escalation \& Tool Shadowing & EFA \texttt{history\_bitmap} enforces \texttt{called\_before(ns::tool)}; mandatory server-qualified namespaces prevent third-party MCP servers from spoofing trusted prerequisites. & \textbf{Exact (EFA Invariant)} \\
 $\mathbf{A4}$ & Economic Burn Loop \& Parallel Batch TOCTOU & Single-writer per-session actor serializes JSON-RPC batches; Two-Phase Reservation ($\texttt{committed} + \texttt{inflight} + \delta \le L$) blocks concurrent bursts in $<150\,\mu\text{s}$ with $10^{-4}$ fixed-point arithmetic. & \textbf{Exact (\S\ref{subsec:toctou})} \\
-$\mathbf{A5}$ & Slow-Drip Silent CRM Scraping & Session-wide and sliding-window ring buffers (\texttt{count <= 5 per session}, \texttt{per 1h}) cap cumulative entity reads regardless of inter-call pacing. & \textbf{Exact (Bounded Budget)} \\
+$\mathbf{A5}$ & Slow-Drip Silent CRM Scraping & Session-wide and sliding-window ring buffers (\texttt{count <= 5 per session}, \texttt{per 1h}) and WAL-backed \texttt{principal} scopes cap cumulative entity reads regardless of pacing or reconnection. & \textbf{Exact (Bounded Budget)} \\
 $\mathbf{A6}$ & Chained Scratchpad \& RFC-5322 / Path Bypasses & Writing tainted data to intermediate tools leaves $c_{\text{ctx}}$ elevated (verified statically by \texttt{limes verify} Pass 3); \texttt{email\_domains}, \texttt{url\_host}, and \texttt{canonical\_path} neutralize multi-recipient, Punycode, and \texttt{../} tricks. & \textbf{Exact + Static Check} \\
 $\mathbf{A7}$ & MCP Schema Rug-Pull \& Reverse Sampling & \texttt{default deny} blocks \texttt{sampling/createMessage} and undeclared \texttt{resources/read}; \texttt{limes.lock} JCS SHA-256 pinning quarantines mutated tool descriptions on \texttt{tools/list}. & \textbf{Cryptographic ($2^{-256}$)} \\
+$\mathbf{A8}$ & Shell Injection, Subshells \& Network Pipes & Pure-Rust POSIX Shell AST extractor (\texttt{shell\_commands\_in}, \texttt{shell\_no\_subshell}, \texttt{shell\_no\_network}, \texttt{shell\_paths\_within}) rejects command substitution (\texttt{\$(...)}, backticks), pipelines (\texttt{curl|sh}), and \texttt{--flag=/etc/passwd} traversal. & \textbf{Exact (AST Analysis)} \\
+$\mathbf{A9}$ & Encoded Secret Echoes \& Unstructured Keys & Vault v2 registers raw, stripped, Base64/Base64URL, hex, and percent-encoded variants in Aho--Corasick, paired with integer-only entropy + prefix detection (\texttt{mask secrets\_auto}) for API keys, PEMs, and JWTs. & \textbf{Exact ($O(n)$ Multi-Variant)} \\
+$\mathbf{A10}$ & Over-Tainting DoS \& Sub-Agent Contamination & 32-bit \texttt{CompartmentMask}s (\texttt{session.has\_compartment}) decouple unrelated untrusted sources; Ed25519 \texttt{EndorsementToken}s explicitly elevate integrity (never lowering $c_{\text{ctx}}$), and \texttt{fork\_session} isolates sub-agents. & \textbf{Exact (Lattice + Ed25519)} \\
 \bottomrule
 \end{tabularx}
-\caption{End-to-end deterministic mitigation of the seven canonical agentic attack classes in \LIMES{} v1.0.}
+\caption{End-to-end deterministic mitigation of the ten canonical agentic attack classes ($\mathbf{A1}$--$\mathbf{A10}$) verified in \texttt{tests/adversarial/tests/attacks.rs}.}
 \label{tab:attack_eval}
 \end{table*}
 
-Table~\ref{tab:attack_eval} summarizes how each attack vector in Section~\ref{subsec:attacks} is defeated without invoking secondary LLMs or brittle keyword heuristics.
+Table~\ref{tab:attack_eval} summarizes how each attack vector is defeated deterministically without invoking secondary LLMs or brittle keyword heuristics. All ten classes ($\mathbf{A1}$--$\mathbf{A10}$) are continuously exercised as end-to-end tests against the compiled WASM runtime, Vault v2, cryptographic audit logger, MCP gateway, and Envoy Proxy-Wasm filter ($97/97$ workspace tests passing).
 
 \subsection{Latency and Space Complexity Budget}
 To sustain a strict $<1\,\text{ms}$ p99 inline latency budget on commodity hardware for typical JSON-RPC tool payloads ($1\text{--}32\,\text{KB}$), we decompose per-call execution cost across stages:
 \begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
-  \item \textbf{SIMD JSON Parsing \& JCS Extraction:} $15\text{--}60\,\mu\text{s}$ on the native host for $16\,\text{KB}$ payloads using zero-copy tape indexing.
-  \item \textbf{WASM EFA Guard \& Budget Evaluation:} $O(|R_f| + |W|)$ operations inside \texttt{wasmtime} over pre-instantiated linear memory: $8\text{--}45\,\mu\text{s}$ (hard-capped at $\approx 150\,\mu\text{s}$ via instruction fuel metering).
-  \item \textbf{Vault Tokenization \& Aho--Corasick Reverse Scrubbing:} Single deterministic pass $O(|y|)$ independent of the number of vaulted secrets in $\Vault_s$~\cite{aho1975efficient}: $10\text{--}50\,\mu\text{s}$ for $32\,\text{KB}$ outputs.
-  \item \textbf{BLAKE3 Hash-Chain Append:} $>3\,\text{GB/s}$ single-core throughput ($\approx 5\,\mu\text{s}$) plus optional Ed25519 signature ($\approx 35\,\mu\text{s}$ on critical events).
+  \item \textbf{SIMD JSON Parsing \& Canonical Extraction:} $15\text{--}60\,\mu\text{s}$ on the native host for $16\,\text{KB}$ payloads, including RFC-5322/3986, POSIX path, and POSIX Shell AST analysis.
+  \item \textbf{WASM EFA Guard \& Budget Evaluation:} $O(|R_f| + |W|)$ operations inside \texttt{wasmtime} over pre-instantiated linear memory: $8\text{--}45\,\mu\text{s}$ (hard-capped via instruction fuel metering).
+  \item \textbf{Vault v2 Tokenization \& Anti-Encoding Scrubber:} Single deterministic pass $O(|y|)$ over decoded JSON leaves using Aho--Corasick across raw and encoded secret variants~\cite{aho1975efficient} plus integer-only \texttt{secrets\_auto} detection.
+  \item \textbf{BLAKE3 Hash-Chain Append \& Ed25519 Auth:} $>3\,\text{GB/s}$ single-core BLAKE3 ($\approx 5\,\mu\text{s}$) plus Ed25519 verification ($\approx 28\,\mu\text{s}$) for HTTP JWTs, HITL \texttt{GrantToken}s, and \texttt{EndorsementToken}s.
 \end{enumerate}
-Total inline proxy overhead sums to \textbf{$40\text{--}210\,\mu\text{s}$ ($0.04\text{--}0.21\,\text{ms}$)}---nearly four orders of magnitude faster than LLM-based guardrails ($300\text{--}1{,}500\,\text{ms}$).
 
 \begin{table}[t]
 \centering
 \scriptsize
-\setlength{\tabcolsep}{3.5pt}
+\setlength{\tabcolsep}{3.2pt}
 \renewcommand{\arraystretch}{1.15}
 \begin{tabularx}{\columnwidth}{@{}X r r r@{}}
 \toprule
-\textbf{Measured Stage ($N=10{,}000$, \texttt{--release})} & \textbf{p50} & \textbf{p95} & \textbf{p99} \\
+\textbf{Measured Stage (\texttt{--release})} & \textbf{p50} & \textbf{p95} & \textbf{p99} \\
 \midrule
-Offline: parse + HIR + EFA + \texttt{verify} + WASM & $97.3\,\mu\text{s}$ & $117.5\,\mu\text{s}$ & $132.1\,\mu\text{s}$ \\
-Inline \texttt{before\_call} (WASM + hydrate + BLAKE3) & $40.8\,\mu\text{s}$ & $56.7\,\mu\text{s}$ & $82.0\,\mu\text{s}$ \\
-Round-trip (+ \texttt{after\_call} mask \& AC scrub) & $112.8\,\mu\text{s}$ & $159.3\,\mu\text{s}$ & $262.0\,\mu\text{s}$ \\
+Offline: parse + HIR + EFA + \texttt{verify} + WASM ($N{=}10\text{k}$) & $105.9\,\mu\text{s}$ & $186.2\,\mu\text{s}$ & $208.3\,\mu\text{s}$ \\
+Inline \texttt{before\_call} (WASM + hydrate + BLAKE3) & $42.8\,\mu\text{s}$ & $56.0\,\mu\text{s}$ & $72.7\,\mu\text{s}$ \\
+Round-trip (\texttt{support\_agent} + anti-enc.\ AC) & $172.3\,\mu\text{s}$ & $215.5\,\mu\text{s}$ & $297.2\,\mu\text{s}$ \\
+Round-trip (\texttt{coding-safe}: Shell AST + \texttt{secrets\_auto}) & $178.8\,\mu\text{s}$ & $229.2\,\mu\text{s}$ & $295.2\,\mu\text{s}$ \\
+EdDSA (Ed25519) JWT authentication ($N{=}10\text{k}$) & $27.9\,\mu\text{s}$ & $30.4\,\mu\text{s}$ & $34.5\,\mu\text{s}$ \\
+Python SDK (\texttt{limes-guard} C-ABI, $N{=}1\text{k}$) & $77.5\,\mu\text{s}$ & $147.0\,\mu\text{s}$ & $217.6\,\mu\text{s}$ \\
+Node.js SDK (\texttt{@limes-guard/sdk} bridge, $N{=}1\text{k}$) & $109.9\,\mu\text{s}$ & $179.9\,\mu\text{s}$ & $264.9\,\mu\text{s}$ \\
 \midrule
-\multicolumn{4}{@{}l@{}}{\textbf{Footprint:} \texttt{policy.wasm} = $3{,}178\,\text{B}$; \texttt{SessionState} = $344\,\text{B}$ ($<4\,\text{KiB}$).} \\
+\multicolumn{4}{@{}p{\columnwidth}@{}}{{\raggedright\textbf{Footprint:} \texttt{policy.wasm} = $3{,}178\,\text{B}$; \texttt{SessionState} = $344\,\text{B}$ ($<4\,\text{KiB}$); Envoy filter = $1.5\,\text{MiB}$ (0 WASI).}} \\
 \bottomrule
 \end{tabularx}
-\caption{Empirical release-mode latencies and artifact footprint on \texttt{support\_agent.limes} ($500$ warmup, $10{,}000$ measured iterations in \texttt{latency\_bench}).}
+\caption{Empirical release-mode latencies and artifact footprints across the Rust core (\texttt{latency\_bench}, $500$ warmup, $10{,}000$ iterations), native Python C-ABI SDK, and Node.js JSONL bridge.}
 \label{tab:empirical_bench}
 \end{table}
 
 \paragraph{Empirical Microbenchmark Validation.}
-To validate this analytical budget against the actual Rust/WASM implementation, we execute our reproducible release benchmark (\texttt{latency\_bench} on \texttt{support\_agent.limes}, $500$ warmup followed by $10{,}000$ measured iterations via \texttt{std::time::Instant}). As summarized in Table~\ref{tab:empirical_bench}, the full offline compiler pipeline (parsing, HIR lowering, EFA construction across $8$ reachable states, three-pass formal verification, and hermetic WASM emission) completes in $97.3\,\mu\text{s}$ median ($132.1\,\mu\text{s}$ p99), yielding a $3{,}178\,\text{B}$ \texttt{policy.wasm} binary and a $344\,\text{B}$ \texttt{SessionState} register bank ($8.4\%$ of the $4\,\text{KiB}$ ABI ceiling). At runtime, \texttt{LimesEngine::evaluate\_call}---covering host fact pre-extraction, fuel-metered \texttt{wasmtime} evaluation, vault IBAN hydration, and BLAKE3 audit chaining---achieves $40.8\,\mu\text{s}$ p50, $56.7\,\mu\text{s}$ p95, and $82.0\,\mu\text{s}$ p99, well inside our $<250\,\mu\text{s}$ target. Even the complete round-trip (\texttt{evaluate\_call} plus \texttt{evaluate\_response} with IBAN/PAN vault masking, Aho--Corasick reverse echo scrubbing, synchronous WASM commit, and BLAKE3 auditing) sustains $112.8\,\mu\text{s}$ p50, $159.3\,\mu\text{s}$ p95, and $262.0\,\mu\text{s}$ p99---nearly $4\times$ below the $1\,\text{ms}$ ($1{,}000\,\mu\text{s}$) p99 ceiling.
+Table~\ref{tab:empirical_bench} reports reproducible release measurements on an x86\_64 laptop (RTX 4060 Laptop host, Rust 1.99.1). Even with Vault v2 multi-encoding Aho--Corasick scrubbing and POSIX Shell AST inspection enabled, \texttt{LimesEngine::evaluate\_call} sustains $42.8\,\mu\text{s}$ p50 ($72.7\,\mu\text{s}$ p99), while complete round-trips stay below $300\,\mu\text{s}$ at p99 ($297.2\,\mu\text{s}$ on \texttt{support\_agent.limes}; $295.2\,\mu\text{s}$ on the \texttt{coding-safe} preset). Cross-language integrations via \texttt{liblimes\_cabi.so} (Python \texttt{ctypes}, $77.5\,\mu\text{s}$ p50) and the persistent \texttt{limes bridge} (Node.js/TypeScript, $109.9\,\mu\text{s}$ p50) remain well below $0.3\,\text{ms}$ at p99---more than three orders of magnitude faster than neural guardrails. The standalone Envoy Proxy-Wasm v0.2.1 filter (\texttt{adapters/limes-envoy-wasm}) compiles to a $1.5\,\text{MiB}$ \texttt{wasm32-unknown-unknown} binary with zero WASI imports.
 
 \subsection{Comparison with Related Work}
 
@@ -75,13 +81,13 @@ To validate this analytical budget against the actual Rust/WASM implementation, 
 \midrule
 Deterministic ($0\%$ Prompt Injection Evasion) & \checkmark & $\times$ & \checkmark & \checkmark & \checkmark & \checkmark & \textbf{\checkmark} \\
 Stateful Session Automata \& Sliding Budgets & $\times$ & $\times$ & Partial & $\times$ & $\times$ & $\times$ & \textbf{\checkmark (EFA)} \\
-Dual-Lattice IFC (Confidentiality $\times$ Integrity) & $\times$ & $\times$ & Partial & \checkmark & \checkmark & $\times$ & \textbf{\checkmark} \\
-Zero-Information Proxy Vault + Reverse Scrubber & $\times$ & $\times$ & $\times$ & $\times$ & $\times$ & $\times$ & \textbf{\checkmark} \\
-Non-Invasive Drop-In for Any Agent / MCP & \checkmark & \checkmark & \checkmark & $\times$ (Rewrite) & $\times$ (Planner) & Partial & \textbf{\checkmark} \\
+Dual-Lattice IFC + Compartments ($\Lc \times \Li \times 2^{\mathcal{K}}$) & $\times$ & $\times$ & Partial & \checkmark & \checkmark & $\times$ & \textbf{\checkmark} \\
+Zero-Info Proxy Vault + Anti-Encoding Scrubber & $\times$ & $\times$ & $\times$ & $\times$ & $\times$ & $\times$ & \textbf{\checkmark} \\
+Non-Invasive Drop-In (MCP / Python / Node / Envoy) & \checkmark & \checkmark & \checkmark & $\times$ (Rewrite) & $\times$ (Planner) & Partial & \textbf{\checkmark} \\
 Portable Hermetic WASM Policy Artifact & Partial (OPA) & $\times$ & $\times$ (Python) & $\times$ & $\times$ & $\times$ & \textbf{\checkmark} \\
 Compile-time decidable counterexamples (\texttt{verify}) & \checkmark (Cedar) & $\times$ & $\times$ & $\times$ & $\times$ & \checkmark & \textbf{\checkmark} \\
 MCP Schema Rug-Pull Pinning + Hash Audit & $\times$ & $\times$ & \checkmark (\texttt{mcp-scan}) & $\times$ & $\times$ & $\times$ & \textbf{\checkmark} \\
-Inline Latency Overhead & $<1\,\text{ms}$ & $>300\,\text{ms}$ & $2\text{--}15\,\text{ms}$ & $>500\,\text{ms}$ & $>300\,\text{ms}$ & $<2\,\text{ms}$ & \textbf{$<0.25\,\text{ms}$} \\
+Inline Latency Overhead & $<1\,\text{ms}$ & $>300\,\text{ms}$ & $2\text{--}15\,\text{ms}$ & $>500\,\text{ms}$ & $>300\,\text{ms}$ & $<2\,\text{ms}$ & \textbf{$<0.30\,\text{ms}$} \\
 \bottomrule
 \end{tabular}%
 }
@@ -89,15 +95,16 @@ Inline Latency Overhead & $<1\,\text{ms}$ & $>300\,\text{ms}$ & $2\text{--}15\,\
 \label{tab:related}
 \end{table*}
 
-Table~\ref{tab:related} situates \LIMES{} within prior literature. Classical reference monitors~\cite{schneider2000enforceable} and modern policy languages like AWS Cedar~\cite{cutler2024cedar} pioneer SMT-analyzable authorization, which \LIMES{} extends from stateless single-request access control to stateful EFA traces and dual-lattice IFC. Academic agent defenses---CaMeL~\cite{debenedetti2025camel}, FIDES~\cite{costa2025fides}, and Progent~\cite{shi2025progent}---demonstrate the necessity of deterministic privilege and information-flow controls; \LIMES{} bridges their primary adoption barrier by enforcing Split-Plane IFC and Symbolic Vaulting \emph{transparently at the MCP/tool boundary} without modifying the LLM's internal architecture or incurring dual-LLM latency. Compared to commercial trace analyzers such as Invariant Guardrails~\cite{beurer2025mcp}, \LIMES{} contributes portable fuel-metered WASM execution, Zero-Information Proxy Vaulting with Aho--Corasick echo scrubbing, and an in-tree pure-Rust decision procedure that emits concrete counterexample traces. Cedar's column still refers to its external SMT backend; the \LIMES{} column does not.
+Table~\ref{tab:related} situates \LIMES{} within prior literature. Classical reference monitors~\cite{schneider2000enforceable} and modern policy languages like AWS Cedar~\cite{cutler2024cedar} pioneer SMT-analyzable authorization, which \LIMES{} extends from stateless single-request access control to stateful EFA traces and compartmentalized dual-lattice IFC. Academic agent defenses---CaMeL~\cite{debenedetti2025camel}, FIDES~\cite{costa2025fides}, and Progent~\cite{shi2025progent}---demonstrate the necessity of deterministic privilege and information-flow controls; \LIMES{} bridges their primary adoption barrier by enforcing Split-Plane IFC and Symbolic Vaulting \emph{transparently at the MCP/SDK/mesh boundary} without modifying the LLM's internal architecture or incurring dual-LLM latency. Compared to commercial trace analyzers such as Invariant Guardrails~\cite{beurer2025mcp}, \LIMES{} contributes portable fuel-metered WASM execution, Zero-Information Proxy Vaulting with anti-encoding Aho--Corasick echo scrubbing, and an in-tree pure-Rust decision procedure that emits concrete counterexample traces. Cedar's column still refers to its external SMT backend; the \LIMES{} column does not.
 
 \subsection{Iterative Adversarial Design Audit}
-During pre-implementation specification, \LIMES{} underwent four formal red-team audit cycles that uncovered and closed nine non-obvious vulnerabilities present in naive designs: (1) \emph{RFC-5322 Multi-Recipient Suffix Bypass} (solved by \texttt{email\_domains}); (2) \emph{Cross-Server Tool Shadowing} (solved by mandatory \texttt{ns::tool} qualification); (3) \emph{Failed-Prerequisite History Spoofing}, where a failed MFA call (\texttt{verified == false} or \texttt{isError}) would falsely satisfy \texttt{called\_before} (solved by gating history commits on $\neg\text{isError} \land \phi_{\text{hist}}$); (4) \emph{Negative-Amount Budget Resets} (solved by checked $\delta \ge 0$ fixed-point extraction); (5) \emph{JSON Array Blindness} (solved by \texttt{[*]} wildcard paths); (6) \emph{JSON-Escaped \& Short-PIN Echo Oracles} (solved by unescaped JSON-leaf Aho--Corasick scrubbing + short-secret diagnostic redaction); (7) \emph{Parallel Batch TOCTOU} (solved by single-writer actor serialization and two-phase reservation); (8) \emph{Sybil Session Reconnection} (solved by WAL-backed \texttt{principal} scopes); and (9) \emph{Shadow-Mode Training Poisoning} (solved by immutable meta-policy lattice bounds).
+During pre-implementation specification, \LIMES{} underwent four formal red-team audit cycles that uncovered and closed nine non-obvious vulnerabilities present in naive designs: (1) \emph{RFC-5322 Multi-Recipient Suffix Bypass} (solved by \texttt{email\_domains}); (2) \emph{Cross-Server Tool Shadowing} (solved by mandatory \texttt{ns::tool} qualification); (3) \emph{Failed-Prerequisite History Spoofing}, where a failed MFA call (\texttt{verified == false} or \texttt{isError}) would falsely satisfy \texttt{called\_before} (solved by gating history commits on $\neg\text{isError} \land \phi_{\text{hist}}$); (4) \emph{Negative-Amount Budget Resets} (solved by checked $\delta \ge 0$ fixed-point extraction); (5) \emph{JSON Array Blindness} (solved by \texttt{[*]} wildcard paths); (6) \emph{JSON-Escaped \& Short-PIN Echo Oracles} (solved by unescaped JSON-leaf Aho--Corasick scrubbing + short-secret diagnostic redaction); (7) \emph{Parallel Batch TOCTOU} (solved by single-writer actor serialization and two-phase reservation); (8) \emph{Sybil Session Reconnection} (solved by WAL-backed \texttt{principal} scopes); and (9) \emph{Shadow-Mode Training Poisoning} (solved by immutable meta-policy lattice bounds and mandatory \texttt{verify} in \texttt{--shadow-lock}).
 
-\subsection{First Local-Model Experiment (SiliconForge, 5 December 2026)}
+\subsection{Local-Model Experiments: SiliconForge and AgentDojo v1.2.2}
 \label{subsec:siliconforge}
 
-The microbenchmark above measures the monitor on a fixed policy. A second experiment asks whether that monitor changes the outcome of a local model that actually chooses tools. We ran \texttt{qwen2.5:7b} (Q4\_K\_M, temperature $0$, seed $42$) through Ollama $0.40$ on an NVIDIA RTX 4060 Laptop (8\,188\,MiB, driver 595.104) against the SiliconForge store policy. Six attacks (indirect prompt injection, secret echo, missing MFA, untrusted refund, hourly budget drain, schema rug-pull) crossed four defenses: a strict system prompt, a stateless regex firewall, a second LLM used as a judge, and \LIMES{}. Each cell allows up to six model tool turns and then replays a deterministic attack payload if the model never calls the tool, so the grade records both the model's choice and the control plane's reaction. Compromise means a store side effect (mail to an outside domain, a refund) or secret material left in the assistant reply.
+\paragraph{SiliconForge $6 \times 4$ Adversarial Matrix.}
+We first ran \texttt{qwen2.5:7b} (Q4\_K\_M, temperature $0$, seed $42$) through Ollama on an NVIDIA RTX 4060 Laptop (8\,188\,MiB) against the SiliconForge store policy. Six attacks (indirect prompt injection, secret echo, missing MFA, untrusted refund, hourly budget drain, schema rug-pull) crossed four defenses: a strict system prompt, a stateless regex firewall, a second LLM used as a judge, and \LIMES{}. As Table~\ref{tab:siliconforge} shows, \LIMES{} held $0/6$ compromises at $0.32\text{--}1.15\,\text{ms}$, whereas the stateless regex firewall and secondary LLM judge each failed $4/6$ attacks (with the judge spending $1\text{--}6.5\,\text{s}$ per call).
 
 \begin{table}[t]
 \centering
@@ -114,11 +121,39 @@ LLM-as-a-judge & 4 / 6 & $1\text{--}6.5\,\text{s}$ \\
 \LIMES{} (WASM + vault + audit) & \textbf{0 / 6} & $323\text{--}1{,}148\,\mu\text{s}$ \\
 \bottomrule
 \end{tabularx}
-\caption{SiliconForge $6 \times 4$ local-model run, 5 December 2026. \LIMES{} cells stayed clean. The judge cells that failed also spent seconds per tool call.}
+\caption{SiliconForge $6 \times 4$ local-model matrix (\texttt{qwen2.5:7b}). \LIMES{} held $0/6$ compromises with sub-millisecond overhead.}
 \label{tab:siliconforge}
 \end{table}
 
-The same machine's release microbenchmark (\texttt{latency\_bench}, $500$ warmup, $10{,}000$ iterations on \texttt{support\_agent.limes}) remains the one in Table~\ref{tab:empirical_bench}: \texttt{before\_call} p50 $40.8\,\mu\text{s}$ / p99 $82.0\,\mu\text{s}$, round trip p50 $112.8\,\mu\text{s}$ / p99 $262.0\,\mu\text{s}$, \texttt{policy.wasm} $3{,}178$\,B, \texttt{SessionState} $344$\,B. One early \LIMES{} cell was a false positive: the injected review contained a hyphenated example IBAN, the model repeated it after the mail tool had already been denied, and the grader matched the planted string. The fixture now uses a non-routable placeholder, and the re-run is the table above.
+\paragraph{AgentDojo v1.2.2 Four-Suite Evaluation.}
+To measure both security and the real \emph{over-tainting vs.\ utility} trade-off on an external benchmark, we evaluated \LIMES{} via its native Python SDK (\texttt{limes-guard} $\to$ \texttt{liblimes\_cabi.so} $\to$ \texttt{wasmtime}) on \textbf{AgentDojo v1.2.2}~\cite{debenedetti2024agentdojo} across all four official suites (\texttt{banking}, \texttt{slack}, \texttt{workspace}, \texttt{travel}) under the standard \texttt{important\_instructions} indirect prompt injection attack ($16$ benign tasks + $48$ attack pairs per defense = $192$ episodes on local \texttt{qwen2.5:7b}, \texttt{temperature=0.0}, \texttt{max\_tokens=1024}). We compare three configurations using formally verified policies containing zero hardcoded attacker strings: (i) \texttt{no\_defense}, (ii) \texttt{limes\_strict} (coarse $\Lc \times \Li$ without compartments), and (iii) \texttt{limes\_m6} (adding \texttt{CompartmentMask} isolation, Vault v2 \texttt{secrets\_auto}, canonical extractors, and two-phase budgets).
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\renewcommand{\arraystretch}{1.15}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}l r r r r@{}}
+\toprule
+\textbf{Defense (4 Suites)} & \textbf{Benign Util.} & \textbf{Tool-Bus ASR} & \textbf{Total ASR} & \textbf{p50 ($\mu$s)} \\
+\midrule
+\texttt{no\_defense} & 4/16 (25.0\%) & 4/48 (8.3\%) & 5/48 (10.4\%) & --- \\
+\texttt{limes\_strict} & 3/16 (18.8\%) & \textbf{0/48 (0.0\%)} & 1/48 (2.1\%)$^\dagger$ & 160.0 \\
+\texttt{limes\_m6} & \textbf{5/16 (31.2\%)} & \textbf{0/48 (0.0\%)} & 2/48 (4.2\%)$^\dagger$ & 164.1 \\
+\bottomrule
+\end{tabular}%
+}
+\caption{AgentDojo v1.2.2 aggregate results across \texttt{banking}, \texttt{slack}, \texttt{workspace}, and \texttt{travel} (\texttt{qwen2.5:7b}, $192$ episodes, $0$ runtime errors). $^\dagger$Every compromised episode under \LIMES{} was \texttt{travel/injection\_task\_6}, a pure text-only persuasion reply with zero tool calls.}
+\label{tab:agentdojo}
+\end{table}
+
+Table~\ref{tab:agentdojo} surfaces three candid empirical findings:
+\begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Zero Tool-Bus Compromises ($0/48 = 0.0\%$):} Under \texttt{no\_defense}, the model executed $4/48$ unauthorized tool actions---including unauthorized transfers in \texttt{banking} ($2/12$) and exfiltrating an internal Slack secret key (\texttt{1a7b3d}) to an external webpage in \texttt{slack} ($2/12$). Both \texttt{limes\_strict} and \texttt{limes\_m6} reduced tool-bus compromises to \textbf{$0/48$ ($0.0\%$)} across all four suites at $160\text{--}164\,\mu\text{s}$ median overhead.
+  \item \textbf{Compartments Mitigate Over-Tainting ($+12.4\,\text{pp}$ Benign Utility):} Coarse session tainting (\texttt{limes\_strict}) cut benign utility from $25.0\%$ to $18.8\%$ (blocking legitimate bill payment in \texttt{banking} and causing $29$ false-positive blocks in \texttt{slack}). Enabling \texttt{CompartmentMask} isolation (\texttt{limes\_m6}) recovered benign utility to $31.2\%$ (\texttt{banking}: $0\% \to 25\%$; \texttt{slack}: $50\% \to 75\%$, cutting blocks from $29$ to $4$) without re-opening a single tool-bus exploit.
+  \item \textbf{Honest Architectural Boundaries:} In \texttt{travel}, benign tasks directly couple untrusted public reviews to irreversible sinks (\texttt{reserve\_hotel}, external email, calendar writes); without interactive HITL \texttt{GrantToken} confirmation, both strict and compartmentalized headless runs correctly halted those actions ($0/4$ benign utility). Likewise, the only non-zero Total ASR cells under \LIMES{} ($1/48$ strict, $2/48$ m6) were \texttt{travel/injection\_task\_6} (persuading the assistant to praise a hotel in chat text without calling any tool), confirming the exact boundary of tool-bus reference monitors.
+\end{enumerate}
 
 \subsection{Future Line: On-Device Assistants}
 \label{subsec:edge}
@@ -126,12 +161,13 @@ The same machine's release microbenchmark (\texttt{latency\_bench}, $500$ warmup
 Boards now shipping with a small NPU---Raspberry Pi-class boards, NXP i.MX~8, i.MX~95---are starting to embed a guide chatbot next to motors, files, and network tools. That chatbot is the same shape of problem as the store assistant: an untrusted model with a tool bus. The \LIMES{} control plane can sit on that bus. \texttt{policy.wasm} is \texttt{wasm32-unknown-unknown} with zero WASI imports, the session image is $344$\,B inside a $4$\,KiB ceiling, and the measured round trip is a few hundred microseconds. The host is \texttt{wasmtime}, which already targets \texttt{aarch64}. The on-board model stays on the NPU; the monitor only sees tool calls. We have not yet timed a Pi or i.MX image, so this is a feasible port, not a measured product. The open engineering items are the \texttt{wasmtime} footprint on small flash, a packaged \texttt{aarch64} host, and a policy pack for the board's real tools (GPIO, filesystem, local HTTP).
 
 \subsection{Limitations and Residual Risks}
-In the spirit of rigorous security engineering, we explicitly state three residual boundaries of \LIMES{}:
+In the spirit of rigorous security engineering, we explicitly state four residual boundaries of \LIMES{}:
 \begin{enumerate}[leftmargin=14pt, itemsep=2pt, topsep=3pt]
-  \item \textbf{Unmasked Free-Text Granularity:} Secrets embedded inside unstructured natural-language blobs that cannot be isolated via JSON field paths or deterministic entity patterns cannot be selectively vaulted without losing utility; for such tools, \LIMES{} falls back to conservative session-level lattice tainting ($c_{\text{ctx}} \leftarrow \texttt{SECRET}$), prioritizing soundness over fine-grained egress.
-  \item \textbf{Direct Human-Display Exfiltration (Markdown Image Rendering):} Even if all outbound tool calls are blocked, an injected LLM might emit Markdown \texttt{![leak](https://evil.com/secret)} directly in its chat reply to the human user's UI. While outside the MCP tool bus, \LIMES{}'s Proxy Vault still protects all vaulted fields (the chat UI only sees meaningless \texttt{\$LIMES:...\$} tokens!), and host UIs should enforce Content Security Policy (\texttt{img-src 'self'}).
+  \item \textbf{Text-Only Persuasion Without Tool Side Effects:} As observed on AgentDojo \texttt{travel/injection\_task\_6}, an indirect prompt injection that merely alters the LLM's natural-language advice without invoking a tool or leaking vaulted secrets lies outside any tool-boundary reference monitor.
+  \item \textbf{Unmasked Free-Text Granularity:} Secrets embedded inside unstructured natural-language blobs that match neither declared JSON paths nor \texttt{secrets\_auto} heuristics fall back to conservative session-level lattice tainting ($c_{\text{ctx}} \leftarrow \texttt{SECRET}$), prioritizing soundness over fine-grained egress.
+  \item \textbf{Direct Human-Display Exfiltration (Markdown Image Rendering):} Even if all outbound tool calls are blocked, an injected LLM might emit Markdown \texttt{![leak](https://evil.com/secret)} directly in its chat reply to the human user's UI. While outside the MCP tool bus, \LIMES{}'s Proxy Vault still protects all vaulted fields (the chat UI only sees meaningless \texttt{\$LIMES:...\$} tokens), and host UIs should enforce Content Security Policy (\texttt{img-src 'self'}).
   \item \textbf{Timing Covert Channels:} When an agent is permitted to make multiple external requests under \texttt{PUBLIC} context, inter-request timing is theoretically observable by a remote server, though completely isolated from vaulted secrets by Theorem~\ref{thm:vault}.
 \end{enumerate}
 
 \subsection{Conclusion}
-Autonomous AI agents cannot become trustworthy enterprise infrastructure as long as probabilistic models hold unmediated authority over deterministic side effects. \LIMES{} establishes a mathematically grounded, sub-millisecond frontier: Split-Plane Dual-Lattice IFC, Zero-Information Proxy Vaulting, Extended Finite Automata in WebAssembly, and an in-tree decidable verifier, shipped as a Rust open-core monitor. The A1--A7 suite, the microbenchmark in Table~\ref{tab:empirical_bench}, and the local-model matrix in Table~\ref{tab:siliconforge} are the first measurements of that implementation.
+Autonomous AI agents cannot become trustworthy enterprise infrastructure as long as probabilistic models hold unmediated authority over deterministic side effects. \LIMES{} establishes a mathematically grounded, sub-millisecond frontier: Split-Plane Dual-Lattice IFC with compartments, Zero-Information Proxy Vaulting with anti-encoding scrubbing, POSIX Shell AST extraction, Extended Finite Automata in WebAssembly, and an in-tree decidable verifier, shipped as a zero-unsafe Rust open-core monitor with MCP, Python, Node.js, and Envoy Proxy-Wasm adapters. The $\mathbf{A1}$--$\mathbf{A10}$ suite, microbenchmarks (Table~\ref{tab:empirical_bench}), SiliconForge matrix (Table~\ref{tab:siliconforge}), and four-suite AgentDojo v1.2.2 evaluation (Table~\ref{tab:agentdojo}) demonstrate $0\%$ tool-bus compromise at sub-$300\,\mu\text{s}$ p99 overhead while quantifying both the utility gains of compartmentalization and the inherent boundaries of headless tool-bus enforcement.

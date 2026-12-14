@@ -1235,9 +1235,19 @@ fn emit_after(compiled: &CompiledPolicy) -> Function {
         if_mask(&mut asm, 0, u32::from(effect.index), |asm| {
             asm.get(EXPLICIT);
             asm.iff();
-            emit_effect_taints(asm, effect.error_conf, effect.error_integ);
+            emit_effect_taints(
+                asm,
+                effect.error_conf,
+                effect.error_integ,
+                effect.error_comp,
+            );
             asm.els();
-            emit_effect_taints(asm, effect.result_conf, effect.result_integ);
+            emit_effect_taints(
+                asm,
+                effect.result_conf,
+                effect.result_integ,
+                effect.result_comp,
+            );
             if let Some(bit) = effect.history_bit {
                 match &effect.commit {
                     CommitMode::Always => emit_set_history(asm, bit),
@@ -1261,7 +1271,7 @@ fn emit_after(compiled: &CompiledPolicy) -> Function {
     asm.func
 }
 
-fn emit_effect_taints(asm: &mut Asm, conf: Option<u8>, integ: Option<u8>) {
+fn emit_effect_taints(asm: &mut Asm, conf: Option<u8>, integ: Option<u8>, comp_mask: u32) {
     if let Some(level) = conf {
         asm.get(STATE);
         asm.op(Instruction::I32Load8U(mem(8, 0)));
@@ -1283,6 +1293,14 @@ fn emit_effect_taints(asm: &mut Asm, conf: Option<u8>, integ: Option<u8>) {
         asm.i32(i32::from(level));
         asm.op(Instruction::I32Store8(mem(9, 0)));
         asm.end();
+    }
+    if comp_mask != 0 {
+        asm.get(STATE);
+        asm.get(STATE);
+        asm.op(Instruction::I32Load(mem(12, 2)));
+        asm.i32(i32::from_ne_bytes(comp_mask.to_ne_bytes()));
+        asm.op(Instruction::I32Or);
+        asm.op(Instruction::I32Store(mem(12, 2)));
     }
 }
 
@@ -1337,6 +1355,15 @@ fn emit_expr(asm: &mut Asm, expr: &CExpr, fault: u32, fault_on_error: bool) {
         CExpr::SessionInteg { op, level } => emit_session_cmp(asm, 9, *op, *level),
         CExpr::ConfIn(levels) => emit_level_in(asm, 8, levels),
         CExpr::IntegIn(levels) => emit_level_in(asm, 9, levels),
+        CExpr::HasCompartment(bit_mask) => {
+            asm.get(STATE);
+            asm.op(Instruction::I32Load(mem(12, 2)));
+            asm.i32(i32::from_ne_bytes(bit_mask.to_ne_bytes()));
+            asm.op(Instruction::I32And);
+            asm.i32(0);
+            asm.op(Instruction::I32Ne);
+            asm.set(ACC);
+        }
         CExpr::History(bit) => emit_history_test(asm, *bit),
         CExpr::Atom(index) => emit_atom(asm, *index, fault, fault_on_error),
     }

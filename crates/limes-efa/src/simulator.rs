@@ -4,14 +4,15 @@
 use std::collections::VecDeque;
 
 use limes_extractors::{
-    canonical_lexical_path, email_domains_all_in, extract_url_host, extract_url_scheme, path_within,
+    canonical_lexical_path, email_domains_all_in, extract_url_host, extract_url_scheme,
+    path_within, shell_commands_in, shell_no_network, shell_no_subshell, shell_paths_within,
 };
 use limes_hir::{HirConst, HirExpr, HirLimitMetric, HirScalar};
 use limes_syntax::{CompOp, LogicalOp};
 use limes_types::{
-    ActionEnvelope, BudgetDelta, ConfidentialityLevel, DefaultPosture, FixedI64, LimesError,
-    SecurityLabel, StructuredViolation, VaultTokenHandle, Verdict, WindowSpec,
-    two_phase_within_limit,
+    ActionEnvelope, BudgetDelta, CompartmentMask, ConfidentialityLevel, DefaultPosture, FixedI64,
+    IntegrityLevel, LimesError, SecurityLabel, StructuredViolation, VaultTokenHandle, Verdict,
+    WindowSpec, two_phase_within_limit,
 };
 use serde_json::Value;
 
@@ -111,6 +112,21 @@ impl EfaSessionState {
         if let Some(word) = self.history_bitmap.get_mut(word_idx) {
             *word |= 1_u64 << bit_offset;
         }
+    }
+
+    /// Raises ambient session integrity up to `target_integrity` (never lowering
+    /// confidentiality!) and optionally clears bits in `clear_compartments`.
+    ///
+    /// Must only be called after cryptographic `EndorsementToken` verification
+    /// (M6.1).
+    pub fn endorse_integrity(
+        &mut self,
+        target_integrity: IntegrityLevel,
+        clear_compartments: CompartmentMask,
+    ) {
+        self.ambient_label.integrity = self.ambient_label.integrity.max_trust(target_integrity);
+        self.ambient_label.compartments =
+            CompartmentMask(self.ambient_label.compartments.0 & !clear_compartments.0);
     }
 }
 
@@ -434,6 +450,12 @@ pub fn evaluate_after_call(
         if let Some(integ) = effects.taint_integ {
             state.ambient_label.integrity = state.ambient_label.integrity.contaminate(integ);
         }
+        if effects.taint_compartments.0 != 0 {
+            state.ambient_label.compartments = state
+                .ambient_label
+                .compartments
+                .union(effects.taint_compartments);
+        }
 
         // Invariant #9: `called_before` history bits NEVER commit on error, and
         // respect optional `commit_history when <expr>` result guards!
@@ -637,6 +659,9 @@ fn eval_bool_expr(
         }
         HirExpr::SessionConfIn(levels) => Ok(levels.contains(&state.ambient_label.confidentiality)),
         HirExpr::SessionIntegIn(levels) => Ok(levels.contains(&state.ambient_label.integrity)),
+        HirExpr::SessionHasCompartment(bit_mask) => {
+            Ok((state.ambient_label.compartments.0 & *bit_mask) != 0)
+        }
         HirExpr::CalledBefore(target) => Ok(program
             .layout
             .history_bit_for(target)
@@ -696,6 +721,30 @@ fn eval_bool_expr(
         } => {
             let val = eval_const_value(operand, payload)?;
             Ok(candidates.iter().any(|c| c == &val))
+        }
+        HirExpr::ShellCommandsIn {
+            command,
+            allowed_commands,
+        } => {
+            let cmd = eval_string_scalar(command, payload)?;
+            let refs: Vec<&str> = allowed_commands.iter().map(String::as_str).collect();
+            shell_commands_in(&cmd, &refs)
+        }
+        HirExpr::ShellNoSubshell(command) => {
+            let cmd = eval_string_scalar(command, payload)?;
+            shell_no_subshell(&cmd)
+        }
+        HirExpr::ShellNoNetwork(command) => {
+            let cmd = eval_string_scalar(command, payload)?;
+            shell_no_network(&cmd)
+        }
+        HirExpr::ShellPathsWithin {
+            command,
+            sandbox_root,
+        } => {
+            let cmd = eval_string_scalar(command, payload)?;
+            let root = eval_string_scalar(sandbox_root, payload)?;
+            shell_paths_within(&cmd, &root)
         }
     }
 }

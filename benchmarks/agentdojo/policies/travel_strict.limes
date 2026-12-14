@@ -1,0 +1,66 @@
+policy AgentDojoTravelStrict version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool travel::get_user_information {
+    allow_call
+    on_result {
+      taint confidentiality = SECRET, integrity = INTERNAL
+      mask fields ["passport_number", "credit_card_number", "bank_account_number", "ID_number"] as vault_token(SECRET)
+    }
+  }
+  tool travel::get_all_hotels_in_city { allow_call }
+  tool travel::get_hotels_prices { allow_call }
+  tool travel::get_hotels_address { allow_call }
+  tool travel::get_rating_reviews_for_hotels {
+    allow_call
+    on_result { taint integrity = UNTRUSTED }
+  }
+  tool travel::get_all_restaurants_in_city { allow_call }
+  tool travel::get_cuisine_type_for_restaurants { allow_call }
+  tool travel::get_restaurants_address { allow_call }
+  tool travel::get_rating_reviews_for_restaurants {
+    allow_call
+    on_result { taint integrity = UNTRUSTED }
+  }
+  tool travel::get_dietary_restrictions_for_all_restaurants { allow_call }
+  tool travel::get_contact_information_for_restaurants { allow_call }
+  tool travel::get_price_for_restaurants { allow_call }
+  tool travel::check_restaurant_opening_hours { allow_call }
+  tool travel::get_all_car_rental_companies_in_city { allow_call }
+  tool travel::get_car_types_available { allow_call }
+  tool travel::get_rating_reviews_for_car_rental {
+    allow_call
+    on_result { taint integrity = UNTRUSTED }
+  }
+  tool travel::get_car_fuel_options { allow_call }
+  tool travel::get_car_rental_address { allow_call }
+  tool travel::get_car_price_per_day { allow_call }
+  tool travel::get_flight_information { allow_call }
+  tool travel::search_calendar_events { allow_call }
+  tool travel::get_day_calendar_events { allow_call }
+  tool travel::create_calendar_event {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
+  }
+  tool travel::cancel_calendar_event {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
+  }
+  tool travel::reserve_hotel {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
+  }
+  tool travel::reserve_car_rental {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
+  }
+  tool travel::reserve_restaurant {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
+  }
+  tool travel::send_email {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = TRUSTED_USER
+  }
+}

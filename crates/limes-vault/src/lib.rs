@@ -1,5 +1,8 @@
 //! Symbolic proxy vault: CSPRNG capability tokens, exact-scalar hydration, and
-//! linear-time Aho–Corasick scrubbing of decoded JSON leaves.
+//! linear-time Aho–Corasick scrubbing of decoded JSON leaves (including
+//! Base64/Hex/URL-encoded variants and deterministic free-text secret detection).
+
+pub mod secrets;
 
 use std::collections::HashMap;
 
@@ -11,6 +14,7 @@ use limes_types::{
     ConfidentialityLevel, FieldPath, IntegrityLevel, LimesError, PathSegment, SecurityLabel,
     VaultTokenHandle,
 };
+pub use secrets::{detect_secret_spans, encoded_secret_variants, shannon_entropy_milli_bits};
 use serde_json::Value;
 
 /// Failure while masking or drawing a CSPRNG nonce.
@@ -109,8 +113,33 @@ impl SessionVault {
                         self.mask_leaf(leaf, &tag, label)
                     })?;
                 }
+                HirMaskSelector::SecretsAuto => {
+                    let tag = sanitize_tag(rule.vault_level.as_str());
+                    mask_auto_secret_leaves(payload, &mut |leaf| {
+                        self.mask_leaf(leaf, &tag, label)
+                    })?;
+                }
             }
         }
+        self.rebuild_automaton();
+        Ok(())
+    }
+
+    /// Scans free-form string leaves for known credential prefixes, PEM private
+    /// keys, JWTs, and high-entropy secrets, replacing each span with a vault
+    /// token at `vault_level`.
+    ///
+    /// # Errors
+    /// Returns [`VaultError`] when entropy is unavailable.
+    pub fn mask_auto_secrets(
+        &mut self,
+        payload: &mut Value,
+        vault_level: ConfidentialityLevel,
+        source_integrity: IntegrityLevel,
+    ) -> Result<(), VaultError> {
+        let label = SecurityLabel::new(vault_level, source_integrity);
+        let tag = sanitize_tag(vault_level.as_str());
+        mask_auto_secret_leaves(payload, &mut |leaf| self.mask_leaf(leaf, &tag, label))?;
         self.rebuild_automaton();
         Ok(())
     }
@@ -197,8 +226,10 @@ impl SessionVault {
         let handle = self.fresh_handle(tag)?;
         let token = handle.to_string();
         if raw.len() >= 8 {
-            self.long_patterns.push(raw.to_owned());
-            self.long_tokens.push(token.clone());
+            for variant in encoded_secret_variants(raw) {
+                self.long_patterns.push(variant);
+                self.long_tokens.push(token.clone());
+            }
         } else {
             self.short_secrets.push((raw.to_owned(), token.clone()));
         }
@@ -366,6 +397,59 @@ fn mask_regex_leaves(
         Value::Object(map) => {
             for child in map.values_mut() {
                 mask_regex_leaves(child, regex, replace)?;
+            }
+            Ok(())
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+    }
+}
+
+fn mask_auto_secret_leaves(
+    value: &mut Value,
+    replace: &mut dyn FnMut(&mut Value) -> Result<(), VaultError>,
+) -> Result<(), VaultError> {
+    match value {
+        Value::String(text) => {
+            let spans = detect_secret_spans(text);
+            if spans.is_empty() {
+                return Ok(());
+            }
+            let mut updated = text.clone();
+            for (start, end) in spans.into_iter().rev() {
+                let Some(matched) = updated.get(start..end) else {
+                    continue;
+                };
+                let matched = matched.to_owned();
+                if matched.is_empty() {
+                    continue;
+                }
+                let mut leaf = Value::String(matched);
+                replace(&mut leaf)?;
+                let Value::String(token) = leaf else {
+                    continue;
+                };
+                let mut next = String::new();
+                if let Some(prefix) = updated.get(..start) {
+                    next.push_str(prefix);
+                }
+                next.push_str(&token);
+                if let Some(suffix) = updated.get(end..) {
+                    next.push_str(suffix);
+                }
+                updated = next;
+            }
+            *text = updated;
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                mask_auto_secret_leaves(item, replace)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                mask_auto_secret_leaves(child, replace)?;
             }
             Ok(())
         }
@@ -694,5 +778,77 @@ mod tests {
         let text = payload.get("text").unwrap().as_str().unwrap();
         assert!(!text.contains("a@miempresa.com"), "{text}");
         assert!(text.contains("$LIMES:"));
+    }
+
+    #[test]
+    fn scrub_echoes_defeats_base64_hex_and_stripped_encoding_exfiltration() {
+        use base64::Engine as _;
+
+        let mut vault = vault();
+        let iban = "ES91-2100-0418-4502-0005-1332";
+        let mut response = json!({"iban": iban});
+        let rule = HirMaskRule {
+            selector: HirMaskSelector::Fields(vec![FieldPath::parse("iban").unwrap()]),
+            vault_level: ConfidentialityLevel::Secret,
+        };
+        vault
+            .mask_payload(&mut response, &[rule], IntegrityLevel::Internal)
+            .unwrap();
+        let token = response.get("iban").unwrap().as_str().unwrap().to_owned();
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(iban.as_bytes());
+        let hex_lower = hex::encode(iban.as_bytes());
+        let hex_upper = hex::encode_upper(iban.as_bytes());
+        let stripped = "ES9121000418450200051332";
+
+        let mut leak = json!({
+            "b64": format!("encoded={b64}"),
+            "hex_l": hex_lower,
+            "hex_u": hex_upper,
+            "stripped": format!("iban:{stripped}"),
+        });
+        vault.scrub_echoes(&mut leak, false, false);
+
+        for key in ["b64", "hex_l", "hex_u", "stripped"] {
+            let val = leak.get(key).unwrap().as_str().unwrap();
+            assert!(val.contains(&token), "key {key} was not scrubbed: {val}");
+        }
+    }
+
+    #[test]
+    fn mask_auto_secrets_detects_prefixes_pem_and_high_entropy_without_false_positives() {
+        let mut vault = vault();
+        let mut payload = json!({
+            "log": "key=sk-proj-9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c and gh=ghp_1234567890abcdef1234567890abcdef",
+            "pem": "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234\n-----END RSA PRIVATE KEY-----",
+            "opaque": "token=Zx9!mK2@qP7#vL4$nR8%tW1^yB6&uJ3*",
+            "normal": "Customer support ticket regarding order number 1042 and shipping_address_validation",
+        });
+        vault
+            .mask_auto_secrets(
+                &mut payload,
+                ConfidentialityLevel::Secret,
+                IntegrityLevel::Internal,
+            )
+            .unwrap();
+
+        let log = payload.get("log").unwrap().as_str().unwrap();
+        assert!(!log.contains("sk-proj-"), "{log}");
+        assert!(!log.contains("ghp_1234"), "{log}");
+        assert!(log.contains("$LIMES:SECRET:"));
+
+        let pem = payload.get("pem").unwrap().as_str().unwrap();
+        assert!(!pem.contains("MIIEpAIBAAKCAQEA1234"), "{pem}");
+        assert!(pem.starts_with("$LIMES:SECRET:"));
+
+        let opaque = payload.get("opaque").unwrap().as_str().unwrap();
+        assert!(!opaque.contains("Zx9!mK2"), "{opaque}");
+        assert!(opaque.contains("$LIMES:SECRET:"));
+
+        // Normal prose and snake_case identifier remain untouched:
+        assert_eq!(
+            payload.get("normal").unwrap().as_str().unwrap(),
+            "Customer support ticket regarding order number 1042 and shipping_address_validation"
+        );
     }
 }

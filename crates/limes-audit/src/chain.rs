@@ -191,6 +191,14 @@ impl AuditLogger {
         self.signing_key.verifying_key()
     }
 
+    /// Updates the bound `policy.wasm` SHA-256 digest after an atomic hot-reload
+    /// without resetting `prev_hash` or `sequence` (preserving hash-chain continuity).
+    pub fn update_policy_wasm(&mut self, policy_wasm: &[u8]) {
+        let wasm_hash = sha256(policy_wasm);
+        self.policy_wasm_sha256 = hex::encode(wasm_hash);
+        self.wasm_hash = wasm_hash;
+    }
+
     /// Records appended so far.
     #[must_use]
     pub fn records(&self) -> &[AuditRecord] {
@@ -433,6 +441,7 @@ fn is_critical(verdict: &str, phase: &str) -> bool {
         || verdict == "REQUIRE_APPROVAL"
         || phase == "session_close"
         || phase == "schema_drift"
+        || phase == "integrity_endorse"
 }
 
 fn chain_hash(prev: &[u8; 32], wasm: &[u8; 32], jcs: &[u8]) -> [u8; 32] {

@@ -11,9 +11,12 @@ members = [
     "crates/limes-vault",
     "crates/limes-audit",
     "crates/limes-engine",
+    "crates/limes-config",
+    "crates/limes-lsp",
     "adapters/limes-mcp",
     "adapters/limes-proxy-wasm",
     "adapters/limes-ffi",
+    "bindings/c-abi",
     "cli/limes-cli",
     "tests/adversarial",
     "demos/siliconforge-arena",
@@ -39,6 +42,8 @@ limes-codegen-wasm = { path = "crates/limes-codegen-wasm" }
 limes-vault = { path = "crates/limes-vault" }
 limes-audit = { path = "crates/limes-audit" }
 limes-engine = { path = "crates/limes-engine" }
+limes-config = { path = "crates/limes-config" }
+limes-lsp = { path = "crates/limes-lsp" }
 limes-mcp = { path = "adapters/limes-mcp" }
 limes-proxy-wasm = { path = "adapters/limes-proxy-wasm" }
 limes-ffi = { path = "adapters/limes-ffi" }

@@ -4,5 +4,6 @@
 mod engine;
 
 pub use engine::{
-    EngineError, EngineOutcome, GrantToken, LimesEngine, envelope_grant_hash, sign_grant,
+    EndorsementToken, EngineError, EngineOutcome, GrantToken, LimesEngine, envelope_grant_hash,
+    sign_endorsement, sign_grant,
 };

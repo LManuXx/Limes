@@ -155,6 +155,7 @@ pub fn lower_hir_to_efa(hir: &HirPolicy) -> Result<EfaProgram, EfaError> {
         version: hir.version.clone(),
         default_posture: hir.default_posture,
         pin_schemas: hir.pin_schemas,
+        compartment_names: hir.compartment_names.clone(),
         layout,
         capabilities,
         rules: hir.rules.clone(),

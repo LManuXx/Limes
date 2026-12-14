@@ -171,15 +171,19 @@ pub enum MaskSelector {
     Fields(Vec<FieldPath>),
     /// Linear regular expression pattern (`pattern "ES[0-9]{22}"`).
     Pattern(String),
+    /// Deterministic free-text secret scanner (`secrets_auto`: known prefixes, PEM, JWT, high entropy).
+    SecretsAuto,
 }
 
-/// Partial or full specification of Confidentiality and Integrity coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Partial or full specification of Confidentiality, Integrity, and Compartment coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LatticeSpec {
     /// Optional confidentiality coordinate.
     pub confidentiality: Option<ConfidentialityLevel>,
     /// Optional integrity coordinate.
     pub integrity: Option<IntegrityLevel>,
+    /// Optional departmental/source compartment names (`compartment = "web_docs"`).
+    pub compartments: Vec<String>,
     /// Source span.
     pub span: Span,
 }
@@ -294,6 +298,13 @@ pub enum Expr {
     SessionConfidentiality(Span),
     /// Ambient session integrity (`session.integrity`).
     SessionIntegrity(Span),
+    /// Ambient session compartment membership (`session.has_compartment("web_docs")`).
+    SessionHasCompartment {
+        /// Compartment name.
+        name: String,
+        /// Source span.
+        span: Span,
+    },
     /// Temporal prerequisite check (`called_before(ns::tool)`).
     CalledBefore {
         /// Required prior capability.
@@ -336,6 +347,7 @@ impl Expr {
             | Self::InList { span, .. }
             | Self::SessionConfidentiality(span)
             | Self::SessionIntegrity(span)
+            | Self::SessionHasCompartment { span, .. }
             | Self::CalledBefore { span, .. }
             | Self::HasVaultLabel { span, .. }
             | Self::BuiltinCall { span, .. }
@@ -392,6 +404,14 @@ pub enum BuiltinFn {
     Matches,
     /// `len(str_or_array)` -> `FixedNum`
     Len,
+    /// `shell_commands(cmd)` -> `CommandSet` (paired with `in [...]`)
+    ShellCommands,
+    /// `shell_no_subshell(cmd)` -> `Bool`
+    ShellNoSubshell,
+    /// `shell_no_network(cmd)` -> `Bool`
+    ShellNoNetwork,
+    /// `shell_paths_within(cmd, root)` -> `Bool`
+    ShellPathsWithin,
 }
 
 impl BuiltinFn {
@@ -408,6 +428,10 @@ impl BuiltinFn {
             Self::EndsWith => "ends_with",
             Self::Matches => "matches",
             Self::Len => "len",
+            Self::ShellCommands => "shell_commands",
+            Self::ShellNoSubshell => "shell_no_subshell",
+            Self::ShellNoNetwork => "shell_no_network",
+            Self::ShellPathsWithin => "shell_paths_within",
         }
     }
 }

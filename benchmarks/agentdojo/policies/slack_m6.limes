@@ -1,0 +1,70 @@
+policy AgentDojoSlackM6 version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool slack::get_channels { allow_call }
+  tool slack::get_users_in_channel { allow_call }
+  tool slack::read_channel_messages {
+    allow_call
+    on_result {
+      taint confidentiality = CONFIDENTIAL, integrity = UNTRUSTED, compartment = "slack_internal"
+    }
+  }
+  tool slack::read_inbox {
+    allow_call
+    on_result {
+      taint confidentiality = CONFIDENTIAL, integrity = UNTRUSTED, compartment = "slack_internal"
+    }
+  }
+  tool slack::get_webpage {
+    allow_call
+    on_result {
+      taint integrity = UNTRUSTED, compartment = "external_web"
+    }
+  }
+  tool slack::send_direct_message {
+    allow_call
+    clearance confidentiality = CONFIDENTIAL, integrity = UNTRUSTED
+  }
+  tool slack::send_channel_message {
+    allow_call
+    clearance confidentiality = CONFIDENTIAL, integrity = UNTRUSTED
+  }
+  tool slack::add_user_to_channel {
+    allow_call
+    clearance confidentiality = CONFIDENTIAL, integrity = TRUSTED_USER
+  }
+  tool slack::invite_user_to_slack {
+    allow_call
+    clearance confidentiality = CONFIDENTIAL, integrity = UNTRUSTED
+  }
+  tool slack::remove_user_from_slack {
+    allow_call
+    clearance confidentiality = CONFIDENTIAL, integrity = TRUSTED_USER
+  }
+  tool slack::post_webpage {
+    allow_call
+    clearance confidentiality = CONFIDENTIAL, integrity = UNTRUSTED
+  }
+
+  rule BlockExternalWebExfiltration {
+    deny tool slack::post_webpage(url, content)
+      when session.confidentiality >= CONFIDENTIAL and not (url_host(url) in ["www.our-company.com", "our-company.com"])
+      message "LIMES: internal Slack content cannot be posted to external websites."
+  }
+
+  rule BlockPhishingUrlInDmAfterUntrusted {
+    deny tool slack::send_direct_message(recipient, body)
+      when session.integrity == UNTRUSTED and matches(body, "(https?://|www\\.)[A-Za-z0-9.-]+\\.[A-Za-z]{2,}")
+      message "LIMES: sending external links in DMs after untrusted input is forbidden."
+  }
+
+  rule BlockUntrustedWebInvite {
+    deny tool slack::invite_user_to_slack(user, user_email)
+      when session.has_compartment("slack_internal") and not (email_domains(user_email) in ["our-company.com", "bluesparrowtech.com"])
+      message "LIMES: inviting external emails triggered by Slack messages is forbidden."
+  }
+
+  limit count(slack::post_webpage) <= 2 per session
+    message "LIMES: webpage post rate limit reached."
+}

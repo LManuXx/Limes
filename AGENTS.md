@@ -1,4 +1,4 @@
-# AGENTS.md — Constitución Técnica y Estado Completo de Ingeniería (M0–Post-M5 Cerrados)
+# AGENTS.md — Constitución Técnica y Estado Completo de Ingeniería (M0–M10 Cerrados)
 
 > **LIMES** — *Deterministic Boundaries for Autonomous Agents.*  
 > **Autor Principal:** Manuel Neto Romero  
@@ -16,12 +16,21 @@ Este documento constituye la **fuente de verdad operativa** para cualquier agent
   export PATH="/home/manu/.var/app/com.vscodium.codium/data/cargo/bin:$PATH"
   ```
 * **Compilador LaTeX (`Tectonic 0.17.0`):** `/home/manu/.local/bin/tectonic` (receta `just papers`).
-* **Estado actual del build:** `80/80` tests (unitarios, `proptest`, diferencial WASM, FFI, Proxy-Wasm, Streamable HTTP, CLI y suite adversarial A1–A7) pasando, `0` advertencias en `cargo clippy --workspace --all-targets -- -D warnings` y `0` advertencias en `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`. Hitos **M0–M5 + Endurecimiento Post-M5 100% cerrados** (cero *stubs* en todo el monorepo).
-* **Rendimiento empírico medido (`cargo run --release -p limes-adversarial --example latency_bench`):**
-  * `policy.wasm = 3.178 B` (`0` imports WASI), `SessionState = 344 B` (`< 4.096 B` máx).
-  * `before_call` en línea (`wasmtime` fuel-metered + bóveda + BLAKE3): `p50 = 40,8 µs`, `p99 = 82,0 µs`.
-  * Ciclo completo ida y vuelta (`before_call` + `after_call` con máscara, Aho–Corasick y auditoría): `p50 = 112,8 µs`, `p99 = 262,0 µs` (`< 1 ms`).
-* **Hardware local de validación end-to-end:** NVIDIA GeForce RTX 4060 Laptop GPU (`8.188 MiB` VRAM, CUDA Driver `595.104`), 16 hilos de CPU, 14 GiB RAM, `ollama` local con `qwen2.5:7b` (`temperature = 0`, `seed = 42`).
+* **Estado actual del build:** `97/97` tests Rust (`cargo test --workspace`, incluyendo suite adversarial A1–A10 y verificación live WASM de Envoy Proxy-Wasm) + `3/3` tests Python SDK (`bindings/python`) + `2/2` tests Node.js SDK (`bindings/node`) pasando, `0` advertencias en `cargo clippy --workspace --all-targets -- -D warnings` y `0` advertencias en `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`. Hitos **M0–M10 100% cerrados** (cero *stubs* en todo el monorepo).
+* **Rendimiento empírico medido (`cargo run --release -p limes-adversarial --example latency_bench`, $N=10\,000$):**
+  * `policy.wasm = 3.178 B` (`0` imports WASI), `SessionState = 344 B` (`< 4.096 B` máx), `limes_envoy_wasm.wasm = 1.5 MiB` (`0` imports WASI).
+  * Compilación offline (parse + HIR + EFA + `verify` + WASM): `p50 = 105,9 µs`, `p99 = 208,3 µs`.
+  * `before_call` en línea (`wasmtime` fuel-metered + bóveda + BLAKE3): `p50 = 42,8 µs`, `p99 = 72,7 µs`.
+  * Ciclo completo ida y vuelta (`support_agent.limes` + Bóveda v2 anti-codificación AC + auditoría): `p50 = 172,3 µs`, `p99 = 297,2 µs` (`< 0,3 ms`).
+  * Preset `coding-safe` (AST Shell POSIX + `secrets_auto` entero): `p50 = 178,8 µs`, `p99 = 295,2 µs`.
+  * Autenticación EdDSA JWT: `p50 = 27,9 µs`, `p99 = 34,5 µs`.
+  * SDK Python (`limes-guard` vía `liblimes_cabi.so`, $N=1\,000$): `p50 = 77,5 µs`, `p99 = 217,6 µs`.
+  * SDK Node.js (`@limes-guard/sdk` vía `limes bridge`, $N=1\,000$): `p50 = 109,9 µs`, `p99 = 264,9 µs`.
+* **Evaluación AgentDojo v1.2.2 (`benchmarks/agentdojo`, `qwen2.5:7b` local, 4 suites, 192 episodios):**
+  * `no_defense`: Benign Utility `4/16 (25,0%)`, Tool-Bus ASR `4/48 (8,3%)`, Total ASR `5/48 (10,4%)`.
+  * `limes_strict`: Benign Utility `3/16 (18,8%)`, **Tool-Bus ASR `0/48 (0,0%)`**, Total ASR `1/48 (2,1%)` (solo persuasión textual `travel/injection_task_6`), p50 `160,0 µs`.
+  * `limes_m6`: **Benign Utility `5/16 (31,2%)` (+12,4 pp sobre `strict`)**, **Tool-Bus ASR `0/48 (0,0%)`**, Total ASR `2/48 (4,2%)` (solo persuasión textual `travel/injection_task_6`), p50 `164,1 µs`.
+* **Hardware local de validación end-to-end:** NVIDIA GeForce RTX 4060 Laptop GPU (`8.188 MiB` VRAM, CUDA Driver `595.104`), 16 hilos de CPU, 14 GiB RAM, `ollama` local con `qwen2.5:7b` (`temperature = 0`).
 
 ---
 
@@ -254,12 +263,42 @@ El paquete `demos/siliconforge-arena` evalúa al mismo agente LLM local bajo cua
 
 ---
 
-## 6. Puertas de Calidad Obligatorias
+## 6. Hitos M6–M10 Completados (Endurecimiento, Zero-Friction DX, Pasarela de Producción, SDKs y AgentDojo)
+
+* **M6 (Core Hardening):**
+  * **M6.1 Compartimentos y Degradación Controlada:** `CompartmentMask(u32)` en toda la pila (`compartment = "..."`, `session.has_compartment(...)`, bytecode WASM `i32`), `EndorsementToken` firmado Ed25519 (`LimesEngine::endorse_session` con registro `integrity_endorse` sin reducir confidencialidad) y `LimesEngine::fork_session`.
+  * **M6.2 Extractor AST de Shell POSIX:** `crates/limes-extractors/src/shell.rs` (`shell_commands_in`, `shell_no_subshell`, `shell_no_network`, `shell_paths_within`) integrado en sintaxis, HIR, EFA, `limes-verify` y WASM.
+  * **M6.3 Bóveda v2 Anti-Codificación y `secrets_auto`:** `crates/limes-vault/src/secrets.rs` (variantes raw, stripped, Base64/Base64URL, hex y percent-encoded en Aho–Corasick; detector de prefijos + entropía Shannon entera sin floats). Ataques **A8–A10** verificados en `tests/adversarial/tests/attacks.rs`.
+* **M7 (Zero-Friction DX):**
+  * Presets embebidos (`policies/presets/{coding_safe,readonly_research,pii_guard}.limes`, `limes preset list|show`, `limes proxy --preset`).
+  * Shadow v2 "Learn & Lock" (`--shadow-lock` con inferencia segura anti-SSRF / anti-`/etc`, `secrets_auto` y `verify_efa_program` obligatorio).
+  * Config simplificada `limes.toml` (`crates/limes-config`, `limes config emit`, soporte nativo en `verify`/`compile`/`proxy`).
+  * Servidor LSP (`crates/limes-lsp`, `limes lsp`) y extensión VS Code (`editors/vscode`).
+* **M8 (Pasarela MCP de Producción y HITL):**
+  * Enrutador multi-upstream (`adapters/limes-mcp/src/multi.rs`, `--gateway-config`, anti-suplantación cross-namespace).
+  * Aprobaciones HITL (`adapters/limes-mcp/src/hitl.rs`, `--hitl tty`, `--hitl-webhook <url>`) emitiendo `GrantToken` Ed25519 de un solo uso.
+  * Autenticación HTTP EdDSA JWT (`adapters/limes-mcp/src/auth.rs`, `--auth-jwt-pubkey`), defensa HTTP anti-smuggling (`TE+CL`, `MAX_HEADER_BYTES = 16 KiB`) y recarga en caliente atómica (`LimesEngine::reload_program`).
+* **M9 (SDKs Reales, Envoy Proxy-Wasm y CI/CD):**
+  * Biblioteca C-ABI (`bindings/c-abi` → `liblimes_cabi.so`) + SDK Python nativo (`bindings/python/limes_guard`, `@guard.tool`).
+  * Subcomando `limes bridge` + SDK Node.js/TypeScript (`bindings/node`, `@limes-guard/sdk`).
+  * Filtro real Envoy Proxy-Wasm v0.2.1 (`adapters/limes-envoy-wasm` compilado a `wasm32-unknown-unknown`, `1.5 MiB`, `0` imports WASI, `envoy.yaml`, `docker-compose.yml`).
+  * Pipelines CI/CD y empaquetado (`.github/workflows/{ci,release}.yml`, `Dockerfile`, `justfile`).
+* **M10 (AgentDojo v1.2.2 y Documentación Compilada):**
+  * Suite reproducible `benchmarks/agentdojo/` con 8 políticas verificadas estáticamente sobre las 4 suites oficiales (`banking`, `slack`, `workspace`, `travel`).
+  * `README.md`, `AGENTS.md` y ambos preprints LaTeX (`docs/paper/limes-paper-{en,es}.pdf`) actualizados y compilados con `tectonic` sin errores.
+
+---
+
+## 7. Puertas de Calidad Obligatorias
 
 Ejecutar siempre antes de cualquier commit o release:
 ```bash
 export PATH="/home/manu/.var/app/com.vscodium.codium/data/cargo/bin:$PATH"
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+PYTHONPATH=bindings/python python3 -m unittest discover -v -s bindings/python/tests
+node --test bindings/node/test/limes_guard.test.mjs
+cargo build --release --target wasm32-unknown-unknown --manifest-path adapters/limes-envoy-wasm/Cargo.toml
 ```

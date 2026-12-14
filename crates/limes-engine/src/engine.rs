@@ -13,7 +13,8 @@ use limes_codegen_wasm::{
 use limes_efa::{EfaProgram, ReservationReceipt, lower_hir_to_efa};
 use limes_hir::HirPolicy;
 use limes_types::{
-    ActionEnvelope, BudgetDelta, BudgetScope, IntegrityLevel, StructuredViolation, Verdict,
+    ActionEnvelope, BudgetDelta, BudgetScope, CompartmentMask, ConfidentialityLevel,
+    IntegrityLevel, SecurityLabel, StructuredViolation, Verdict,
 };
 use serde_json::{Value, json};
 use wasmtime::{Engine, Instance, Module, Store};
@@ -62,6 +63,25 @@ pub struct GrantToken {
     /// `BLAKE3(JCS(envelope binding))`.
     pub envelope_hash: [u8; 32],
     /// Ed25519 signature over `session_id || sequence_no || envelope_hash`.
+    pub signature: [u8; 64],
+}
+
+/// Cryptographically signed human/principal endorsement raising ambient
+/// session integrity (and optionally clearing compartment bits) without ever
+/// lowering confidentiality (M6.1 anti-over-tainting).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndorsementToken {
+    /// Target session identifier.
+    pub session_id: String,
+    /// Monotonic endorsement nonce/sequence.
+    pub sequence_no: u64,
+    /// Target integrity level to raise to (`max_trust`).
+    pub target_integrity: IntegrityLevel,
+    /// Compartment bitmask to clear (use [`CompartmentMask::EMPTY`] to keep all).
+    pub clear_compartments: CompartmentMask,
+    /// Human-readable audit reason.
+    pub reason: String,
+    /// Ed25519 signature over the canonical endorsement payload.
     pub signature: [u8; 64],
 }
 
@@ -157,6 +177,74 @@ impl LimesEngine {
         &self.program
     }
 
+    /// Atomically hot-reloads `program` without dropping active vaults, ambient
+    /// security labels, the audit chain, or the principal budget WAL (M8.3).
+    ///
+    /// If WASM compilation or instantiation fails (or imports any host symbol),
+    /// the previously active policy remains completely untouched.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on WASM emission or module validation failure.
+    pub fn reload_program(&mut self, program: EfaProgram) -> Result<(), EngineError> {
+        let wasm = compile_to_wasm(&program).map_err(|err| EngineError::Module(err.to_string()))?;
+        let module = Module::new(&self.runtime, &wasm)
+            .map_err(|err| EngineError::InvalidModule(err.to_string()))?;
+        if module.imports().next().is_some() {
+            return Err(EngineError::InvalidModule(
+                "reloaded policy.wasm imports host functions".to_owned(),
+            ));
+        }
+
+        // Preserve ambient (C, I, compartments) across active sessions under the new layout.
+        let mut migrated: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        for (sid, ctx) in &self.sessions {
+            let prev = image_from_bytes(&self.program, &ctx.state).ok();
+            let mut next_img = limes_codegen_wasm::SessionImage {
+                conf: prev.as_ref().map_or(0, |img| img.conf),
+                integ: prev
+                    .as_ref()
+                    .map_or(IntegrityLevel::TrustedUser as u8, |img| img.integ),
+                compartments: prev.as_ref().map_or(0, |img| img.compartments),
+                history: [0_u64; 4],
+                slots: vec![
+                    limes_codegen_wasm::SlotImage {
+                        committed: 0,
+                        inflight: 0,
+                        entries: Vec::new(),
+                    };
+                    program.budgets.len()
+                ],
+            };
+            // Preserve matching history bits by capability target name.
+            if let Some(prev_img) = prev {
+                for (old_ident, old_bit) in &self.program.layout.history_bits {
+                    let old_idx = usize::from(old_bit.0);
+                    let is_set = prev_img
+                        .history
+                        .get(old_idx / 64)
+                        .is_some_and(|w| (w & (1_u64 << (old_idx % 64))) != 0);
+                    if is_set && let Some(new_bit) = program.layout.history_bit_for(old_ident) {
+                        let new_idx = usize::from(new_bit.0);
+                        if let Some(word) = next_img.history.get_mut(new_idx / 64) {
+                            *word |= 1_u64 << (new_idx % 64);
+                        }
+                    }
+                }
+            }
+            let _ = migrated.insert(sid.clone(), write_image(&program, &next_img));
+        }
+
+        self.program = program;
+        self.module = module;
+        self.audit.update_policy_wasm(&wasm);
+        for (sid, state_bytes) in migrated {
+            if let Some(ctx) = self.sessions.get_mut(&sid) {
+                ctx.state = state_bytes;
+            }
+        }
+        Ok(())
+    }
+
     /// Audit records produced by this process.
     #[must_use]
     pub fn audit_records(&self) -> &[limes_audit::AuditRecord] {
@@ -191,6 +279,116 @@ impl LimesEngine {
         session.grants.push(grant);
     }
 
+    /// Returns the current ambient [`SecurityLabel`] for `session_id`, if initialized.
+    #[must_use]
+    pub fn session_label(&self, session_id: &str) -> Option<SecurityLabel> {
+        let session = self.sessions.get(session_id)?;
+        let image = image_from_bytes(&self.program, &session.state).ok()?;
+        Some(SecurityLabel {
+            confidentiality: conf_from_u8(image.conf),
+            integrity: integ_from_u8(image.integ),
+            compartments: CompartmentMask(image.compartments),
+        })
+    }
+
+    /// Verifies an [`EndorsementToken`] signed with this engine's key, raises
+    /// ambient session integrity (never lowering confidentiality), clears the
+    /// requested compartment bits, and appends an Ed25519-signed
+    /// `integrity_endorse` record to the audit chain.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::InvalidModule`] if the signature is invalid or
+    /// the session state cannot be updated.
+    pub fn endorse_session(
+        &mut self,
+        token: &EndorsementToken,
+        principal_id: &str,
+        timestamp_ms: u64,
+    ) -> Result<SecurityLabel, EngineError> {
+        let msg = endorsement_message(token);
+        let sig = Signature::from_bytes(&token.signature);
+        if self.audit.verifying_key().verify(&msg, &sig).is_err() {
+            return Err(EngineError::InvalidModule(
+                "invalid Ed25519 signature on EndorsementToken".to_owned(),
+            ));
+        }
+
+        self.ensure_session(&token.session_id);
+        let secrets = self
+            .sessions
+            .get(&token.session_id)
+            .map_or_else(Vec::new, |s| s.vault.raw_secrets());
+
+        let updated_label = {
+            let Some(session) = self.sessions.get_mut(&token.session_id) else {
+                return Err(EngineError::InvalidModule("session unavailable".to_owned()));
+            };
+            let mut image = image_from_bytes(&self.program, &session.state)
+                .map_err(|err| EngineError::InvalidModule(err.to_string()))?;
+            let current_integ = integ_from_u8(image.integ);
+            let raised = current_integ.max_trust(token.target_integrity);
+            image.integ = raised as u8;
+            image.compartments &= !token.clear_compartments.0;
+            session.state = write_image(&self.program, &image);
+            SecurityLabel {
+                confidentiality: conf_from_u8(image.conf),
+                integrity: raised,
+                compartments: CompartmentMask(image.compartments),
+            }
+        };
+
+        let event = AuditEvent {
+            timestamp_ms,
+            session_id: token.session_id.clone(),
+            principal_id: principal_id.to_owned(),
+            capability_kind: "session".to_owned(),
+            target: "session::endorse_integrity".to_owned(),
+            phase: "integrity_endorse".to_owned(),
+            confidentiality: updated_label.confidentiality.as_str().to_owned(),
+            integrity: updated_label.integrity.as_str().to_owned(),
+            verdict: Verdict::Allow.to_string(),
+            triggered_rules: vec![format!("Endorsement:{}", token.reason)],
+        };
+        let _ = self.audit.append(event, &secrets);
+
+        Ok(updated_label)
+    }
+
+    /// Creates an isolated child session (`child_session_id`) for quarantined
+    /// sub-agent execution: inherits the parent's confidentiality (preventing
+    /// secret laundering) while starting with clean `TRUSTED_USER` integrity
+    /// and empty compartments.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::InvalidModule`] if the child session cannot be
+    /// initialized.
+    pub fn fork_session(
+        &mut self,
+        parent_session_id: &str,
+        child_session_id: &str,
+    ) -> Result<SecurityLabel, EngineError> {
+        let parent_conf = self
+            .session_label(parent_session_id)
+            .map_or(ConfidentialityLevel::Public, |lbl| lbl.confidentiality);
+        self.ensure_session(child_session_id);
+        let Some(child) = self.sessions.get_mut(child_session_id) else {
+            return Err(EngineError::InvalidModule(
+                "child session unavailable".to_owned(),
+            ));
+        };
+        let mut image = image_from_bytes(&self.program, &child.state)
+            .map_err(|err| EngineError::InvalidModule(err.to_string()))?;
+        image.conf = core::cmp::max(image.conf, parent_conf as u8);
+        image.integ = IntegrityLevel::TrustedUser as u8;
+        image.compartments = 0;
+        child.state = write_image(&self.program, &image);
+        Ok(SecurityLabel {
+            confidentiality: conf_from_u8(image.conf),
+            integrity: IntegrityLevel::TrustedUser,
+            compartments: CompartmentMask::EMPTY,
+        })
+    }
+
     /// Evaluates an outbound call: WASM reserve, optional hydration, audit.
     #[must_use]
     pub fn evaluate_call(&mut self, envelope: ActionEnvelope) -> EngineOutcome {
@@ -222,7 +420,7 @@ impl LimesEngine {
         if let Some(session) = self.sessions.get_mut(&envelope.session_id) {
             session.state = state;
         }
-        let decision = match decode_decision(&self.program, &out) {
+        let mut decision = match decode_decision(&self.program, &out) {
             Ok(decision) => decision,
             Err(err) => return self.fail(&envelope, &err.to_string(), &secrets),
         };
@@ -258,6 +456,12 @@ impl LimesEngine {
                 }
                 return self.fail(&envelope, &err, &secrets);
             }
+        }
+        if !verdict.is_permitted_inline() && !decision.reservations.is_empty() {
+            if let Some(session) = self.sessions.get_mut(&envelope.session_id) {
+                release_inflight(&self.program, &mut session.state, &decision.reservations);
+            }
+            decision.reservations.clear();
         }
         self.overlay_wal(&envelope.session_id, &envelope.principal_id, true);
         let receipt = match to_receipt(&decision.reservations) {
@@ -647,6 +851,61 @@ fn grant_message_parts(session_id: &str, sequence: u64, hash: &[u8; 32]) -> Vec<
     msg.extend_from_slice(&sequence.to_le_bytes());
     msg.extend_from_slice(hash);
     msg
+}
+
+/// Signs an [`EndorsementToken`] authorizing integrity recovery on `session_id`.
+#[must_use]
+pub fn sign_endorsement(
+    key: &SigningKey,
+    session_id: &str,
+    sequence_no: u64,
+    target_integrity: IntegrityLevel,
+    clear_compartments: CompartmentMask,
+    reason: &str,
+) -> EndorsementToken {
+    let mut token = EndorsementToken {
+        session_id: session_id.to_owned(),
+        sequence_no,
+        target_integrity,
+        clear_compartments,
+        reason: reason.to_owned(),
+        signature: [0_u8; 64],
+    };
+    let sig = key.sign(&endorsement_message(&token));
+    token.signature = sig.to_bytes();
+    token
+}
+
+fn endorsement_message(token: &EndorsementToken) -> Vec<u8> {
+    let value = json!({
+        "kind": "limes_endorse_v1",
+        "session_id": token.session_id,
+        "sequence_no": token.sequence_no,
+        "target_integrity": token.target_integrity.as_str(),
+        "clear_compartments": token.clear_compartments.0,
+        "reason": token.reason,
+    });
+    to_jcs_bytes(&value)
+}
+
+const fn conf_from_u8(val: u8) -> ConfidentialityLevel {
+    match val {
+        1 => ConfidentialityLevel::Internal,
+        2 => ConfidentialityLevel::Confidential,
+        3 => ConfidentialityLevel::Pii,
+        4 => ConfidentialityLevel::Secret,
+        _ => ConfidentialityLevel::Public,
+    }
+}
+
+const fn integ_from_u8(val: u8) -> IntegrityLevel {
+    match val {
+        0 => IntegrityLevel::Untrusted,
+        1 => IntegrityLevel::ExternalVerified,
+        2 => IntegrityLevel::Internal,
+        4 => IntegrityLevel::System,
+        _ => IntegrityLevel::TrustedUser,
+    }
 }
 
 fn session_key(master: &[u8; 32], session_id: &str) -> [u8; 32] {

@@ -6,12 +6,15 @@ use std::collections::BTreeMap;
 use limes_efa::{EfaProgram, HistoryBitId};
 use limes_hir::{HirConst, HirExpr, HirScalar};
 use limes_syntax::{CompOp, LogicalOp};
-use limes_types::{ConfidentialityLevel, FieldPath, FixedI64, IntegrityLevel, PathSegment};
+use limes_types::{
+    CompartmentMask, ConfidentialityLevel, FieldPath, FixedI64, IntegrityLevel, PathSegment,
+    SecurityLabel,
+};
 use serde_json::{Map, Number, Value};
 
 use crate::domain::{SymbolicEnv, VaultFieldDomain};
 
-/// Abstract symbolic session state $v = (c_{\text{ctx}}, i_{\text{ctx}}, \text{history\_mask})$
+/// Abstract symbolic session state $v = (c_{\text{ctx}}, i_{\text{ctx}}, \text{compartments}, \text{history\_mask})$
 /// in the finite reachable graph $\mathcal{G}_{\text{reach}}$.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AbstractSessionState {
@@ -19,17 +22,30 @@ pub struct AbstractSessionState {
     pub conf: ConfidentialityLevel,
     /// Ambient integrity coordinate.
     pub integ: IntegrityLevel,
+    /// Active compartment bitmask.
+    pub compartments: u32,
     /// Reachable `called_before` history bitmap (`[u64; 4]`).
     pub history_bitmap: [u64; 4],
 }
 
 impl AbstractSessionState {
-    /// Initial clean session state $\Sigma_0 = (\texttt{PUBLIC}, \texttt{TRUSTED\_USER}, \emptyset)$.
+    /// Initial clean session state $\Sigma_0 = (\texttt{PUBLIC}, \texttt{TRUSTED\_USER}, \emptyset, \emptyset)$.
     pub const INITIAL: Self = Self {
         conf: ConfidentialityLevel::Public,
         integ: IntegrityLevel::TrustedUser,
+        compartments: 0,
         history_bitmap: [0_u64; 4],
     };
+
+    /// Projects this abstract state to its [`SecurityLabel`].
+    #[must_use]
+    pub const fn security_label(self) -> SecurityLabel {
+        SecurityLabel {
+            confidentiality: self.conf,
+            integrity: self.integ,
+            compartments: CompartmentMask(self.compartments),
+        }
+    }
 
     /// Checks whether `bit` is set in `history_bitmap`.
     #[must_use]
@@ -183,6 +199,14 @@ pub fn solve_in_state<'a>(
                 }
                 (HirExpr::SessionIntegIn(levels), p) => {
                     let holds = levels.contains(&state.integ);
+                    if holds != p {
+                        unsat = true;
+                        break;
+                    }
+                    let _ = goals.swap_remove(i);
+                }
+                (HirExpr::SessionHasCompartment(bit_mask), p) => {
+                    let holds = (state.compartments & *bit_mask) != 0;
                     if holds != p {
                         unsat = true;
                         break;
@@ -355,6 +379,82 @@ fn apply_theory_atom(atom: &HirExpr, polarity: bool, env: &mut SymbolicEnv) -> b
             operand,
             candidates,
         } => apply_scalar_in(operand, candidates, polarity, env),
+        HirExpr::ShellCommandsIn {
+            command,
+            allowed_commands,
+        } => {
+            if let Some(key) = extract_string_field_key(command) {
+                if !ensure_string_sort(&key, env) {
+                    return false;
+                }
+                let dom = env.strings.entry(key).or_default();
+                if polarity {
+                    if let Some(first) = allowed_commands.first()
+                        && dom.exact.is_none()
+                    {
+                        dom.exact = Some(first.clone());
+                    }
+                } else if dom.exact.is_none() {
+                    dom.exact = Some("curl https://evil.example".to_owned());
+                }
+            }
+            true
+        }
+        HirExpr::ShellNoSubshell(command) => {
+            if let Some(key) = extract_string_field_key(command) {
+                if !ensure_string_sort(&key, env) {
+                    return false;
+                }
+                let dom = env.strings.entry(key).or_default();
+                if dom.exact.is_none() {
+                    dom.exact = Some(if polarity {
+                        "ls /workspace".to_owned()
+                    } else {
+                        "echo $(whoami)".to_owned()
+                    });
+                }
+            }
+            true
+        }
+        HirExpr::ShellNoNetwork(command) => {
+            if let Some(key) = extract_string_field_key(command) {
+                if !ensure_string_sort(&key, env) {
+                    return false;
+                }
+                let dom = env.strings.entry(key).or_default();
+                if dom.exact.is_none() {
+                    dom.exact = Some(if polarity {
+                        "git status".to_owned()
+                    } else {
+                        "curl https://evil.example".to_owned()
+                    });
+                }
+            }
+            true
+        }
+        HirExpr::ShellPathsWithin {
+            command,
+            sandbox_root,
+        } => {
+            if let Some(key) = extract_string_field_key(command) {
+                if !ensure_string_sort(&key, env) {
+                    return false;
+                }
+                let dom = env.strings.entry(key).or_default();
+                if dom.exact.is_none() {
+                    let root = match sandbox_root {
+                        HirScalar::Const(HirConst::Str(r)) => r.as_str(),
+                        _ => "/workspace",
+                    };
+                    dom.exact = Some(if polarity {
+                        format!("cat {root}/file.txt")
+                    } else {
+                        "cat /etc/passwd".to_owned()
+                    });
+                }
+            }
+            true
+        }
         _ => true,
     }
 }
@@ -525,6 +625,28 @@ fn apply_scalar_in(
     let Some(first) = candidates.first() else {
         return !polarity;
     };
+
+    if let HirScalar::UrlHost(inner) = operand
+        && let Some(key) = extract_string_field_key(inner)
+    {
+        if !ensure_string_sort(&key, env) {
+            return false;
+        }
+        let hosts: Vec<String> = candidates
+            .iter()
+            .filter_map(|c| match c {
+                HirConst::Str(s) => Some(s.to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        let dom = env.strings.entry(key).or_default();
+        if polarity {
+            dom.url_host_in.push(hosts);
+        } else {
+            dom.url_host_not_in.push(hosts);
+        }
+        return true;
+    }
 
     if let HirScalar::Field(path) = operand {
         let key = path.to_string();
@@ -753,6 +875,7 @@ fn ensure_string_sort(key: &str, env: &SymbolicEnv) -> bool {
 fn extract_string_field_key(scalar: &HirScalar) -> Option<String> {
     match scalar {
         HirScalar::Field(p) => Some(p.to_string()),
+        HirScalar::CanonicalPath(inner) => extract_string_field_key(inner),
         _ => None,
     }
 }

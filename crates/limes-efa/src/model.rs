@@ -110,6 +110,8 @@ pub struct EfaProgram {
     pub default_posture: DefaultPosture,
     /// Whether `limes.lock` MCP schema pinning is enforced.
     pub pin_schemas: bool,
+    /// Ordered compartment names mapped to bit indices `0..32`.
+    pub compartment_names: Vec<String>,
     /// Register bank memory layout (`<= 4096` bytes).
     pub layout: RegisterBankLayout,
     /// Lowered capability handlers.

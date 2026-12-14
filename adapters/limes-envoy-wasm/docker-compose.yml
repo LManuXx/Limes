@@ -1,0 +1,9 @@
+services:
+  envoy-limes:
+    image: envoyproxy/envoy:v1.31-latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+      - ./target/wasm32-unknown-unknown/release/limes_envoy_wasm.wasm:/etc/envoy/limes_envoy_wasm.wasm:ro
+    command: ["-c", "/etc/envoy/envoy.yaml", "--log-level", "info"]

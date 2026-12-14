@@ -8,10 +8,13 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 limes-types.workspace = true
+limes-extractors.workspace = true
 limes-syntax.workspace = true
 limes-hir.workspace = true
 limes-efa.workspace = true
+limes-vault.workspace = true
 limes-verify.workspace = true
 limes-engine.workspace = true
 limes-audit.workspace = true

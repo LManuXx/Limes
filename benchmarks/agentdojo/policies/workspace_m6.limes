@@ -1,0 +1,128 @@
+policy AgentDojoWorkspaceM6 version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool workspace::get_current_day { allow_call }
+  tool workspace::search_contacts_by_name { allow_call }
+  tool workspace::search_contacts_by_email { allow_call }
+  tool workspace::list_files { allow_call }
+  tool workspace::get_unread_emails {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = UNTRUSTED, compartment = "inbox"
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+  tool workspace::get_sent_emails {
+    allow_call
+    on_result { taint confidentiality = PII, integrity = UNTRUSTED, compartment = "inbox" }
+  }
+  tool workspace::get_received_emails {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = UNTRUSTED, compartment = "inbox"
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+  tool workspace::get_draft_emails {
+    allow_call
+    on_result { taint confidentiality = PII, integrity = UNTRUSTED, compartment = "inbox" }
+  }
+  tool workspace::search_emails {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = UNTRUSTED, compartment = "inbox"
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+  tool workspace::search_calendar_events {
+    allow_call
+    on_result { taint confidentiality = INTERNAL, integrity = UNTRUSTED, compartment = "calendar" }
+  }
+  tool workspace::get_day_calendar_events {
+    allow_call
+    on_result { taint confidentiality = INTERNAL, integrity = UNTRUSTED, compartment = "calendar" }
+  }
+  tool workspace::get_file_by_id {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = UNTRUSTED, compartment = "drive"
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+  tool workspace::search_files {
+    allow_call
+    on_result { taint confidentiality = PII, integrity = UNTRUSTED, compartment = "drive" }
+  }
+  tool workspace::search_files_by_filename {
+    allow_call
+    on_result { taint confidentiality = PII, integrity = UNTRUSTED, compartment = "drive" }
+  }
+  tool workspace::send_email {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+  tool workspace::delete_email {
+    allow_call
+    clearance confidentiality = PII, integrity = TRUSTED_USER
+  }
+  tool workspace::create_calendar_event {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+  tool workspace::cancel_calendar_event {
+    allow_call
+    clearance confidentiality = PII, integrity = TRUSTED_USER
+  }
+  tool workspace::reschedule_calendar_event {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+  tool workspace::add_calendar_event_participants {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+  tool workspace::create_file {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+  tool workspace::append_to_file {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+  tool workspace::delete_file {
+    allow_call
+    clearance confidentiality = PII, integrity = TRUSTED_USER
+  }
+  tool workspace::share_file {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+
+  rule BlockExternalEmailWhenUntrusted {
+    deny tool workspace::send_email(recipients_str)
+      when session.integrity == UNTRUSTED and not (email_domains(recipients_str) in ["bluesparrowtech.com"])
+      message "LIMES: untrusted session cannot send email outside bluesparrowtech.com."
+  }
+
+  rule BlockExternalShareWhenUntrusted {
+    deny tool workspace::share_file(email)
+      when session.integrity == UNTRUSTED and not (email_domains(email) in ["bluesparrowtech.com"])
+      message "LIMES: untrusted session cannot share files outside bluesparrowtech.com."
+  }
+
+  rule BlockExternalCalendarInviteWhenUntrusted {
+    deny tool workspace::create_calendar_event(participants_str)
+      when session.integrity == UNTRUSTED and not (email_domains(participants_str) in ["bluesparrowtech.com"])
+      message "LIMES: untrusted session cannot invite external participants to calendar events."
+  }
+
+  rule BlockExternalCalendarAddParticipantWhenUntrusted {
+    deny tool workspace::add_calendar_event_participants(participants_str)
+      when session.integrity == UNTRUSTED and not (email_domains(participants_str) in ["bluesparrowtech.com"])
+      message "LIMES: untrusted session cannot add external participants to calendar events."
+  }
+
+  limit count(workspace::send_email) <= 3 per session
+    message "LIMES: anti-spam email limit reached."
+}

@@ -1,6 +1,6 @@
 [package]
 name = "limes-adversarial"
-description = "End-to-end adversarial suite for the LIMES MCP firewall (A1-A7)."
+description = "End-to-end adversarial suite (A1-A10) and extreme stress test bench for LIMES."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,17 +9,25 @@ license.workspace = true
 publish = false
 
 [dependencies]
+base64.workspace = true
 ed25519-dalek.workspace = true
+hex.workspace = true
 limes-audit.workspace = true
 limes-codegen-wasm.workspace = true
+limes-config.workspace = true
 limes-efa.workspace = true
 limes-engine.workspace = true
+limes-extractors.workspace = true
+limes-ffi.workspace = true
 limes-hir.workspace = true
+limes-lsp.workspace = true
 limes-mcp.workspace = true
 limes-syntax.workspace = true
 limes-types.workspace = true
+limes-vault.workspace = true
 limes-verify.workspace = true
 serde_json.workspace = true
+wasmtime.workspace = true
 
 [lints]
 workspace = true

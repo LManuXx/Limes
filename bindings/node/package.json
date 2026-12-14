@@ -1,0 +1,22 @@
+{
+  "name": "@limes-guard/sdk",
+  "version": "0.1.0",
+  "description": "Deterministic sub-millisecond WASM policy enforcement, dual-lattice IFC, and zero-information vaulting for TypeScript/Node.js AI agents and MCP clients.",
+  "type": "module",
+  "main": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/limes_guard.test.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "Apache-2.0",
+  "author": "Manuel Neto Romero"
+}

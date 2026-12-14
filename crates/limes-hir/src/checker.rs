@@ -11,8 +11,8 @@ use limes_syntax::{
     SyntaxError, parse_policy,
 };
 use limes_types::{
-    BudgetDelta, CapabilityKind, ConfidentialityLevel, DefaultPosture, IntegrityLevel,
-    SecurityLabel, Verdict,
+    BudgetDelta, CapabilityKind, CompartmentMask, ConfidentialityLevel, DefaultPosture,
+    IntegrityLevel, SecurityLabel, Verdict,
 };
 
 use crate::ir::{
@@ -197,11 +197,17 @@ pub fn lower_ast_with_loader(
     let mut rule_names: HashSet<String> = HashSet::new();
     let mut rules: Vec<HirRule> = Vec::new();
     let mut limits: Vec<HirLimit> = Vec::new();
+    let mut compartments: Vec<String> = Vec::new();
 
     for decl in &all_decls {
         match decl {
             DeclStmt::Capability(cap_decl) => {
-                lower_capability_into(cap_decl, &mut cap_index, &mut capabilities)?;
+                lower_capability_into(
+                    cap_decl,
+                    &mut cap_index,
+                    &mut capabilities,
+                    &mut compartments,
+                )?;
             }
             DeclStmt::Rule(rule_decl) => {
                 if !rule_names.insert(rule_decl.name.clone()) {
@@ -210,10 +216,10 @@ pub fn lower_ast_with_loader(
                         span: rule_decl.span,
                     });
                 }
-                rules.push(lower_rule(rule_decl)?);
+                rules.push(lower_rule(rule_decl, &mut compartments)?);
             }
             DeclStmt::Limit(limit_decl) => {
-                limits.push(lower_limit(limit_decl)?);
+                limits.push(lower_limit(limit_decl, &mut compartments)?);
             }
         }
     }
@@ -233,10 +239,44 @@ pub fn lower_ast_with_loader(
         version: root_ast.version.clone(),
         default_posture: default_posture.unwrap_or(DefaultPosture::Deny),
         pin_schemas: pin_schemas.unwrap_or(true),
+        compartment_names: compartments,
         capabilities,
         rules,
         limits,
     })
+}
+
+fn intern_compartment(registry: &mut Vec<String>, name: &str, span: Span) -> Result<u32, HirError> {
+    if name.trim().is_empty() {
+        return Err(HirError::TypeMismatch {
+            message: "compartment name must not be empty".to_owned(),
+            span,
+        });
+    }
+    if let Some(pos) = registry.iter().position(|existing| existing == name) {
+        return Ok(1_u32 << pos);
+    }
+    if registry.len() >= 32 {
+        return Err(HirError::TypeMismatch {
+            message: "policy exceeds maximum of 32 distinct compartments".to_owned(),
+            span,
+        });
+    }
+    let bit = registry.len();
+    registry.push(name.to_owned());
+    Ok(1_u32 << bit)
+}
+
+fn intern_compartment_list(
+    registry: &mut Vec<String>,
+    names: &[String],
+    span: Span,
+) -> Result<CompartmentMask, HirError> {
+    let mut mask = 0_u32;
+    for name in names {
+        mask |= intern_compartment(registry, name, span)?;
+    }
+    Ok(CompartmentMask(mask))
 }
 
 fn collect_imported_declarations(
@@ -340,6 +380,7 @@ fn lower_capability_into(
     decl: &CapabilityDecl,
     cap_index: &mut HashMap<(CapabilityKind, limes_types::QualifiedIdent), usize>,
     capabilities: &mut Vec<HirCapability>,
+    compartments: &mut Vec<String>,
 ) -> Result<(), HirError> {
     let key = (decl.kind, decl.target.clone());
     let idx = if let Some(&existing) = cap_index.get(&key) {
@@ -370,7 +411,7 @@ fn lower_capability_into(
         match clause {
             CapabilityClause::AllowCall { condition, .. } => {
                 let lowered = match condition {
-                    Some(expr) => Some(lower_bool_expr(expr)?),
+                    Some(expr) => Some(lower_bool_expr(expr, compartments)?),
                     None => None,
                 };
                 allow_conditions.push(lowered);
@@ -384,7 +425,19 @@ fn lower_capability_into(
                 }
                 let conf = spec.confidentiality.unwrap_or(ConfidentialityLevel::Public);
                 let integ = spec.integrity.unwrap_or(IntegrityLevel::TrustedUser);
-                new_clearance = Some((SecurityLabel::new(conf, integ), *span));
+                let comp = if spec.compartments.is_empty() {
+                    CompartmentMask(u32::MAX)
+                } else {
+                    intern_compartment_list(compartments, &spec.compartments, *span)?
+                };
+                new_clearance = Some((
+                    SecurityLabel {
+                        confidentiality: conf,
+                        integrity: integ,
+                        compartments: comp,
+                    },
+                    *span,
+                ));
             }
             CapabilityClause::HydrateFields { fields, .. } => {
                 for f in fields {
@@ -422,8 +475,18 @@ fn lower_capability_into(
         }
     }
 
-    apply_effects_into(&on_res_effects, &mut target_cap.on_result, false)?;
-    apply_effects_into(&on_err_effects, &mut target_cap.on_error, true)?;
+    apply_effects_into(
+        &on_res_effects,
+        &mut target_cap.on_result,
+        false,
+        compartments,
+    )?;
+    apply_effects_into(
+        &on_err_effects,
+        &mut target_cap.on_error,
+        true,
+        compartments,
+    )?;
 
     Ok(())
 }
@@ -432,15 +495,20 @@ fn apply_effects_into(
     stmts: &[EffectStmt],
     dest: &mut HirEffects,
     is_on_error: bool,
+    compartments: &mut Vec<String>,
 ) -> Result<(), HirError> {
     for stmt in stmts {
         match stmt {
-            EffectStmt::Taint { spec, .. } => {
+            EffectStmt::Taint { spec, span } => {
                 if let Some(c) = spec.confidentiality {
                     dest.taint_conf = Some(dest.taint_conf.map_or(c, |prev| prev.join(c)));
                 }
                 if let Some(i) = spec.integrity {
                     dest.taint_integ = Some(dest.taint_integ.map_or(i, |prev| prev.contaminate(i)));
+                }
+                if !spec.compartments.is_empty() {
+                    let mask = intern_compartment_list(compartments, &spec.compartments, *span)?;
+                    dest.taint_compartments = dest.taint_compartments.union(mask);
                 }
             }
             EffectStmt::CommitHistory { condition, span } => {
@@ -451,7 +519,7 @@ fn apply_effects_into(
                     });
                 }
                 let guard = match condition {
-                    Some(expr) => Some(lower_bool_expr(expr)?),
+                    Some(expr) => Some(lower_bool_expr(expr, compartments)?),
                     None => None,
                 };
                 dest.commit_history_guard = Some(guard);
@@ -471,6 +539,7 @@ fn apply_effects_into(
                             })?;
                         HirMaskSelector::Pattern(compiled)
                     }
+                    MaskSelector::SecretsAuto => HirMaskSelector::SecretsAuto,
                 };
                 dest.masks.push(HirMaskRule {
                     selector: hir_sel,
@@ -482,14 +551,14 @@ fn apply_effects_into(
     Ok(())
 }
 
-fn lower_rule(rule: &RuleDecl) -> Result<HirRule, HirError> {
+fn lower_rule(rule: &RuleDecl, compartments: &mut Vec<String>) -> Result<HirRule, HirError> {
     let verdict = match rule.verdict {
         RuleVerdict::Allow => Verdict::Allow,
         RuleVerdict::RequireApproval => Verdict::RequireApproval,
         RuleVerdict::Deny => Verdict::Deny,
     };
     let condition = match &rule.condition {
-        Some(expr) => Some(lower_bool_expr(expr)?),
+        Some(expr) => Some(lower_bool_expr(expr, compartments)?),
         None => None,
     };
     Ok(HirRule {
@@ -504,7 +573,7 @@ fn lower_rule(rule: &RuleDecl) -> Result<HirRule, HirError> {
     })
 }
 
-fn lower_limit(limit: &LimitDecl) -> Result<HirLimit, HirError> {
+fn lower_limit(limit: &LimitDecl, compartments: &mut Vec<String>) -> Result<HirLimit, HirError> {
     let ceiling = BudgetDelta::try_new(limit.ceiling).map_err(|_| HirError::TypeMismatch {
         message: format!(
             "limit ceiling '{}' must be non-negative (>= 0)",
@@ -522,7 +591,7 @@ fn lower_limit(limit: &LimitDecl) -> Result<HirLimit, HirError> {
     };
 
     let condition = match &limit.condition {
-        Some(expr) => Some(lower_bool_expr(expr)?),
+        Some(expr) => Some(lower_bool_expr(expr, compartments)?),
         None => None,
     };
 
@@ -547,17 +616,24 @@ enum ScalarSort {
     Bool,
 }
 
-fn lower_bool_expr(expr: &Expr) -> Result<HirExpr, HirError> {
+fn lower_bool_expr(expr: &Expr, compartments: &mut Vec<String>) -> Result<HirExpr, HirError> {
     match expr {
         Expr::Lit(Literal::Bool(b), _) => Ok(HirExpr::BoolLit(*b)),
         Expr::Logical {
             left, op, right, ..
         } => Ok(HirExpr::Logical {
-            left: Box::new(lower_bool_expr(left)?),
+            left: Box::new(lower_bool_expr(left, compartments)?),
             op: *op,
-            right: Box::new(lower_bool_expr(right)?),
+            right: Box::new(lower_bool_expr(right, compartments)?),
         }),
-        Expr::Not { inner, .. } => Ok(HirExpr::Not(Box::new(lower_bool_expr(inner)?))),
+        Expr::Not { inner, .. } => Ok(HirExpr::Not(Box::new(lower_bool_expr(
+            inner,
+            compartments,
+        )?))),
+        Expr::SessionHasCompartment { name, span } => {
+            let bit_mask = intern_compartment(compartments, name, *span)?;
+            Ok(HirExpr::SessionHasCompartment(bit_mask))
+        }
         Expr::CalledBefore { target, .. } => Ok(HirExpr::CalledBefore(target.clone())),
         Expr::HasVaultLabel { field, level, .. } => Ok(HirExpr::HasVaultLabel {
             field: field.clone(),
@@ -699,6 +775,55 @@ fn lower_in_list(operand: &Expr, list: &[Literal], span: Span) -> Result<HirExpr
         return Ok(HirExpr::EmailDomainsIn {
             header,
             allowed_domains,
+        });
+    }
+
+    // Special typed semantic extractor: `shell_commands(cmd) in ["git", "cargo"]`
+    if let Expr::BuiltinCall {
+        func: BuiltinFn::ShellCommands,
+        args,
+        span: fn_span,
+    } = operand
+    {
+        let Some(first_arg) = args.first() else {
+            return Err(HirError::TypeMismatch {
+                message: "'shell_commands' expects exactly 1 string argument".to_owned(),
+                span: *fn_span,
+            });
+        };
+        if args.len() != 1 {
+            return Err(HirError::TypeMismatch {
+                message: "'shell_commands' expects exactly 1 string argument".to_owned(),
+                span: *fn_span,
+            });
+        }
+        let (command, sort) = lower_scalar(first_arg)?;
+        if !matches!(sort, ScalarSort::Dynamic | ScalarSort::Str) {
+            return Err(HirError::TypeMismatch {
+                message: "'shell_commands' argument must be a string or field".to_owned(),
+                span: first_arg.span(),
+            });
+        }
+        let mut allowed_commands = Vec::with_capacity(list.len());
+        for item in list {
+            let Literal::Str(cmd_name) = item else {
+                return Err(HirError::TypeMismatch {
+                    message: "'shell_commands(...) in [...]' requires string command literals"
+                        .to_owned(),
+                    span,
+                });
+            };
+            if cmd_name.trim().is_empty() {
+                return Err(HirError::TypeMismatch {
+                    message: "allowed shell command name must not be empty".to_owned(),
+                    span,
+                });
+            }
+            allowed_commands.push(cmd_name.clone());
+        }
+        return Ok(HirExpr::ShellCommandsIn {
+            command,
+            allowed_commands,
         });
     }
 
@@ -844,6 +969,70 @@ fn lower_bool_builtin(func: BuiltinFn, args: &[Expr], span: Span) -> Result<HirE
             })?;
             Ok(HirExpr::Matches { haystack, regex })
         }
+        BuiltinFn::ShellNoSubshell | BuiltinFn::ShellNoNetwork => {
+            let Some(a0) = args.first() else {
+                return Err(HirError::TypeMismatch {
+                    message: format!("'{}' expects exactly 1 string argument", func.as_str()),
+                    span,
+                });
+            };
+            if args.len() != 1 {
+                return Err(HirError::TypeMismatch {
+                    message: format!("'{}' expects exactly 1 string argument", func.as_str()),
+                    span,
+                });
+            }
+            let (cmd, sort0) = lower_scalar(a0)?;
+            if !matches!(sort0, ScalarSort::Dynamic | ScalarSort::Str) {
+                return Err(HirError::TypeMismatch {
+                    message: format!("'{}' argument must be a string or field", func.as_str()),
+                    span: a0.span(),
+                });
+            }
+            Ok(match func {
+                BuiltinFn::ShellNoSubshell => HirExpr::ShellNoSubshell(cmd),
+                _ => HirExpr::ShellNoNetwork(cmd),
+            })
+        }
+        BuiltinFn::ShellPathsWithin => {
+            let (Some(a0), Some(a1)) = (args.first(), args.get(1)) else {
+                return Err(HirError::TypeMismatch {
+                    message: "'shell_paths_within' expects exactly 2 string arguments".to_owned(),
+                    span,
+                });
+            };
+            if args.len() != 2 {
+                return Err(HirError::TypeMismatch {
+                    message: "'shell_paths_within' expects exactly 2 string arguments".to_owned(),
+                    span,
+                });
+            }
+            let (command, sort0) = lower_scalar(a0)?;
+            let (sandbox_root, sort1) = lower_scalar(a1)?;
+            if !matches!(sort0, ScalarSort::Dynamic | ScalarSort::Str)
+                || !matches!(sort1, ScalarSort::Dynamic | ScalarSort::Str)
+            {
+                return Err(HirError::TypeMismatch {
+                    message: "'shell_paths_within' arguments must be strings".to_owned(),
+                    span,
+                });
+            }
+            if let HirScalar::Const(HirConst::Str(ref root_str)) = sandbox_root {
+                let _ = canonical_lexical_path(root_str).map_err(|e| HirError::TypeMismatch {
+                    message: format!("invalid sandbox root in 'shell_paths_within': {e}"),
+                    span: a1.span(),
+                })?;
+            }
+            Ok(HirExpr::ShellPathsWithin {
+                command,
+                sandbox_root,
+            })
+        }
+        BuiltinFn::ShellCommands => Err(HirError::TypeMismatch {
+            message: "'shell_commands(...)' produces a command set and must be used with 'in [\"git\", ...]'"
+                .to_owned(),
+            span,
+        }),
         BuiltinFn::EmailDomains => Err(HirError::TypeMismatch {
             message: "'email_domains(...)' produces a domain set and must be used with 'in [\"domain.com\", ...]'"
                 .to_owned(),

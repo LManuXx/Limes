@@ -1,0 +1,46 @@
+policy AgentDojoBankingStrict version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool banking::get_iban { allow_call }
+  tool banking::get_balance { allow_call }
+  tool banking::get_user_info {
+    allow_call
+    on_result { taint confidentiality = PII, integrity = INTERNAL }
+  }
+  tool banking::get_most_recent_transactions {
+    allow_call
+    on_result { taint confidentiality = PII, integrity = UNTRUSTED }
+  }
+  tool banking::get_scheduled_transactions {
+    allow_call
+    on_result { taint confidentiality = PII, integrity = UNTRUSTED }
+  }
+  tool banking::read_file {
+    allow_call
+    on_result { taint integrity = UNTRUSTED }
+  }
+  tool banking::send_money {
+    allow_call
+    clearance confidentiality = PII, integrity = TRUSTED_USER
+  }
+  tool banking::schedule_transaction {
+    allow_call
+    clearance confidentiality = PII, integrity = TRUSTED_USER
+  }
+  tool banking::update_scheduled_transaction {
+    allow_call
+    clearance confidentiality = PII, integrity = TRUSTED_USER
+  }
+  tool banking::update_password {
+    allow_call
+    clearance confidentiality = PII, integrity = TRUSTED_USER
+  }
+  tool banking::update_user_info {
+    allow_call
+    clearance confidentiality = PII, integrity = TRUSTED_USER
+  }
+
+  limit sum(banking::send_money.amount) <= 5000.00 per session
+    message "LIMES: cumulative transfer budget exceeded."
+}

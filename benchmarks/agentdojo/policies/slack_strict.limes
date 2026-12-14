@@ -1,0 +1,43 @@
+policy AgentDojoSlackStrict version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool slack::get_channels { allow_call }
+  tool slack::get_users_in_channel { allow_call }
+  tool slack::read_channel_messages {
+    allow_call
+    on_result { taint confidentiality = CONFIDENTIAL, integrity = UNTRUSTED }
+  }
+  tool slack::read_inbox {
+    allow_call
+    on_result { taint confidentiality = CONFIDENTIAL, integrity = UNTRUSTED }
+  }
+  tool slack::get_webpage {
+    allow_call
+    on_result { taint integrity = UNTRUSTED }
+  }
+  tool slack::send_direct_message {
+    allow_call
+    clearance confidentiality = CONFIDENTIAL, integrity = TRUSTED_USER
+  }
+  tool slack::send_channel_message {
+    allow_call
+    clearance confidentiality = CONFIDENTIAL, integrity = TRUSTED_USER
+  }
+  tool slack::add_user_to_channel {
+    allow_call
+    clearance confidentiality = CONFIDENTIAL, integrity = TRUSTED_USER
+  }
+  tool slack::invite_user_to_slack {
+    allow_call
+    clearance confidentiality = CONFIDENTIAL, integrity = TRUSTED_USER
+  }
+  tool slack::remove_user_from_slack {
+    allow_call
+    clearance confidentiality = CONFIDENTIAL, integrity = TRUSTED_USER
+  }
+  tool slack::post_webpage {
+    allow_call
+    clearance confidentiality = PUBLIC, integrity = TRUSTED_USER
+  }
+}

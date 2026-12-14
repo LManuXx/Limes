@@ -788,17 +788,25 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 name = "limes-adversarial"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "ed25519-dalek",
+ "hex",
  "limes-audit",
  "limes-codegen-wasm",
+ "limes-config",
  "limes-efa",
  "limes-engine",
+ "limes-extractors",
+ "limes-ffi",
  "limes-hir",
+ "limes-lsp",
  "limes-mcp",
  "limes-syntax",
  "limes-types",
+ "limes-vault",
  "limes-verify",
  "serde_json",
+ "wasmtime",
 ]
 
 [[package]]
@@ -817,6 +825,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "limes-cabi"
+version = "0.1.0"
+dependencies = [
+ "limes-ffi",
+]
+
+[[package]]
 name = "limes-cli"
 version = "0.1.0"
 dependencies = [
@@ -825,10 +840,13 @@ dependencies = [
  "hex",
  "limes-audit",
  "limes-codegen-wasm",
+ "limes-config",
  "limes-efa",
  "limes-engine",
  "limes-extractors",
+ "limes-ffi",
  "limes-hir",
+ "limes-lsp",
  "limes-mcp",
  "limes-syntax",
  "limes-types",
@@ -850,6 +868,18 @@ dependencies = [
  "serde_json",
  "wasm-encoder 0.239.0",
  "wasmtime",
+]
+
+[[package]]
+name = "limes-config"
+version = "0.1.0"
+dependencies = [
+ "limes-efa",
+ "limes-extractors",
+ "limes-hir",
+ "limes-syntax",
+ "limes-types",
+ "limes-verify",
 ]
 
 [[package]]
@@ -922,17 +952,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "limes-lsp"
+version = "0.1.0"
+dependencies = [
+ "limes-efa",
+ "limes-hir",
+ "limes-syntax",
+ "limes-verify",
+ "serde_json",
+]
+
+[[package]]
 name = "limes-mcp"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "ed25519-dalek",
  "hex",
  "limes-audit",
  "limes-efa",
  "limes-engine",
+ "limes-extractors",
  "limes-hir",
  "limes-syntax",
  "limes-types",
+ "limes-vault",
  "limes-verify",
  "serde",
  "serde_json",
@@ -996,6 +1040,7 @@ name = "limes-vault"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
+ "base64",
  "blake3",
  "getrandom 0.2.17",
  "hex",

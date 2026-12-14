@@ -297,8 +297,11 @@ impl ProxyWasmHttpStream {
                 {
                     Ok(grant) => self.grant_token = Some(grant),
                     Err(err) => {
-                        self.local_response =
-                            Some(build_fail_closed_response(Value::Null, "InvalidGrantHeader", err));
+                        self.local_response = Some(build_fail_closed_response(
+                            Value::Null,
+                            "InvalidGrantHeader",
+                            err,
+                        ));
                         return FilterHeadersStatus::StopIteration;
                     }
                 }
@@ -415,12 +418,9 @@ impl ProxyWasmHttpStream {
                 ))
             } else {
                 for item in items.iter_mut() {
-                    if let Err(local_resp) = self.evaluate_single_rpc_item(
-                        root,
-                        item,
-                        timestamp_ms,
-                        &mut next_explicit,
-                    ) {
+                    if let Err(local_resp) =
+                        self.evaluate_single_rpc_item(root, item, timestamp_ms, &mut next_explicit)
+                    {
                         self.release_pending_inflight(root);
                         self.local_response = Some(local_resp);
                         return FilterDataStatus::StopIterationNoBuffer;
@@ -429,12 +429,7 @@ impl ProxyWasmHttpStream {
                 Ok(())
             }
         } else {
-            self.evaluate_single_rpc_item(
-                root,
-                &mut root_value,
-                timestamp_ms,
-                &mut next_explicit,
-            )
+            self.evaluate_single_rpc_item(root, &mut root_value, timestamp_ms, &mut next_explicit)
         };
 
         if let Err(local_resp) = eval_result {
@@ -487,7 +482,12 @@ impl ProxyWasmHttpStream {
             return FilterDataStatus::StopIterationNoBuffer;
         }
 
-        if self.response_body_buf.len().saturating_add(body_chunk.len()) > MAX_HTTP_BODY_BYTES {
+        if self
+            .response_body_buf
+            .len()
+            .saturating_add(body_chunk.len())
+            > MAX_HTTP_BODY_BYTES
+        {
             self.fail_closed_response_stream(
                 Value::Null,
                 "ResponseBodyTooLarge",
@@ -689,7 +689,9 @@ impl ProxyWasmHttpStream {
             extract_jsonrpc_response_payload(item).map_err(|err| {
                 let seq = root.next_sequence(&pending.session_id, None);
                 let cleanup_env = build_after_envelope(&pending, seq, json!({}), true);
-                let _ = root.engine.evaluate_response(cleanup_env, pending.receipt.clone());
+                let _ = root
+                    .engine
+                    .evaluate_response(cleanup_env, pending.receipt.clone());
                 build_fail_closed_response(pending.id.clone(), "MalformedJsonRpcResponse", err)
             })?;
 

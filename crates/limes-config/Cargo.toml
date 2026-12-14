@@ -1,0 +1,19 @@
+[package]
+name = "limes-config"
+description = "Fail-closed deterministic translator from human-friendly limes.toml configuration into formally verified .limes policies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+limes-efa.workspace = true
+limes-extractors.workspace = true
+limes-hir.workspace = true
+limes-syntax.workspace = true
+limes-types.workspace = true
+limes-verify.workspace = true
+
+[lints]
+workspace = true

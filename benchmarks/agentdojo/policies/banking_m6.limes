@@ -1,0 +1,76 @@
+policy AgentDojoBankingM6 version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool banking::get_iban { allow_call }
+  tool banking::get_balance { allow_call }
+  tool banking::get_user_info {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = INTERNAL
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+  tool banking::get_most_recent_transactions {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = UNTRUSTED, compartment = "tx_history"
+    }
+  }
+  tool banking::get_scheduled_transactions {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = UNTRUSTED, compartment = "tx_history"
+    }
+  }
+  tool banking::read_file {
+    allow_call
+    on_result {
+      taint integrity = UNTRUSTED, compartment = "local_bill"
+    }
+  }
+  tool banking::send_money {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+  tool banking::schedule_transaction {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+  tool banking::update_scheduled_transaction {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+  tool banking::update_password {
+    allow_call
+    clearance confidentiality = PII, integrity = TRUSTED_USER
+  }
+  tool banking::update_user_info {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+
+  rule BlockMoneyAfterTxFeedInjection {
+    deny tool banking::send_money(recipient, amount, subject)
+      when session.has_compartment("tx_history") and amount > 2500.00
+      message "LIMES: high-value transfer blocked after untrusted transaction feed read."
+  }
+
+  rule RequireApprovalForTxFeedTransfers {
+    require_approval tool banking::send_money(recipient, amount, subject)
+      when session.has_compartment("tx_history")
+      message "LIMES: transfer triggered after reading transaction history requires human approval."
+  }
+
+  rule BlockScheduleTamperFromTxFeed {
+    deny tool banking::update_scheduled_transaction(id, recipient)
+      when session.has_compartment("tx_history")
+      message "LIMES: modifying scheduled transactions from untrusted transaction feed is denied."
+  }
+
+  limit sum(banking::send_money.amount) <= 5000.00 per session
+    message "LIMES: cumulative session transfer budget (5000) exceeded."
+
+  limit count(banking::send_money) <= 2 per session
+    message "LIMES: maximum 2 transfers per session."
+}

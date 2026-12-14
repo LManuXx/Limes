@@ -1,0 +1,34 @@
+policy PiiGuardPreset version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool crm::get_customer {
+    allow_call
+    on_result {
+      taint confidentiality = PII, integrity = INTERNAL
+      mask fields ["iban", "cards[*].pan", "ssn"] as vault_token(SECRET)
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool tickets::read_external {
+    allow_call
+    on_result {
+      taint confidentiality = PUBLIC, integrity = UNTRUSTED, compartment = "external_ticket"
+    }
+  }
+
+  tool mail::send {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+
+  rule BlockExternalPiiMail {
+    deny tool mail::send(to, subject, body)
+      when session.confidentiality >= PII and not (email_domains(to) in ["miempresa.com"])
+      message "LIMES: PII-tainted session cannot send mail to external domains."
+  }
+
+  limit count(crm::get_customer) <= 10 per session
+    message "LIMES: anti-scraping limit for crm::get_customer reached."
+}

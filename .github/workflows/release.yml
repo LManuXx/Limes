@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-binaries:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+            lib: liblimes_cabi.so
+          - os: macos-14
+            target: aarch64-apple-darwin
+            ext: ""
+            lib: liblimes_cabi.dylib
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+            lib: limes_cabi.dll
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build limes CLI and liblimes_cabi
+        run: cargo build --release --target ${{ matrix.target }} -p limes-cli -p limes-cabi
+
+      - name: Stage release archive
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/limes${{ matrix.ext }}" dist/
+          cp "target/${{ matrix.target }}/release/${{ matrix.lib }}" dist/
+          tar -czf "limes-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C dist .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: limes-${{ matrix.target }}
+          path: limes-*.tar.gz
+
+  build-envoy-wasm:
+    name: Build Envoy Proxy-Wasm Filter
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build limes_envoy_wasm.wasm
+        run: |
+          cargo build --release --target wasm32-unknown-unknown --manifest-path adapters/limes-envoy-wasm/Cargo.toml
+          cp adapters/limes-envoy-wasm/target/wasm32-unknown-unknown/release/limes_envoy_wasm.wasm .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: limes-envoy-wasm
+          path: limes_envoy_wasm.wasm
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-binaries, build-envoy-wasm]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

@@ -38,7 +38,9 @@ struct OfflineBenchResult {
     reachable_states: usize,
 }
 
-fn compute_percentiles(samples: &mut [u128]) -> Result<PercentileStats, Box<dyn std::error::Error>> {
+fn compute_percentiles(
+    samples: &mut [u128],
+) -> Result<PercentileStats, Box<dyn std::error::Error>> {
     samples.sort_unstable();
     let len = samples.len();
     if len == 0 {
@@ -209,7 +211,8 @@ fn bench_before_call(
     wasm: Vec<u8>,
     signing_key: SigningKey,
 ) -> Result<PercentileStats, Box<dyn std::error::Error>> {
-    let mut engine = LimesEngine::from_wasm(efa, wasm, signing_key, PrincipalBudgetStore::memory())?;
+    let mut engine =
+        LimesEngine::from_wasm(efa, wasm, signing_key, PrincipalBudgetStore::memory())?;
     let verify_mfa_id = QualifiedIdent::parse("crm::verify_mfa")?;
     let get_customer_id = QualifiedIdent::parse("crm::get_customer")?;
     let sepa_payout_id = QualifiedIdent::parse("banking::sepa_payout")?;
@@ -232,9 +235,7 @@ fn bench_before_call(
     let mut samples = Vec::with_capacity(MEASURE_ITERS);
     for i in 0..(WARMUP_ITERS.saturating_add(MEASURE_ITERS)) {
         let slot = i % pool_size;
-        let (sid, pid, iban_token) = sessions
-            .get(slot)
-            .ok_or("missing seeded session slot")?;
+        let (sid, pid, iban_token) = sessions.get(slot).ok_or("missing seeded session slot")?;
         let seq = u64::try_from(i / pool_size).unwrap_or(0).saturating_add(10);
         let ts = 2_000_u64.saturating_add(u64::try_from(i).unwrap_or(0));
         let env = make_envelope(
@@ -255,7 +256,11 @@ fn bench_before_call(
         let elapsed = t0.elapsed().as_nanos();
 
         if outcome.verdict != Verdict::Mask {
-            return Err(format!("expected Verdict::Mask in before_call bench, got {:?}", outcome.verdict).into());
+            return Err(format!(
+                "expected Verdict::Mask in before_call bench, got {:?}",
+                outcome.verdict
+            )
+            .into());
         }
         let hydrated = outcome
             .payload
@@ -279,7 +284,8 @@ fn bench_roundtrip(
     wasm: Vec<u8>,
     signing_key: SigningKey,
 ) -> Result<PercentileStats, Box<dyn std::error::Error>> {
-    let mut engine = LimesEngine::from_wasm(efa, wasm, signing_key, PrincipalBudgetStore::memory())?;
+    let mut engine =
+        LimesEngine::from_wasm(efa, wasm, signing_key, PrincipalBudgetStore::memory())?;
     let get_customer_id = QualifiedIdent::parse("crm::get_customer")?;
 
     let mut samples = Vec::with_capacity(MEASURE_ITERS);
@@ -325,7 +331,11 @@ fn bench_roundtrip(
         let elapsed = t0.elapsed().as_nanos();
 
         if before_out.verdict != Verdict::Allow {
-            return Err(format!("expected Allow in roundtrip before_call, got {:?}", before_out.verdict).into());
+            return Err(format!(
+                "expected Allow in roundtrip before_call, got {:?}",
+                before_out.verdict
+            )
+            .into());
         }
         let masked_iban = after_out
             .payload
@@ -370,10 +380,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let session_state_bytes = efa.layout.total_bytes;
 
     let before_stats = bench_before_call(efa.clone(), wasm.clone(), signing_key.clone())?;
-    let roundtrip_stats = bench_roundtrip(efa, wasm, signing_key)?;
+    let roundtrip_stats = bench_roundtrip(efa, wasm, signing_key.clone())?;
+    let shell_stats = bench_coding_shell_ast(signing_key.clone())?;
+    let jwt_stats = bench_jwt_eddsa(&signing_key)?;
 
     println!("=== LIMES Empirical Microbenchmarks (--release) ===");
-    println!("Policy: policies/examples/support_agent.limes");
+    println!("Policy: policies/examples/support_agent.limes & policies/presets/coding_safe.limes");
     println!("Warmup iterations: {WARMUP_ITERS}, Measured iterations: {MEASURE_ITERS}");
     println!(
         "Artifacts: policy.wasm = {wasm_bytes} B, SessionState = {session_state_bytes} B, EFA reachable states = {reachable_states}"
@@ -391,10 +403,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         format_us(before_stats.p99_ns)
     );
     println!(
-        "(c) Full round-trip (call+response+mask+AC-scrub+WASM+BLAKE3): p50 = {} us, p95 = {} us, p99 = {} us",
+        "(c) Full round-trip (call+response+mask+AC-anti-enc+WASM+BLAKE3): p50 = {} us, p95 = {} us, p99 = {} us",
         format_us(roundtrip_stats.p50_ns),
         format_us(roundtrip_stats.p95_ns),
         format_us(roundtrip_stats.p99_ns)
+    );
+    println!(
+        "(d) Coding-Safe Shell AST + secrets_auto round-trip: p50 = {} us, p95 = {} us, p99 = {} us",
+        format_us(shell_stats.p50_ns),
+        format_us(shell_stats.p95_ns),
+        format_us(shell_stats.p99_ns)
+    );
+    println!(
+        "(e) EdDSA JWT Bearer verification (auth.rs): p50 = {} us, p95 = {} us, p99 = {} us",
+        format_us(jwt_stats.p50_ns),
+        format_us(jwt_stats.p95_ns),
+        format_us(jwt_stats.p99_ns)
     );
 
     if roundtrip_stats.p99_ns >= P99_BUDGET_NS {
@@ -406,4 +430,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("PASS: Full round-trip p99 is strictly below 1000.0 us (< 1 ms).");
     Ok(())
+}
+
+fn bench_coding_shell_ast(
+    signing_key: SigningKey,
+) -> Result<PercentileStats, Box<dyn std::error::Error>> {
+    const CODING_SRC: &str = include_str!("../../../policies/presets/coding_safe.limes");
+    let hir = compile_str_to_hir(CODING_SRC)?;
+    let efa = lower_hir_to_efa(&hir)?;
+    let wasm = compile_to_wasm(&efa)?;
+    let mut engine =
+        LimesEngine::from_wasm(efa, wasm, signing_key, PrincipalBudgetStore::memory())?;
+    let shell_id = QualifiedIdent::parse("shell::exec")?;
+    let mut samples = Vec::with_capacity(MEASURE_ITERS);
+
+    for i in 0..(WARMUP_ITERS.saturating_add(MEASURE_ITERS)) {
+        let session_id = format!("bench-sh-{}", i / 40);
+        let req_env = make_envelope(
+            session_id.clone(),
+            "principal-dev".to_owned(),
+            u64::try_from(i).unwrap_or(0).saturating_add(1),
+            10_000_u64.saturating_add(u64::try_from(i).unwrap_or(0)),
+            &shell_id,
+            EnvelopePhase::BeforeCall,
+            json!({"cmd": "cargo test --workspace | rg FAILED"}),
+        );
+        let res_env = make_envelope(
+            session_id,
+            "principal-dev".to_owned(),
+            u64::try_from(i).unwrap_or(0).saturating_add(1),
+            10_001_u64.saturating_add(u64::try_from(i).unwrap_or(0)),
+            &shell_id,
+            EnvelopePhase::AfterCall,
+            json!({"stdout": "all 95 tests passed (token=sk-proj-9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c)"}),
+        );
+        let t0 = Instant::now();
+        let before = engine.evaluate_call(black_box(req_env));
+        let after = engine.evaluate_response(black_box(res_env), before.receipt);
+        let elapsed = t0.elapsed().as_nanos();
+        if before.verdict != Verdict::Allow {
+            return Err("expected Allow on safe shell pipeline".into());
+        }
+        black_box(&after);
+        if i >= WARMUP_ITERS {
+            samples.push(elapsed);
+        }
+    }
+    compute_percentiles(&mut samples)
+}
+
+fn bench_jwt_eddsa(
+    signing_key: &SigningKey,
+) -> Result<PercentileStats, Box<dyn std::error::Error>> {
+    use limes_mcp::{JwtEdDsaAuthenticator, sign_jwt_eddsa};
+
+    let auth = JwtEdDsaAuthenticator::new(signing_key.verifying_key()).with_issuer("limes-idp");
+    let token = sign_jwt_eddsa(signing_key, "user:bench", 2_000_000_000, Some("limes-idp"));
+    let mut samples = Vec::with_capacity(MEASURE_ITERS);
+    for i in 0..(WARMUP_ITERS.saturating_add(MEASURE_ITERS)) {
+        let t0 = Instant::now();
+        let verified = auth.verify_token(black_box(&token), 1_700_000_000)?;
+        let elapsed = t0.elapsed().as_nanos();
+        black_box(&verified);
+        if i >= WARMUP_ITERS {
+            samples.push(elapsed);
+        }
+    }
+    compute_percentiles(&mut samples)
 }

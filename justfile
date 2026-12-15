@@ -54,3 +54,12 @@ sdk-node:
 papers:
     cd docs/paper/en && tectonic -o .. main.tex && mv ../main.pdf ../limes-paper-en.pdf
     cd docs/paper/es && tectonic -o .. main.tex && mv ../main.pdf ../limes-paper-es.pdf
+
+# Assemble and preview the GitHub Pages frontend locally at http://127.0.0.1:8089
+site-preview:
+    rm -rf _site && mkdir -p _site/assets _site/papers
+    cp -r site/* _site/
+    cp docs/assets/limes-logo.svg docs/assets/limes-icon.svg _site/assets/
+    cp docs/paper/limes-paper-en.pdf docs/paper/limes-paper-es.pdf _site/papers/
+    node --check _site/data.js && node --check _site/app.js
+    python3 -m http.server 8089 -d _site

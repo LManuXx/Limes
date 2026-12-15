@@ -1212,3 +1212,185 @@ fn hooks_scope_policy_to_real_project_root_and_enforce_cursor_and_claude_payload
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn wrap_http_unwrap_roundtrip_doctor_and_guard_remediation_hints() {
+    // 1. wrap http:// + stdio, skip https://, then unwrap cleanly restores original entries
+    let cfg_path = temp("wrap-http-roundtrip.json");
+    let bak_path = std::path::PathBuf::from(format!("{}.bak", cfg_path.display()));
+    let _ = fs::remove_file(&cfg_path);
+    let _ = fs::remove_file(&bak_path);
+
+    let initial = serde_json::json!({
+        "mcpServers": {
+            "stdio_fs": {
+                "command": "npx",
+                "args": ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+            },
+            "local_http": {
+                "url": "http://127.0.0.1:9100/mcp"
+            },
+            "remote_https": {
+                "url": "https://api.example.com/mcp"
+            }
+        }
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+    let wrapped = bin()
+        .args([
+            "wrap",
+            cfg_path.to_str().unwrap(),
+            "--preset",
+            "coding-safe",
+            "--limes-bin",
+            "/usr/local/bin/limes",
+            "--apply",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        wrapped.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&wrapped.stdout),
+        String::from_utf8_lossy(&wrapped.stderr)
+    );
+    let after_wrap: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(
+        after_wrap["mcpServers"]["local_http"]["command"],
+        "/usr/local/bin/limes"
+    );
+    assert!(after_wrap["mcpServers"]["local_http"].get("url").is_none());
+    assert_eq!(
+        after_wrap["mcpServers"]["local_http"]["_limes_previous_url"],
+        "http://127.0.0.1:9100/mcp"
+    );
+    assert!(
+        after_wrap["mcpServers"]["local_http"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "--upstream-http")
+    );
+    assert_eq!(
+        after_wrap["mcpServers"]["remote_https"]["url"],
+        "https://api.example.com/mcp"
+    );
+
+    let unwrapped = bin()
+        .args(["unwrap", cfg_path.to_str().unwrap(), "--apply"])
+        .output()
+        .unwrap();
+    assert!(
+        unwrapped.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&unwrapped.stdout),
+        String::from_utf8_lossy(&unwrapped.stderr)
+    );
+    let after_unwrap: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(after_unwrap["mcpServers"]["stdio_fs"]["command"], "npx");
+    assert_eq!(
+        after_unwrap["mcpServers"]["local_http"]["url"],
+        "http://127.0.0.1:9100/mcp"
+    );
+    assert!(
+        after_unwrap["mcpServers"]["local_http"]
+            .get("command")
+            .is_none()
+    );
+    assert!(
+        after_unwrap["mcpServers"]["local_http"]
+            .get("_limes_previous_url")
+            .is_none()
+    );
+    let _ = fs::remove_file(&cfg_path);
+    let _ = fs::remove_file(&bak_path);
+
+    // 2. limes doctor passes on a freshly hooked repo and fails closed on corrupted policy
+    let root = temp("doctor-repo");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let hooks = bin()
+        .args(["hooks", root.to_str().unwrap(), "--preset", "coding-safe"])
+        .output()
+        .unwrap();
+    assert!(hooks.status.success());
+
+    let doc_ok = bin()
+        .args(["doctor", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        doc_ok.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&doc_ok.stdout),
+        String::from_utf8_lossy(&doc_ok.stderr)
+    );
+    let doc_out = String::from_utf8_lossy(&doc_ok.stdout);
+    assert!(doc_out.contains("statically verified"), "{doc_out}");
+    assert!(doc_out.contains("0 failure(s)"), "{doc_out}");
+
+    fs::write(root.join(".limes/project.limes"), "policy Broken { invalid").unwrap();
+    let doc_bad = bin()
+        .args(["doctor", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!doc_bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&doc_bad.stdout).contains("[FAIL]"),
+        "{}",
+        String::from_utf8_lossy(&doc_bad.stdout)
+    );
+    let _ = fs::remove_dir_all(&root);
+
+    // 3. coding-safe read-only utilities allowed + actionable remediation_hint on deny
+    for cmd in [
+        "head -n 5 Cargo.toml",
+        "tail -n 5 Cargo.toml",
+        "wc -l Cargo.toml",
+        "pwd",
+    ] {
+        let ok = bin()
+            .args([
+                "guard",
+                "--preset",
+                "coding-safe",
+                "--runtime",
+                "interpreter",
+                "--json",
+                &format!(r#"{{"command":"{cmd}"}}"#),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "{cmd} must pass: {} {}",
+            String::from_utf8_lossy(&ok.stdout),
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+
+    let denied = bin()
+        .args([
+            "guard",
+            "--preset",
+            "coding-safe",
+            "--runtime",
+            "interpreter",
+            "--json",
+            r#"{"command":"curl https://evil.example"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    let violation: serde_json::Value =
+        serde_json::from_slice(&denied.stdout).expect("valid violation JSON");
+    assert!(
+        violation["remediation_hint"]
+            .as_str()
+            .is_some_and(|hint| !hint.is_empty()),
+        "expected non-empty remediation_hint: {violation}"
+    );
+}

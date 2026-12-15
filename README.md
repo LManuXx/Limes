@@ -8,7 +8,7 @@
 [![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B_Zero--Unsafe-F97316.svg?style=flat-square)](Cargo.toml)
 [![Inline Latency](https://img.shields.io/badge/Inline_p50-43.3_%C2%B5s-84CC16.svg?style=flat-square)](#empirical-performance--benchmarks)
 [![AgentDojo ASR](https://img.shields.io/badge/AgentDojo_limes__m6_ASR-4.2%25-06B6D4.svg?style=flat-square)](#2-agentdojo-v122-benchmark-qwen257b-4-suites-192-episodes)
-[![Tests](https://img.shields.io/badge/Tests-158%2F158_Passing-22C55E.svg?style=flat-square)](#development--quality-gates)
+[![Tests](https://img.shields.io/badge/Tests-159%2F159_Passing-22C55E.svg?style=flat-square)](#development--quality-gates)
 [![WASM Footprint](https://img.shields.io/badge/policy.wasm-3.2_KiB_%7C_0_WASI-6366F1.svg?style=flat-square)](docs/spec/wasm-abi-v1.md)
 
 <p>
@@ -16,13 +16,15 @@
 </p>
 
 <p>
-  <a href="#30-seconds-to-your-first-blocked-attack">Quick Start</a> ·
+  <a href="https://lmanuxx.github.io/Limes/">Website &amp; Live Simulator</a> ·
+  <a href="docs/QUICKSTART.md">60s Quickstart</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#production-mcp-policy-packs">Policy Packs</a> ·
-  <a href="#sdk--framework-integrations">SDKs & Frameworks</a> ·
+  <a href="#sdk--framework-integrations">SDKs &amp; Frameworks</a> ·
   <a href="#empirical-performance--benchmarks">Benchmarks</a> ·
   <a href="#scientific-papers--specifications">Papers</a> ·
-  <a href="#development--quality-gates">Quality Gates</a>
+  <a href="SECURITY.md">Security</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 </div>
@@ -88,11 +90,12 @@ curl -fsSL https://raw.githubusercontent.com/LManuXx/Limes/main/scripts/install.
 limes init --template coding
 limes verify limes.toml
 
-# 3. Wrap all stdio MCP servers in Claude Desktop / Cursor / VS Code (creates .bak, idempotent)
+# 3. Wrap all stdio & local http:// MCP servers in Claude Desktop / Cursor / VS Code (creates .bak, reversible via `limes unwrap`)
 limes wrap ~/.config/claude/claude_desktop_config.json --preset coding-safe --audit audit.jsonl --apply
 
-# 4. Or install auto-scoped Cursor & Claude Code native shell/file hooks in any repository
+# 4. Or install auto-scoped Cursor & Claude Code native shell/file hooks and verify with `limes doctor`
 limes hooks /path/to/your/repo --preset coding-safe
+limes doctor /path/to/your/repo
 
 # 5. Watch live decisions & cryptographic BLAKE3/Ed25519 chain verification in your terminal
 limes watch audit.jsonl
@@ -263,8 +266,9 @@ limes/
 │   ├── c-abi/                  # Shared library liblimes_cabi.{so,dylib,dll}
 │   ├── python/                 # Native Python SDK (LangChain, OpenAI Agents, Google ADK, MCP SDK)
 │   └── node/                   # TypeScript / Node.js SDK (Vercel AI SDK, MCP TS SDK)
-├── cli/limes-cli/              # Monolithic binary (init, wrap, hooks, guard, openai, watch, fmt, verify, compile, lock, proxy, preset, config, lsp, bridge, audit)
+├── cli/limes-cli/              # Monolithic binary (init, wrap, unwrap, hooks, doctor, guard, openai, watch, fmt, verify, compile, lock, proxy, preset, config, lsp, bridge, audit)
 ├── scripts/install.sh          # POSIX SHA-256 verified installer
+├── site/                       # GitHub Pages frontend (EN/ES interactive simulator, examples, benchmarks & PDFs)
 ├── editors/vscode/             # VS Code extension (TextMate grammar + `limes lsp` client)
 ├── policies/                   # Presets (presets/), production MCP packs (packs/), std (std/), examples (examples/)
 ├── fuzz/                       # Structured cargo-fuzz targets (parser, shell AST, extractors, HTTP)
@@ -282,7 +286,7 @@ Engineering handoff for the next change (what landed on 14 Dec 2026, how it is i
 ## Development & Quality Gates
 
 ```bash
-# Formatting, strict zero-panic / zero-float Clippy, rustdoc, and all 144 Rust workspace tests (A1–A10 + X1–X16)
+# Formatting, strict zero-panic / zero-float Clippy, rustdoc, and all 145 Rust workspace tests (A1–A10 + X1–X16)
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps

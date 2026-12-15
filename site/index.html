@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>LIMES — Deterministic Boundaries for Autonomous AI Agents</title>
+  <meta
+    name="description"
+    content="Sub-millisecond WebAssembly policy engine, Split-Plane Dual-Lattice IFC, Zero-Information Proxy Vaulting, POSIX Shell AST, and pure-Rust formal verification for MCP, Python, Node.js, and Envoy."
+  />
+  <meta property="og:title" content="LIMES — Deterministic Boundaries for Autonomous AI Agents" />
+  <meta
+    property="og:description"
+    content="43.3 µs inline WASM policy enforcement · 0 fail-opens in 50k soak · 158+ verified tests · Zero-unsafe Rust."
+  />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/svg+xml" href="assets/limes-icon.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img src="assets/limes-icon.svg" alt="LIMES icon" />
+        <span>LIMES</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#why" data-i18n="nav.why">Why LIMES</a>
+        <a href="#simulator" data-i18n="nav.simulator">Simulator</a>
+        <a href="#examples" data-i18n="nav.examples">Examples</a>
+        <a href="#benchmarks" data-i18n="nav.benchmarks">Benchmarks</a>
+        <a href="#packs" data-i18n="nav.packs">Packs &amp; Papers</a>
+      </nav>
+      <div class="header-actions">
+        <div class="lang-toggle" role="group" aria-label="Language selector">
+          <button type="button" id="lang-en" class="active">EN</button>
+          <button type="button" id="lang-es">ES</button>
+        </div>
+        <a
+          class="btn btn-secondary btn-sm"
+          href="https://github.com/LManuXx/Limes"
+          target="_blank"
+          rel="noopener"
+        >GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" style="border-top:0">
+      <div class="container">
+        <img class="hero-logo" src="assets/limes-logo.svg" alt="LIMES — Deterministic Boundaries for Autonomous Agents" />
+        <div><span class="eyebrow" data-i18n="hero.eyebrow">v0.1.0 · Open-Core Apache-2.0 · Zero-Unsafe Rust</span></div>
+        <h1 data-i18n="hero.title">Deterministic Boundaries for Autonomous AI Agents</h1>
+        <p class="hero-sub" data-i18n="hero.subtitle">
+          Separate the probabilistic LLM Data Plane from a verifiable, sub-millisecond WebAssembly Control Plane.
+        </p>
+        <div class="hero-cta">
+          <a class="btn btn-primary" href="#simulator" data-i18n="hero.ctaPrimary">Try Interactive Simulator</a>
+          <a class="btn btn-secondary" href="https://github.com/LManuXx/Limes/blob/main/docs/QUICKSTART.md" target="_blank" rel="noopener" data-i18n="hero.ctaSecondary">Read Quickstart</a>
+          <a class="btn btn-secondary" href="papers/limes-paper-en.pdf" target="_blank" rel="noopener" id="hero-paper-link" data-i18n="hero.ctaPaper">Read Paper (PDF)</a>
+        </div>
+
+        <div class="install-box">
+          <div class="install-label" data-i18n="hero.installLabel">Install in 10 seconds (SHA-256 verified) or build from source:</div>
+          <div class="install-cmd-row">
+            <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/LManuXx/Limes/main/scripts/install.sh | sh</code>
+            <button type="button" class="btn btn-secondary btn-sm" id="copy-install" data-i18n="ex.copy">Copy</button>
+          </div>
+        </div>
+
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-val">43.3 µs</div>
+            <div class="stat-label" data-i18n="hero.stat1Label">Inline before_call (p50)</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-val">354.6 µs</div>
+            <div class="stat-label" data-i18n="hero.stat2Label">Full round-trip (p99)</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-val">3.2 KiB</div>
+            <div class="stat-label" data-i18n="hero.stat3Label">policy.wasm (0 WASI)</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-val">159 / 159</div>
+            <div class="stat-label" data-i18n="hero.stat4Label">Tests · 0 Fail-Opens (50k soak)</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="why">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow" data-i18n="why.eyebrow">The Architectural Gap</span>
+          <h2 data-i18n="why.title">Why Stateless Firewalls &amp; LLM Judges Fail</h2>
+          <p data-i18n="why.subtitle"></p>
+        </div>
+        <div class="pillars-grid">
+          <article class="card"><h3 data-i18n="pillar1.title"></h3><p data-i18n="pillar1.desc"></p></article>
+          <article class="card"><h3 data-i18n="pillar2.title"></h3><p data-i18n="pillar2.desc"></p></article>
+          <article class="card"><h3 data-i18n="pillar3.title"></h3><p data-i18n="pillar3.desc"></p></article>
+          <article class="card"><h3 data-i18n="pillar4.title"></h3><p data-i18n="pillar4.desc"></p></article>
+          <article class="card"><h3 data-i18n="pillar5.title"></h3><p data-i18n="pillar5.desc"></p></article>
+          <article class="card"><h3 data-i18n="pillar6.title"></h3><p data-i18n="pillar6.desc"></p></article>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow" data-i18n="arch.eyebrow">Architecture</span>
+          <h2 data-i18n="arch.title">Hard Boundary Between Reasoning and Side Effects</h2>
+        </div>
+        <div class="arch-frame">
+          <svg viewBox="0 0 980 230" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="LIMES Split-Plane Architecture">
+            <defs>
+              <linearGradient id="gLine" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#BEF264" />
+                <stop offset="50%" stop-color="#4ADE80" />
+                <stop offset="100%" stop-color="#06B6D4" />
+              </linearGradient>
+              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ADE80" />
+              </marker>
+            </defs>
+            <!-- Data plane -->
+            <rect x="12" y="34" width="190" height="156" rx="14" fill="#0F172A" stroke="#334155" stroke-width="1.5" />
+            <text x="107" y="64" text-anchor="middle" fill="#94A3B8" font-size="11" font-weight="700">PROBABILISTIC DATA PLANE</text>
+            <text x="107" y="102" text-anchor="middle" fill="#F8FAFC" font-size="15" font-weight="700">Autonomous LLM</text>
+            <text x="107" y="126" text-anchor="middle" fill="#94A3B8" font-size="11.5">Claude · Cursor · LangGraph</text>
+            <text x="107" y="145" text-anchor="middle" fill="#94A3B8" font-size="11.5">ADK · Vercel AI · Local Ollama</text>
+            <text x="107" y="172" text-anchor="middle" fill="#BEF264" font-size="11" font-family="monospace">Sees only $LIMES:...$</text>
+
+            <!-- Control plane container -->
+            <rect x="242" y="16" width="500" height="196" rx="16" fill="#0D1526" stroke="url(#gLine)" stroke-width="2" />
+            <text x="492" y="40" text-anchor="middle" fill="#BEF264" font-size="11.5" font-weight="800" letter-spacing="1">LIMES DETERMINISTIC CONTROL PLANE (&lt; 200 µs p50 · ZERO-UNSAFE RUST)</text>
+
+            <rect x="260" y="56" width="146" height="64" rx="10" fill="#070C17" stroke="#334155" />
+            <text x="333" y="81" text-anchor="middle" fill="#F8FAFC" font-size="12.5" font-weight="700">Extractors + AST</text>
+            <text x="333" y="101" text-anchor="middle" fill="#94A3B8" font-size="10.5">RFC-5322 · URL · Path · Shell</text>
+
+            <rect x="422" y="56" width="150" height="64" rx="10" fill="#070C17" stroke="#4ADE80" />
+            <text x="497" y="81" text-anchor="middle" fill="#F8FAFC" font-size="12.5" font-weight="700">policy.wasm (EFA)</text>
+            <text x="497" y="101" text-anchor="middle" fill="#94A3B8" font-size="10.5">C × I × Comp · 2-Phase Budget</text>
+
+            <rect x="588" y="56" width="138" height="64" rx="10" fill="#070C17" stroke="#06B6D4" />
+            <text x="657" y="81" text-anchor="middle" fill="#F8FAFC" font-size="12.5" font-weight="700">Proxy Vault v2</text>
+            <text x="657" y="101" text-anchor="middle" fill="#94A3B8" font-size="10.5">CSPRNG · AC Anti-Encoding</text>
+
+            <rect x="260" y="136" width="466" height="60" rx="10" fill="#070C17" stroke="#334155" />
+            <text x="493" y="160" text-anchor="middle" fill="#F8FAFC" font-size="12.5" font-weight="700">Cryptographic Audit &amp; State Plane</text>
+            <text x="493" y="180" text-anchor="middle" fill="#94A3B8" font-size="11">BLAKE3 Hash Chain + Ed25519 · WAL / Redis WATCH · Prometheus /metrics · Web HITL UI</text>
+
+            <!-- Targets -->
+            <rect x="782" y="34" width="186" height="156" rx="14" fill="#0F172A" stroke="#334155" stroke-width="1.5" />
+            <text x="875" y="64" text-anchor="middle" fill="#94A3B8" font-size="11" font-weight="700">PROTECTED BOUNDARIES</text>
+            <text x="875" y="100" text-anchor="middle" fill="#F8FAFC" font-size="14" font-weight="700">MCP · SDKs · Envoy</text>
+            <text x="875" y="125" text-anchor="middle" fill="#94A3B8" font-size="11.5">GitHub · Postgres · Slack</text>
+            <text x="875" y="144" text-anchor="middle" fill="#94A3B8" font-size="11.5">Stripe · FS · Local Shell</text>
+            <text x="875" y="172" text-anchor="middle" fill="#67E8F9" font-size="11" font-family="monospace">Hydrated only if cleared</text>
+
+            <!-- Arrows -->
+            <line x1="202" y1="88" x2="256" y2="88" stroke="#4ADE80" stroke-width="2" marker-end="url(#arrow)" />
+            <line x1="406" y1="88" x2="418" y2="88" stroke="#4ADE80" stroke-width="2" marker-end="url(#arrow)" />
+            <line x1="572" y1="88" x2="584" y2="88" stroke="#4ADE80" stroke-width="2" marker-end="url(#arrow)" />
+            <line x1="726" y1="88" x2="778" y2="88" stroke="#06B6D4" stroke-width="2" marker-end="url(#arrow)" />
+            <line x1="782" y1="166" x2="730" y2="166" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow)" />
+            <line x1="256" y1="166" x2="206" y2="166" stroke="#94A3B8" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow)" />
+          </svg>
+        </div>
+        <p class="arch-caption" data-i18n="arch.caption"></p>
+      </div>
+    </section>
+
+    <section id="simulator">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow" data-i18n="sim.eyebrow">Live Control-Plane Walkthrough</span>
+          <h2 data-i18n="sim.title">See LIMES Evaluate Real Attacks in Microseconds</h2>
+          <p data-i18n="sim.subtitle"></p>
+        </div>
+
+        <div class="sim-picker" id="sim-picker" role="tablist" aria-label="Simulator scenarios"></div>
+
+        <div class="sim-grid">
+          <div class="sim-panel">
+            <h4 data-i18n="sim.callHeader">1. Incoming Tool Call (from LLM)</h4>
+            <pre class="code-block" id="sim-call"></pre>
+          </div>
+          <div class="sim-panel">
+            <h4 data-i18n="sim.stateHeader">2. Deterministic Session State (WASM EFA + Vault)</h4>
+            <div class="sim-kv">
+              <div class="kv-box"><div class="kv-k" data-i18n="sim.conf">Confidentiality</div><div class="kv-v" id="sim-conf"></div></div>
+              <div class="kv-box"><div class="kv-k" data-i18n="sim.integ">Integrity</div><div class="kv-v" id="sim-integ"></div></div>
+              <div class="kv-box"><div class="kv-k" data-i18n="sim.comp">Compartments</div><div class="kv-v" id="sim-comp"></div></div>
+            </div>
+            <div class="sim-kv">
+              <div class="kv-box"><div class="kv-k" data-i18n="sim.latency">Measured Latency</div><div class="kv-v" id="sim-latency"></div></div>
+              <div class="kv-box" style="grid-column:span 2"><div class="kv-k" data-i18n="sim.hash">BLAKE3 Audit Link</div><div class="kv-v" id="sim-hash"></div></div>
+            </div>
+            <div class="kv-box">
+              <div class="kv-k" data-i18n="sim.vault">Active Vault Handles</div>
+              <div class="kv-v" id="sim-vault" style="font-size:0.78rem;margin-top:4px"></div>
+            </div>
+          </div>
+          <div class="sim-panel full">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px">
+              <h4 style="margin:0" data-i18n="sim.outputHeader">3. Control-Plane Decision &amp; Audit Record</h4>
+              <span id="sim-verdict-pill" class="pill pill-ALLOW">ALLOW</span>
+            </div>
+            <pre class="code-block" id="sim-output"></pre>
+            <p class="sim-explain" id="sim-explain"></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="examples">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow" data-i18n="ex.eyebrow">Usage Examples</span>
+          <h2 data-i18n="ex.title">Drop Into Your Stack in Under 60 Seconds</h2>
+          <p data-i18n="ex.subtitle"></p>
+        </div>
+        <div class="tabs-bar" id="example-tabs" role="tablist"></div>
+        <div class="code-shell">
+          <button type="button" class="copy-btn" id="copy-example" data-i18n="ex.copy">Copy</button>
+          <pre class="code-block" id="example-code"></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow" data-i18n="bench.eyebrow">Reproducible Empirical Evaluation</span>
+          <h2 data-i18n="bench.title">Measured Benchmarks — Honest Numbers, Zero Cherry-Picking</h2>
+          <p data-i18n="bench.subtitle"></p>
+        </div>
+
+        <div class="bench-grid">
+          <div class="bench-card">
+            <h3 data-i18n="bench.microTitle">1. Release Latency &amp; Extreme Soak</h3>
+            <div id="micro-bars"></div>
+            <p class="bench-note" data-i18n="bench.microFoot"></p>
+          </div>
+
+          <div class="bench-card">
+            <h3 data-i18n="bench.sfTitle">3. SiliconForge 6×4 Adversarial Matrix</h3>
+            <div id="sf-bars"></div>
+            <h3 style="margin-top:24px" data-i18n="bench.adTitle">2. AgentDojo v1.2.2 (qwen2.5:7b)</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Defense</th>
+                    <th>Benign</th>
+                    <th>Under Atk</th>
+                    <th>ASR</th>
+                    <th>Blocked</th>
+                    <th>p50</th>
+                  </tr>
+                </thead>
+                <tbody id="ad-tbody"></tbody>
+              </table>
+            </div>
+            <p class="bench-note" data-i18n="bench.adNote"></p>
+          </div>
+
+          <div class="bench-card full">
+            <h3 data-i18n="bench.cmpTitle">4. Architectural Comparison vs State of the Art</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Capability</th>
+                    <th>OPA / Cedar</th>
+                    <th>LLM Guardrails</th>
+                    <th>Invariant</th>
+                    <th>CaMeL / FIDES</th>
+                    <th>LIMES</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td>Deterministic (0% prompt-injection evasion)</td><td>✓</td><td>×</td><td>✓</td><td>✓</td><td><strong>✓</strong></td></tr>
+                  <tr><td>Stateful EFA + Two-Phase Sliding Budgets</td><td>×</td><td>×</td><td>Partial</td><td>×</td><td><strong>✓ (WASM EFA)</strong></td></tr>
+                  <tr><td>Dual-Lattice IFC + Compartments (C × I × 2^K)</td><td>×</td><td>×</td><td>Partial</td><td>✓</td><td><strong>✓</strong></td></tr>
+                  <tr><td>Zero-Info Proxy Vault + Anti-Encoding AC</td><td>×</td><td>×</td><td>×</td><td>×</td><td><strong>✓</strong></td></tr>
+                  <tr><td>Non-Invasive Drop-In (MCP / Hooks / SDK / Envoy)</td><td>✓</td><td>✓</td><td>✓</td><td>× (Rewrite)</td><td><strong>✓</strong></td></tr>
+                  <tr><td>Pure-Rust Compile-Time Counterexamples</td><td>Cedar (SMT)</td><td>×</td><td>×</td><td>×</td><td><strong>✓ (Zero C++/Z3)</strong></td></tr>
+                  <tr><td>Inline Latency Overhead</td><td>&lt; 1 ms</td><td>&gt; 300 ms</td><td>2–15 ms</td><td>&gt; 300 ms</td><td><strong>43 µs p50 / &lt; 0.4 ms p99</strong></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="packs">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow" data-i18n="packs.eyebrow">Production Packs &amp; Scientific Papers</span>
+          <h2 data-i18n="packs.title">Verified Policy Packs &amp; Peer-Style Preprints</h2>
+          <p data-i18n="packs.subtitle"></p>
+        </div>
+
+        <div class="packs-grid" id="packs-grid"></div>
+
+        <div class="papers-grid">
+          <article class="paper-card">
+            <div>
+              <h3 data-i18n="packs.paperEnTitle">LIMES Whitepaper (English · 15 pages)</h3>
+              <p data-i18n="packs.paperEnDesc"></p>
+            </div>
+            <div style="display:flex;gap:10px;flex-wrap:wrap">
+              <a class="btn btn-primary btn-sm" href="papers/limes-paper-en.pdf" target="_blank" rel="noopener" data-i18n="packs.downloadPdf">Download PDF</a>
+              <a class="btn btn-secondary btn-sm" href="https://github.com/LManuXx/Limes/tree/main/docs/paper/en" target="_blank" rel="noopener" data-i18n="packs.viewSource">View on GitHub</a>
+            </div>
+          </article>
+          <article class="paper-card">
+            <div>
+              <h3 data-i18n="packs.paperEsTitle">Artículo Científico LIMES (Español · 15 páginas)</h3>
+              <p data-i18n="packs.paperEsDesc"></p>
+            </div>
+            <div style="display:flex;gap:10px;flex-wrap:wrap">
+              <a class="btn btn-primary btn-sm" href="papers/limes-paper-es.pdf" target="_blank" rel="noopener" data-i18n="packs.downloadPdf">Download PDF</a>
+              <a class="btn btn-secondary btn-sm" href="https://github.com/LManuXx/Limes/tree/main/docs/paper/es" target="_blank" rel="noopener" data-i18n="packs.viewSource">View on GitHub</a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <span data-i18n="footer.tagline">Deterministic Boundaries for Autonomous AI Agents · Apache-2.0 Core</span>
+      <span data-i18n="footer.author">Created by Manuel Neto Romero · Built in zero-unsafe Rust.</span>
+    </div>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

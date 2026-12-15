@@ -29,7 +29,8 @@
 .vscode/
 .idea/
 
-# Ephemeral runtime files
+# Ephemeral runtime & local site preview files
 *.wal
 *.shm
 .limes-runtime/
+/_site/

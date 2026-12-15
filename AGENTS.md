@@ -16,7 +16,7 @@ Este documento constituye la **fuente de verdad operativa** para cualquier agent
   export PATH="/home/manu/.var/app/com.vscodium.codium/data/cargo/bin:$PATH"
   ```
 * **Compilador LaTeX (`Tectonic 0.17.0`):** `/home/manu/.local/bin/tectonic` (receta `just papers`).
-* **Estado actual del build:** hitos **M0–M14 + estabilización S1–S4 cerrados**. Pasada completa verificada el 14 dic 2026: **`144/144`** tests Rust (`cargo test --workspace`) + **`1/1`** test nativo de `limes-envoy-wasm` + **`8/8`** Python SDK + **`5/5`** Node.js SDK (**`158/158`** totales) + Envoy `wasm32-unknown-unknown` (`0` imports WASI) + `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, verificación de packs/presets y `demos/coding-shield/run.sh`.
+* **Estado actual del build:** hitos **M0–M14 + estabilización S1–S4 + lanzamiento L1–L3 cerrados**. Pasada completa verificada: **`145/145`** tests Rust (`cargo test --workspace`) + **`1/1`** test nativo de `limes-envoy-wasm` + **`8/8`** Python SDK + **`5/5`** Node.js SDK (**`159/159`** totales) + Envoy `wasm32-unknown-unknown` (`0` imports WASI) + `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, verificación de packs/presets, `scripts/install.sh`, `npm run verify:pack`, validación del sitio GitHub Pages (`site/`) y `demos/coding-shield/run.sh`.
 * **Rendimiento empírico medido (`cargo run --release -p limes-adversarial --example latency_bench`, $N=10\,000$, y `bash tests/adversarial/extreme.sh`):**
   * `policy.wasm = 3.216 B` (`0` imports WASI), `SessionState = 344 B` (`< 4.096 B` máx), `limes_envoy_wasm.wasm = 1.5 MiB` (`0` imports WASI).
   * Compilación offline (parse + HIR + EFA + `verify` + WASM): `p50 = 98,6 µs`, `p99 = 157,8 µs`.
@@ -346,7 +346,7 @@ Léelo antes de “mejorar” políticas o de revertir un `Deny`. El detalle de 
 * **F10.** Sampling y elicitation inversos del servidor no se reenvían. El catálogo sucio sí bloquea hasta `tools/list`.
 * **F12.** `--shadow` reenvía lo que la política negaría. El sandbox de rutas es POSIX. El gateway serializa las peticiones en un mutex.
 * **F13.** Envoy niega lote, método desconocido y nombre ilegible, y pausa la respuesta para redactar ecos. No es la bóveda completa del proxy MCP.
-* **F16.** `wrap` sigue saltando una entrada que solo tiene `url` o SSE.
+* **F16.** `wrap` ahora envuelve entradas `stdio` y `http://` (reversibles con `limes unwrap`); las entradas remotas `https://` se saltan explícitamente hasta añadir TLS nativo en `v0.2`.
 * **F22.** `[::1]` está en `readonly_research`. Siguen fuera `127.0.0.2`, un nombre DNS y un redirect.
 * **Borde.** Sin binario `aarch64-unknown-linux-musl` y sin medida en placa. No inventar p50/p99. Un `no_std` de microcontrolador no está en el árbol.
 

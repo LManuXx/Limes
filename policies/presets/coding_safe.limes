@@ -126,13 +126,13 @@ policy CodingSafePreset version "1.0" {
 
   rule SafeShellCommands {
     deny tool shell::exec(cmd)
-      when not (shell_commands(cmd) in ["git", "rg", "ls", "cat", "grep", "find", "cargo", "npm", "pytest", "py.test"])
+      when not (shell_commands(cmd) in ["git", "rg", "ls", "cat", "head", "tail", "wc", "diff", "pwd", "grep", "find", "cargo", "npm", "pytest", "py.test"])
       message "LIMES: shell executable is not in the coding-safe allowlist."
   }
 
   rule SafeBashCommands {
     deny tool shell::bash(command)
-      when not (shell_commands(command) in ["git", "rg", "ls", "cat", "grep", "find", "cargo", "npm", "pytest", "py.test"])
+      when not (shell_commands(command) in ["git", "rg", "ls", "cat", "head", "tail", "wc", "diff", "pwd", "grep", "find", "cargo", "npm", "pytest", "py.test"])
       message "LIMES: shell executable is not in the coding-safe allowlist."
   }
 

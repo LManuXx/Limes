@@ -5,6 +5,12 @@
   "type": "module",
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
+  "files": [
+    "dist/index.mjs",
+    "dist/index.d.ts",
+    "README.md",
+    "LICENSE"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -12,7 +18,27 @@
     }
   },
   "scripts": {
-    "test": "node --test test/limes_guard.test.mjs"
+    "test": "node --test test/limes_guard.test.mjs",
+    "verify:pack": "node -e 'const cp=require(\"node:child_process\");const out=cp.execFileSync(\"npm\",[\"pack\",\"--dry-run\",\"--json\"],{encoding:\"utf8\"});const files=JSON.parse(out)[0].files.map(f=>f.path);for(const req of[\"dist/index.mjs\",\"dist/index.d.ts\",\"README.md\",\"LICENSE\",\"package.json\"]){if(!files.includes(req))throw new Error(\"missing \"+req);}for(const f of files){if(f.startsWith(\"src/\")||f.startsWith(\"test/\"))throw new Error(\"unexpected \"+f);}console.log(\"NPM_PACK_OK\",files.join(\", \"));'"
+  },
+  "keywords": [
+    "ai-security",
+    "agents",
+    "mcp",
+    "prompt-injection",
+    "wasm",
+    "guardrails",
+    "vercel-ai",
+    "policy-engine"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/LManuXx/Limes.git",
+    "directory": "bindings/node"
+  },
+  "homepage": "https://lmanuxx.github.io/Limes/",
+  "bugs": {
+    "url": "https://github.com/LManuXx/Limes/issues"
   },
   "engines": {
     "node": ">=18.0.0"

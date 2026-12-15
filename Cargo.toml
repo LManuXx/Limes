@@ -29,7 +29,7 @@ edition = "2024"
 rust-version = "1.88"
 authors = ["Manuel Neto Romero"]
 license = "Apache-2.0"
-repository = "https://github.com/limes-project/limes"
+repository = "https://github.com/LManuXx/Limes"
 
 [workspace.dependencies]
 # Internal workspace crates

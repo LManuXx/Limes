@@ -1,0 +1,67 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "docs/assets/**"
+      - "docs/paper/*.pdf"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Assemble & validate static site
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Assemble _site directory
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          mkdir -p _site/assets _site/papers
+          cp -r site/* _site/
+          cp docs/assets/limes-logo.svg docs/assets/limes-icon.svg _site/assets/
+          cp docs/paper/limes-paper-en.pdf docs/paper/limes-paper-es.pdf _site/papers/
+          touch _site/.nojekyll
+
+      - name: Validate JS syntax and required static assets
+        run: |
+          set -euo pipefail
+          node --check _site/data.js
+          node --check _site/app.js
+          for f in _site/index.html _site/styles.css _site/assets/limes-logo.svg _site/assets/limes-icon.svg _site/papers/limes-paper-en.pdf _site/papers/limes-paper-es.pdf; do
+            test -s "$f" || { echo "Missing or empty asset: $f" >&2; exit 1; }
+          done
+          echo "PAGES_SITE_OK"
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-22.04
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

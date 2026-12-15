@@ -43,7 +43,9 @@ fn main() -> ExitCode {
         }
         Some("init") => onboarding::cmd_init(args.get(1..).unwrap_or(&[])),
         Some("wrap") => onboarding::cmd_wrap(args.get(1..).unwrap_or(&[])),
+        Some("unwrap") => onboarding::cmd_unwrap(args.get(1..).unwrap_or(&[])),
         Some("hooks") => onboarding::cmd_hooks(args.get(1..).unwrap_or(&[])),
+        Some("doctor") => onboarding::cmd_doctor(args.get(1..).unwrap_or(&[])),
         Some("guard") => cmd_guard(args.get(1..).unwrap_or(&[])),
         Some("openai") => cmd_openai(args.get(1..).unwrap_or(&[])),
         Some("watch") => watch_cmd::cmd_watch(args.get(1..).unwrap_or(&[])),
@@ -63,7 +65,9 @@ fn main() -> ExitCode {
                  usage:\n  \
                  limes init [--template coding|research|pii|payments] [-o limes.toml] [--force]\n  \
                  limes wrap <mcp.json> [--preset coding-safe | --policy <path>] [--apply]\n  \
+                 limes unwrap <mcp.json> [--apply]\n  \
                  limes hooks <project-dir> [--preset coding-safe]\n  \
+                 limes doctor [project-dir]\n  \
                  limes guard (--policy <path> | --preset <name>) [--tool ns::name] [--root <dir>] [--json <object> | --stdin] [--runtime interpreter]\n  \
                  limes openai (--policy <path> | --preset <name>) [--listen 127.0.0.1:8088] [--token <secret>] [--upstream http://127.0.0.1:11434/v1/chat/completions]\n  \
                  limes watch <audit.jsonl> [--pubkey <hex>] [--once] [--no-color]\n  \
@@ -204,7 +208,10 @@ fn cmd_guard(args: &[String]) -> ExitCode {
         payload,
         is_error: false,
     });
-    if let Some(violation) = outcome.violation {
+    if let Some(mut violation) = outcome.violation {
+        if violation.remediation_hint.is_none() {
+            violation.remediation_hint = guard_remediation_hint(&violation.rule_id);
+        }
         let _ = serde_json::to_writer(io::stdout(), &violation);
         println!();
     } else {
@@ -1237,6 +1244,34 @@ fn normalize_guard_relative_path(tool: &str, payload: &mut serde_json::Value, ro
         format!("{trimmed_root}/{raw_path}")
     };
     let _ = obj.insert("path".to_owned(), serde_json::Value::String(resolved));
+}
+
+fn guard_remediation_hint(rule_id: &str) -> Option<String> {
+    if rule_id.contains("SafeShellCommands") || rule_id.contains("SafeBashCommands") {
+        return Some(
+            "Use an allowlisted read-only/test command (git, rg, ls, cat, head, tail, wc, diff, pwd, grep, find, cargo test, npm test, pytest)."
+                .to_owned(),
+        );
+    }
+    if rule_id.contains("NoShellSubshell") || rule_id.contains("NoBashSubshell") {
+        return Some(
+            "Remove subshells, network utilities, and non-test runner flags; run a direct test or read-only command instead."
+                .to_owned(),
+        );
+    }
+    if rule_id.contains("WorkspaceSandbox") || rule_id.contains("InsideWorkspace") {
+        return Some(
+            "Keep all file and shell path arguments strictly inside the configured project root."
+                .to_owned(),
+        );
+    }
+    if rule_id.contains("SensitiveDotfiles") {
+        return Some(
+            "Secret and key files (.env*, SSH keys, .git/config, *.pem, *.key) cannot be read or modified by the agent."
+                .to_owned(),
+        );
+    }
+    None
 }
 
 fn listen_addr_is_loopback(addr: &str) -> bool {

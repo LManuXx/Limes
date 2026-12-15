@@ -5,6 +5,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/LManuXx/Limes/main/scripts/install.sh | sh
 #   LIMES_VERSION=v0.1.0 sh scripts/install.sh
+#   sh scripts/install.sh --dry-run
 #   sh scripts/install.sh --local-dir ./target/release --prefix /tmp/limes-test
 
 set -eu
@@ -13,6 +14,7 @@ REPO="${LIMES_REPO:-LManuXx/Limes}"
 VERSION="${LIMES_VERSION:-latest}"
 PREFIX="${LIMES_HOME:-$HOME/.limes}"
 LOCAL_DIR=""
+DRY_RUN=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -28,10 +30,14 @@ while [ $# -gt 0 ]; do
       LOCAL_DIR="$2"
       shift 2
       ;;
+    --dry-run)
+      DRY_RUN=1
+      shift 1
+      ;;
     -h|--help)
       cat <<'EOF'
 LIMES installer
-Usage: install.sh [--version vX.Y.Z|latest] [--prefix ~/.limes] [--local-dir <dir>]
+Usage: install.sh [--version vX.Y.Z|latest] [--prefix ~/.limes] [--local-dir <dir>] [--dry-run]
 EOF
       exit 0
       ;;
@@ -67,6 +73,31 @@ detect_target() {
   esac
 }
 
+fetch_to_stdout() {
+  url="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO- "$url"
+  else
+    printf "limes install: curl or wget is required\n" >&2
+    exit 1
+  fi
+}
+
+fetch_to_file() {
+  url="$1"
+  out="$2"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$url" -o "$out"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO "$out" "$url"
+  else
+    printf "limes install: curl or wget is required\n" >&2
+    exit 1
+  fi
+}
+
 verify_sha256() {
   file="$1"
   expected="$2"
@@ -86,13 +117,17 @@ verify_sha256() {
 
 BIN_DIR="$PREFIX/bin"
 LIB_DIR="$PREFIX/lib"
-mkdir -p "$BIN_DIR" "$LIB_DIR"
 
 if [ -n "$LOCAL_DIR" ]; then
   if [ ! -f "$LOCAL_DIR/limes" ]; then
     printf "limes install: '%s/limes' not found\n" "$LOCAL_DIR" >&2
     exit 1
   fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf "dry-run: would install '%s/limes' -> '%s/limes'\n" "$LOCAL_DIR" "$BIN_DIR"
+    exit 0
+  fi
+  mkdir -p "$BIN_DIR" "$LIB_DIR"
   cp "$LOCAL_DIR/limes" "$BIN_DIR/limes"
   chmod 0755 "$BIN_DIR/limes"
   for lib in liblimes_cabi.so liblimes_cabi.dylib; do
@@ -106,15 +141,16 @@ if [ -n "$LOCAL_DIR" ]; then
 fi
 
 TARGET="$(detect_target)"
-if ! command -v curl >/dev/null 2>&1; then
-  printf "limes install: curl is required\n" >&2
-  exit 1
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  printf "dry-run: repo=%s version=%s target=%s prefix=%s\n" "$REPO" "$VERSION" "$TARGET" "$PREFIX"
+  exit 0
 fi
 
 if [ "$VERSION" = "latest" ]; then
-  VERSION="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  VERSION="$(fetch_to_stdout "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   if [ -z "$VERSION" ]; then
-    printf "limes install: failed to resolve latest release tag from GitHub\n" >&2
+    printf "limes install: failed to resolve latest release tag from GitHub (pass --version v0.1.0)\n" >&2
     exit 1
   fi
 fi
@@ -125,8 +161,8 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
 
 printf "Downloading %s (%s)...\n" "$ARCHIVE" "$VERSION"
-curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "$TMP_DIR/$ARCHIVE"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$TMP_DIR/SHA256SUMS.txt"
+fetch_to_file "${BASE_URL}/${ARCHIVE}" "$TMP_DIR/$ARCHIVE"
+fetch_to_file "${BASE_URL}/SHA256SUMS.txt" "$TMP_DIR/SHA256SUMS.txt"
 
 EXPECTED_SHA="$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) { print $1; exit }' "$TMP_DIR/SHA256SUMS.txt")"
 if [ -z "$EXPECTED_SHA" ]; then
@@ -137,6 +173,7 @@ fi
 verify_sha256 "$TMP_DIR/$ARCHIVE" "$EXPECTED_SHA"
 printf "SHA-256 verified (%s)\n" "$EXPECTED_SHA"
 
+mkdir -p "$BIN_DIR" "$LIB_DIR"
 tar -xzf "$TMP_DIR/$ARCHIVE" -C "$TMP_DIR"
 cp "$TMP_DIR/limes" "$BIN_DIR/limes"
 chmod 0755 "$BIN_DIR/limes"
@@ -146,11 +183,14 @@ for lib in liblimes_cabi.so liblimes_cabi.dylib; do
   fi
 done
 
+"$BIN_DIR/limes" --version
+
 printf "\nLIMES %s installed successfully!\n" "$VERSION"
 printf "  CLI:     %s/limes\n" "$BIN_DIR"
 printf "  C-ABI:   %s\n" "$LIB_DIR"
 printf "\nAdd to your shell profile if not already on PATH:\n"
 printf "  export PATH=\"%s:\$PATH\"\n" "$BIN_DIR"
 printf "\nNext steps:\n"
-printf "  limes init --template coding\n"
+printf "  limes hooks . --preset coding-safe\n"
+printf "  limes doctor .\n"
 printf "  limes wrap ~/.config/claude/claude_desktop_config.json --preset coding-safe --apply\n"

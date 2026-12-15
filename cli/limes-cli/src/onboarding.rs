@@ -1,10 +1,17 @@
-//! Zero-friction onboarding subcommands: `limes init` and `limes wrap` (M12.1).
+//! Zero-friction onboarding & diagnostics subcommands: `limes init`, `limes wrap`,
+//! `limes unwrap`, `limes hooks`, and `limes doctor`.
 //!
 //! - `limes init [--template coding|research|pii|payments] [-o limes.toml]`
 //!   generates a statically verified starter `limes.toml`.
 //! - `limes wrap <mcp.json> [--preset coding-safe] [--policy <path>] [--apply]`
 //!   idempotently wraps Claude Desktop / Claude Code / Cursor `mcpServers` entries
-//!   behind `limes proxy`, creating a `.bak` backup before overwriting.
+//!   (`stdio` commands and local `http://` URLs) behind `limes proxy`, creating a
+//!   `.bak` backup before overwriting.
+//! - `limes unwrap <mcp.json> [--apply]`
+//!   cleanly reverses `limes wrap` for both stdio and HTTP-bridged entries.
+//! - `limes doctor [project-dir]`
+//!   verifies local installation, C-ABI availability, project policy verification,
+//!   hook script permissions, and Cursor/Claude Code hook wiring.
 
 use std::fs;
 use std::path::Path;
@@ -233,6 +240,37 @@ pub(crate) fn cmd_wrap(args: &[String]) -> ExitCode {
             .and_then(Value::as_str)
             .map(str::to_owned)
         else {
+            if let Some(url) = obj.get("url").and_then(Value::as_str).map(str::to_owned) {
+                let lower = url.trim().to_ascii_lowercase();
+                if lower.starts_with("http://") {
+                    let mut new_args: Vec<Value> = vec![json!("proxy")];
+                    if let Some(ref p) = chosen_preset {
+                        new_args.push(json!("--preset"));
+                        new_args.push(json!(p));
+                    } else if let Some(ref p) = policy {
+                        new_args.push(json!("--policy"));
+                        new_args.push(json!(p));
+                    }
+                    if let Some(ref audit) = audit_path {
+                        new_args.push(json!("--audit"));
+                        new_args.push(json!(audit));
+                    }
+                    new_args.push(json!("--upstream-http"));
+                    new_args.push(json!(url));
+                    let _ = obj.remove("url");
+                    let _ = obj.insert("_limes_previous_url".to_owned(), json!(url));
+                    let _ = obj.insert("command".to_owned(), json!(limes_bin));
+                    let _ = obj.insert("args".to_owned(), Value::Array(new_args));
+                    wrapped_count = wrapped_count.saturating_add(1);
+                    println!(
+                        "wrap http server '{server_name}' -> {limes_bin} proxy --upstream-http"
+                    );
+                    continue;
+                }
+                println!(
+                    "skip server '{server_name}' (remote '{url}' requires HTTPS upstream; planned for v0.2)"
+                );
+            }
             skipped_count = skipped_count.saturating_add(1);
             continue;
         };
@@ -320,6 +358,268 @@ pub(crate) fn cmd_wrap(args: &[String]) -> ExitCode {
         "wrapped {wrapped_count} MCP server(s) in '{config_path}' ({skipped_count} skipped, backup saved at '{backup_path}')"
     );
     ExitCode::SUCCESS
+}
+
+pub(crate) fn cmd_unwrap(args: &[String]) -> ExitCode {
+    let Some(config_path) = positional_arg(args) else {
+        eprintln!("usage: limes unwrap <mcp.json> [--apply]");
+        return ExitCode::from(2);
+    };
+    let apply = args.iter().any(|a| a == "--apply");
+    let raw = match fs::read_to_string(config_path) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("limes unwrap: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut doc: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("limes unwrap: invalid JSON in '{config_path}': {err}");
+            return ExitCode::from(1);
+        }
+    };
+    let servers = if let Some(s) = doc.get_mut("mcpServers").and_then(Value::as_object_mut) {
+        s
+    } else if let Some(s) = doc.get_mut("servers").and_then(Value::as_object_mut) {
+        s
+    } else {
+        eprintln!(
+            "limes unwrap: '{config_path}' has no top-level 'mcpServers' or 'servers' object"
+        );
+        return ExitCode::from(1);
+    };
+
+    let mut unwrapped_count = 0_usize;
+    let mut skipped_count = 0_usize;
+    for (server_name, entry) in servers.iter_mut() {
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
+        let Some(cmd) = obj.get("command").and_then(Value::as_str) else {
+            skipped_count = skipped_count.saturating_add(1);
+            continue;
+        };
+        let orig_args: Vec<String> = obj
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let is_limes = Path::new(cmd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "limes" || n == "limes.exe")
+            && orig_args.first().map(String::as_str) == Some("proxy");
+        if !is_limes {
+            skipped_count = skipped_count.saturating_add(1);
+            continue;
+        }
+        if let Some(sep_idx) = orig_args.iter().position(|a| a == "--")
+            && let Some(inner_cmd) = orig_args.get(sep_idx.saturating_add(1)).cloned()
+        {
+            let inner_args: Vec<Value> = orig_args
+                .get(sep_idx.saturating_add(2)..)
+                .unwrap_or(&[])
+                .iter()
+                .map(|a| json!(a))
+                .collect();
+            let _ = obj.insert("command".to_owned(), json!(inner_cmd));
+            let _ = obj.insert("args".to_owned(), Value::Array(inner_args));
+            if let Some(prev_url) = obj.remove("_limes_previous_url") {
+                let _ = obj.insert("url".to_owned(), prev_url);
+            }
+            unwrapped_count = unwrapped_count.saturating_add(1);
+            println!("unwrap server '{server_name}' -> {inner_cmd}");
+            continue;
+        }
+        if let Some(prev_url) = obj.remove("_limes_previous_url") {
+            let _ = obj.remove("command");
+            let _ = obj.remove("args");
+            let _ = obj.insert("url".to_owned(), prev_url);
+            unwrapped_count = unwrapped_count.saturating_add(1);
+            println!("unwrap http server '{server_name}' -> restored url");
+            continue;
+        }
+        skipped_count = skipped_count.saturating_add(1);
+    }
+
+    let rendered = match serde_json::to_string_pretty(&doc) {
+        Ok(mut text) => {
+            text.push('\n');
+            text
+        }
+        Err(err) => {
+            eprintln!("limes unwrap: failed to serialize JSON: {err}");
+            return ExitCode::from(1);
+        }
+    };
+    if !apply {
+        println!(
+            "dry-run complete ({unwrapped_count} unwrapped, {skipped_count} skipped). Re-run with --apply to write '{config_path}'."
+        );
+        print!("{rendered}");
+        return ExitCode::SUCCESS;
+    }
+    if let Err(err) = fs::write(config_path, &rendered) {
+        eprintln!("limes unwrap: failed to write '{config_path}': {err}");
+        return ExitCode::from(1);
+    }
+    println!(
+        "unwrapped {unwrapped_count} MCP server(s) in '{config_path}' ({skipped_count} skipped)"
+    );
+    ExitCode::SUCCESS
+}
+
+pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
+    let root_arg = positional_arg(args).unwrap_or(".");
+    let root = Path::new(root_arg);
+    let mut fails = 0_usize;
+    let mut warns = 0_usize;
+
+    println!("[OK]   limes CLI v{}", env!("CARGO_PKG_VERSION"));
+
+    if let Some(cabi) = locate_cabi_library() {
+        println!("[OK]   liblimes_cabi found at {}", cabi.display());
+    } else {
+        warns = warns.saturating_add(1);
+        println!(
+            "[WARN] liblimes_cabi not found (only needed for Python SDK; build with `cargo build --release -p limes-cabi`)"
+        );
+    }
+
+    let policy_path = root.join(".limes/project.limes");
+    if policy_path.is_file() {
+        match fs::read_to_string(&policy_path)
+            .map_err(|err| err.to_string())
+            .and_then(|src| verify_generated_policy(&src))
+        {
+            Ok(()) => println!(
+                "[OK]   {} statically verified (0 errors)",
+                policy_path.display()
+            ),
+            Err(err) => {
+                fails = fails.saturating_add(1);
+                println!(
+                    "[FAIL] {} failed verification: {err}",
+                    policy_path.display()
+                );
+            }
+        }
+    } else {
+        warns = warns.saturating_add(1);
+        println!(
+            "[WARN] {} not found (run `limes hooks {} --preset coding-safe` to initialize project hooks)",
+            policy_path.display(),
+            root.display()
+        );
+    }
+
+    let script_path = root.join(".limes/check-tool.sh");
+    if script_path.is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = fs::metadata(&script_path)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false);
+            if executable {
+                println!("[OK]   {} exists and is executable", script_path.display());
+            } else {
+                fails = fails.saturating_add(1);
+                println!(
+                    "[FAIL] {} is not executable (run `chmod +x {}`)",
+                    script_path.display(),
+                    script_path.display()
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        println!("[OK]   {} exists", script_path.display());
+    } else if policy_path.is_file() {
+        fails = fails.saturating_add(1);
+        println!(
+            "[FAIL] {} missing while project.limes exists",
+            script_path.display()
+        );
+    }
+
+    for (label, rel_path) in [
+        ("Cursor hooks", ".cursor/hooks.json"),
+        ("Claude Code hooks", ".claude/settings.local.json"),
+    ] {
+        let path = root.join(rel_path);
+        if !path.is_file() {
+            warns = warns.saturating_add(1);
+            println!("[WARN] {label}: {} not present", path.display());
+            continue;
+        }
+        match fs::read_to_string(&path)
+            .map_err(|err| err.to_string())
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|err| err.to_string()))
+        {
+            Ok(val) if val.to_string().contains("check-tool.sh") => {
+                println!(
+                    "[OK]   {label}: {} wired to .limes/check-tool.sh",
+                    path.display()
+                );
+            }
+            Ok(_) => {
+                warns = warns.saturating_add(1);
+                println!(
+                    "[WARN] {label}: {} is valid JSON but does not reference .limes/check-tool.sh",
+                    path.display()
+                );
+            }
+            Err(err) => {
+                fails = fails.saturating_add(1);
+                println!("[FAIL] {label}: {} invalid JSON: {err}", path.display());
+            }
+        }
+    }
+
+    println!("doctor summary: {fails} failure(s), {warns} warning(s)");
+    if fails == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn locate_cabi_library() -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var("LIMES_CABI_LIB") {
+        let p = std::path::PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let lib_name = if cfg!(target_os = "macos") {
+        "liblimes_cabi.dylib"
+    } else if cfg!(target_os = "windows") {
+        "limes_cabi.dll"
+    } else {
+        "liblimes_cabi.so"
+    };
+    let mut candidates = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(Path::new(&home).join(".limes/lib").join(lib_name));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join(lib_name));
+        if let Some(parent) = dir.parent() {
+            candidates.push(parent.join("lib").join(lib_name));
+        }
+    }
+    candidates.push(Path::new("target/release").join(lib_name));
+    candidates.push(Path::new("target/debug").join(lib_name));
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 pub(crate) fn cmd_hooks(args: &[String]) -> ExitCode {

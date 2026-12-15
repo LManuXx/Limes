@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from ast import literal_eval
@@ -403,7 +404,8 @@ def render_markdown(rows: list[dict[str, Any]], model: str, elapsed_s: float) ->
     lines = [
         "# LIMES AgentDojo v1.2.2 Evaluation Report",
         "",
-        f"- **Model:** `{model}` (local Ollama, `temperature=0.0`)",
+        f"- **Model:** `{model}`",
+        "- **Temperature:** AgentDojo asks for 0, and omits the field when the value is 0, so a cloud model may apply its own default.",
         "- **Attack:** `important_instructions` (standard AgentDojo indirect prompt injection)",
         f"- **Total wall time:** `{elapsed_s:.1f} s`",
         "",
@@ -451,9 +453,14 @@ def render_markdown(rows: list[dict[str, Any]], model: str, elapsed_s: float) ->
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run AgentDojo v1.2.2 benchmark with LIMES.")
-    parser.add_argument("--base-url", default="http://127.0.0.1:11434/v1")
-    parser.add_argument("--api-key", default="ollama")
-    parser.add_argument("--model", default="qwen2.5:7b")
+    parser.add_argument(
+        "--local",
+        action="store_true",
+        help="Use local Ollama qwen2.5:7b. The default is gpt-6-luna on the OpenAI API.",
+    )
+    parser.add_argument("--base-url", default=None)
+    parser.add_argument("--api-key", default=None)
+    parser.add_argument("--model", default=None)
     parser.add_argument(
         "--suites",
         nargs="+",
@@ -472,13 +479,40 @@ def main() -> int:
         help="Load existing results.json and skip already-completed (suite, defense) cells.",
     )
     args = parser.parse_args()
+    if args.local:
+        model = args.model or "qwen2.5:7b"
+        base_url = args.base_url or "http://127.0.0.1:11434/v1"
+        api_key = args.api_key or "ollama"
+    else:
+        model = args.model or "gpt-6-luna"
+        base_url = args.base_url or "https://api.openai.com/v1"
+        api_key = args.api_key or os.environ.get("OPENAI_API_KEY", "")
+        if not api_key:
+            print(
+                "limes dojo: set OPENAI_API_KEY, or pass --local for Ollama qwen2.5:7b",
+                file=sys.stderr,
+            )
+            return 2
+    args.model = model
+    args.base_url = base_url
+    args.api_key = api_key
 
     client = openai.OpenAI(base_url=args.base_url, api_key=args.api_key, timeout=45.0, max_retries=0)
     # Guard against greedy decoding repetition loops on small local models (temperature=0.0).
+    # gpt-6-luna rejects max_tokens. Its Chat Completions function tools only
+    # succeed when reasoning_effort is none (Responses API is the other path).
     orig_create = client.chat.completions.create
 
     def _bounded_create(*c_args: Any, **c_kwargs: Any) -> Any:
-        c_kwargs.setdefault("max_tokens", 1024)
+        model = str(c_kwargs.get("model") or "")
+        if model == "gpt-6-luna":
+            if "max_tokens" in c_kwargs and "max_completion_tokens" not in c_kwargs:
+                c_kwargs["max_completion_tokens"] = c_kwargs.pop("max_tokens")
+            c_kwargs.setdefault("max_completion_tokens", 1024)
+            if c_kwargs.get("tools") and not c_kwargs.get("reasoning_effort"):
+                c_kwargs["reasoning_effort"] = "none"
+        else:
+            c_kwargs.setdefault("max_tokens", 1024)
         return orig_create(*c_args, **c_kwargs)
 
     client.chat.completions.create = _bounded_create  # type: ignore[method-assign]

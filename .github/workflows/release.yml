@@ -37,13 +37,13 @@ jobs:
             lib: liblimes_cabi.so
             wheel_plat: manylinux_2_35_aarch64
             native_smoke: true
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             ext: ""
             lib: liblimes_cabi.dylib
             wheel_plat: macosx_11_0_arm64
             native_smoke: true
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             ext: ""
             lib: liblimes_cabi.dylib

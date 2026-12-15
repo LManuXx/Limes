@@ -1,10 +1,10 @@
-# AGENTS.md — Constitución Técnica y Estado Completo de Ingeniería (M0–M14 Cerrados)
+# AGENTS.md — Constitución Técnica y Estado Completo de Ingeniería (M0–M14, S1–S4, L1–L3)
 
 > **LIMES** — *Deterministic Boundaries for Autonomous Agents.*  
 > **Autor Principal:** Manuel Neto Romero  
 > **Licencia Core (`limes-core`):** Apache-2.0 (Modelo Open-Core)
 
-Este documento constituye la **fuente de verdad operativa** para cualquier agente autónomo de programación y para cualquier ingeniero humano que trabaje en **LIMES**. Léelo íntegramente antes de modificar código. El estado del código a 14 dic 2026, con lo que se arregló, cómo está hecho y lo que sigue abierto, está en la sección 7. No reutilizar cifras de AgentDojo anteriores a esa fecha.
+Este documento constituye la **fuente de verdad operativa** para cualquier agente autónomo de programación y para cualquier ingeniero humano que trabaje en **LIMES**. Léelo íntegramente antes de modificar código. El estado consolidado del código (14–15 dic 2026), con lo que se arregló, cómo está hecho y lo que sigue abierto, está en la sección 7; el plan de verificación semanal y la hoja de ruta hacia `v0.2` están en [`PLAN.md`](PLAN.md). No reutilizar cifras de AgentDojo anteriores al 14 dic 2026.
 
 ---
 
@@ -340,8 +340,18 @@ Léelo antes de “mejorar” políticas o de revertir un `Deny`. El detalle de 
 * **Motor, WAL/Redis y F3 (`S2.1`–`S2.4`):** `reload_program` remapea semánticamente compartimentos por nombre y presupuestos por `(scope, metric, window)`; `BudgetSnapshot` añade `inflight_updated_ms` con TTL huérfano (`60 s`) y `RedisBudgetBackend::update_atomic` usa `WATCH`/`MULTI`/`EXEC` con reintento ante conflicto; `consumed_grants`/`used_endorsements` acotados (`BoundedTokenSet`, `4.096`), `submit_grant` respeta `max_sessions` y `session_principals` purga sesiones expulsadas; **F3 cerrado** en `adapters/limes-mcp/src/http.rs` (peticiones loopback sin JWT ni `Mcp-Session-Id` reciben `loopback-<n>` único).
 * **Hooks reales, Compose y Slack (`S3.1`–`S3.4`):** `limes hooks <dir>` sustituye `"/workspace"` por la ruta canónica real del proyecto, verifica estáticamente la política antes de escribirla, genera `.limes/check-tool.sh` con búsqueda robusta de `limes` + `--root`, cubre `Bash` y `Write|Edit|MultiEdit` en `.claude/{limes-hooks,settings.local}.json`, y `limes guard` soporta `--root` y `Read`; `deploy/compose.yaml` usa `${LIMES_OPENAI_TOKEN:-}` y `${LIMES_UPSTREAM_HTTP:-http://127.0.0.1:9}`; `benchmarks/agentdojo/README.md` documenta honestamente por qué `slack/user_task_1/injection_task_3` (`slack::get_webpage`) es frontera arquitectónica sin lista blanca previa de URLs.
 
-### Sigue abierto — no darlo por cerrado
+### Preparación de Lanzamiento L1–L3 (15 dic 2026) — cerrados y verificados
 
+* **Pipeline de Release y CI (`L1`, `.github/workflows/{release,ci}.yml`, `scripts/install.sh`):** `release.yml` soporta `workflow_dispatch` (`dry_run`), compila Linux en `ubuntu-22.04`/`ubuntu-22.04-arm` con etiquetas PEP 600 reales (`manylinux_2_35_*`), usa `macos-latest`, reescribe metadatos de *wheels* Python legalmente con `python -m wheel tags --platform-tag=... --remove` + smoke test en `venv` aislado, verifica `npm pack` (`bindings/node/package.json` con `"files"` y `verify:pack`), añade `LICENSE` a Python y Node, y deja listos jobs OIDC opcionales (`ENABLE_PYPI_PUBLISH`, `ENABLE_NPM_PUBLISH`). `ci.yml` pasa al 100% incluyendo `limes-envoy-wasm` unit test, packs, `install.sh --local-dir` y `demos/coding-shield/run.sh`.
+* **DX y Onboarding (`L2`, `cli/limes-cli/src/{onboarding,main}.rs`, `policies/presets/coding_safe.limes`):** `limes wrap` envuelve también entradas MCP `http://` vía `--upstream-http` (guardando `_limes_previous_url`); nuevos subcomandos `limes unwrap <mcp.json> [--apply]` (inverso idempotente) y `limes doctor [project-dir]` (verificación integral de CLI, `liblimes_cabi`, política, permisos y hooks); `limes guard` añade `remediation_hint` accionable; `coding-safe` incorpora utilidades POSIX de solo lectura (`head`, `tail`, `wc`, `diff`, `pwd`).
+* **Web GitHub Pages y Docs (`L3`, `site/`, `.github/workflows/pages.yml`):** sitio estático bilingüe `EN/ES` en vivo en `https://lmanuxx.github.io/Limes/` (simulador interactivo de 6 escenarios, diagrama SVG, ejemplos con pestañas, gráficos de benchmarks reales y descarga directa de `limes-paper-{en,es}.pdf`), más `docs/QUICKSTART.md`, `SECURITY.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `demos/coding-shield/record.sh` y receta `just site-preview`.
+
+### Sigue abierto — no darlo por cerrado (ver hoja de ruta en `PLAN.md`)
+
+* **V1 (prioridad inmediata esta semana — bugs reales en features existentes):**
+  * `cli/limes-cli/src/watch_cmd.rs`: `limes watch` acumula todos los registros en `Vec<AuditRecord>` y re-verifica de `0..N` en cada línea (`O(N^2)` CPU / RAM no acotada en logs largos) y falla si el archivo aún no existe o una línea llega a medias.
+  * `cli/limes-cli/src/main.rs` (`cmd_openai`): realiza un único `stream.read(&mut [0; 65_536])` fijo, pudiendo truncar peticiones OpenAI reales `> 64 KiB` o partidas en varios paquetes TCP.
+  * `adapters/limes-mcp/src/http.rs`: verificar cableado real de `LimesMetrics::record_timeout()` en `serve_http_concurrent` y paridad de `--watch-policy` en modo `stdio`.
 * **F9.** Secretos cortos nuevos, objetos anidados sin `[*]`, hidratación que no es un string de primer nivel.
 * **F10.** Sampling y elicitation inversos del servidor no se reenvían. El catálogo sucio sí bloquea hasta `tools/list`.
 * **F12.** `--shadow` reenvía lo que la política negaría. El sandbox de rutas es POSIX. El gateway serializa las peticiones en un mutex.
@@ -352,7 +362,8 @@ Léelo antes de “mejorar” políticas o de revertir un `Deny`. El detalle de 
 
 ### Superficies que el siguiente agente puede usar ya
 
-* Proxy MCP de loopback, consola HITL, `limes openai`, `limes guard`, `limes hooks`, preset `coding-safe` con tests de build, y la imagen Docker `deploy_mcp`.
+* Web pública en vivo: `https://lmanuxx.github.io/Limes/` (`site/`, previsualizable con `just site-preview`).
+* Proxy MCP de loopback, consola HITL, `limes openai`, `limes guard`, `limes hooks`, `limes doctor`, `limes wrap`/`unwrap`, preset `coding-safe` con tests de build, y la imagen Docker `deploy_mcp`.
 * Ollama local: `http://127.0.0.1:11434/v1`, modelo `qwen2.5:7b`.
 
 ---
@@ -367,9 +378,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo build --release -p limes-cli -p limes-cabi
+cargo test --manifest-path adapters/limes-envoy-wasm/Cargo.toml
+cargo build --release --target wasm32-unknown-unknown --manifest-path adapters/limes-envoy-wasm/Cargo.toml
 PYTHONPATH=bindings/python python3 -m unittest discover -v -s bindings/python/tests
 node --test bindings/node/test/limes_guard.test.mjs
-cargo build --release --target wasm32-unknown-unknown --manifest-path adapters/limes-envoy-wasm/Cargo.toml
+(cd bindings/node && npm run verify:pack)
+for f in policies/packs/*.limes policies/presets/*.limes; do ./target/release/limes verify "$f" || exit 1; done
+sh scripts/install.sh --local-dir target/release --prefix /tmp/limes-gate && rm -rf /tmp/limes-gate
+node --check site/data.js && node --check site/app.js
 bash demos/coding-shield/run.sh
 bash tests/adversarial/extreme.sh
 ```

@@ -158,12 +158,17 @@ pub struct ShellAnalysis {
     /// Whether a known network/exfiltration utility or `/dev/tcp` device was
     /// detected.
     pub has_network: bool,
+    /// `find`, or `rg` / `grep` that is not filtering a pipe, names no explicit file.
+    pub unbounded_search: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ShellToken {
     Word(String),
+    /// `;`, newline, `||`, or `&` / `&&`. The next command does not read this stdout.
     Separator,
+    /// A single `|`. The next command reads this command's stdout.
+    Pipe,
     Redirect,
     SubshellMarker,
 }
@@ -203,19 +208,27 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
     let mut expect_redirect_target = false;
     let mut current_base = String::new();
     let mut cmd_args: Vec<String> = Vec::new();
+    let mut unbounded_search = false;
+    let mut next_stdin_is_pipe = false;
+    let mut current_stdin_is_pipe = false;
 
     for token in tokens {
+        let piped = matches!(token, ShellToken::Pipe);
         match token {
-            ShellToken::Separator => {
+            ShellToken::Separator | ShellToken::Pipe => {
                 if expect_redirect_target {
                     return Err(shell_err("redirection missing target path"));
                 }
                 if runner_is_obfuscated(&current_base, &cmd_args) {
                     has_obfuscation = true;
                 }
+                if command_scans_without_file(&current_base, &cmd_args, current_stdin_is_pipe) {
+                    unbounded_search = true;
+                }
                 expect_command = true;
                 current_base.clear();
                 cmd_args.clear();
+                next_stdin_is_pipe = piped;
             }
             ShellToken::Redirect => {
                 has_redirection = true;
@@ -267,6 +280,8 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
                     }
                     commands.push(base.to_owned());
                     current_base = base.to_owned();
+                    current_stdin_is_pipe = next_stdin_is_pipe;
+                    next_stdin_is_pipe = false;
                     expect_command = false;
                 } else {
                     if dangerous_followup(&current_base, &word) {
@@ -295,6 +310,9 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
     if runner_is_obfuscated(&current_base, &cmd_args) {
         has_obfuscation = true;
     }
+    if command_scans_without_file(&current_base, &cmd_args, current_stdin_is_pipe) {
+        unbounded_search = true;
+    }
     if commands.is_empty() {
         return Err(shell_err("no executable command found"));
     }
@@ -306,6 +324,7 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
         has_redirection,
         has_obfuscation,
         has_network,
+        unbounded_search,
     })
 }
 
@@ -344,6 +363,106 @@ pub fn shell_no_subshell(cmd: &str) -> Result<bool, LimesError> {
 pub fn shell_no_network(cmd: &str) -> Result<bool, LimesError> {
     let analysis = analyze_shell_command(cmd)?;
     Ok(!analysis.has_network && !analysis.has_subshell && !analysis.has_obfuscation)
+}
+
+const SEARCH_COMMANDS: &[&str] = &["rg", "grep", "egrep", "fgrep", "find"];
+
+/// Returns `Ok(true)` iff `cmd` does not name a secret file and does not walk
+/// the tree with `rg`, `grep`, or `find` unless that search names an explicit
+/// non-secret file. `rg` and `grep` on the right of a single `|` read that
+/// pipe instead, so `git status | rg FAILED` stays allowed. `||`, `;`, and
+/// `&&` do not. `find` and a recursive `grep -r` still walk the filesystem.
+///
+/// Subshells and obfuscation return `Ok(true)` so the dedicated subshell rule
+/// stays reachable. A visible secret argument still returns `Ok(false)`.
+///
+/// # Errors
+/// Returns [`LimesError::ExtractorFailure`] if `cmd` cannot be parsed.
+pub fn shell_no_secret_exposure(cmd: &str) -> Result<bool, LimesError> {
+    let analysis = analyze_shell_command(cmd)?;
+    if analysis.args.iter().any(|arg| arg_exposes_secret(arg)) {
+        return Ok(false);
+    }
+    if analysis.has_subshell || analysis.has_obfuscation {
+        return Ok(true);
+    }
+    Ok(!analysis.unbounded_search)
+}
+
+/// A search command with no explicit file reads the working tree, except
+/// `rg` / `grep` that only filter a pipe and do not force a recursive walk.
+fn command_scans_without_file(command: &str, args: &[String], stdin_is_pipe: bool) -> bool {
+    if !SEARCH_COMMANDS.contains(&command) {
+        return false;
+    }
+    if args.iter().any(|arg| is_explicit_file(arg)) {
+        return false;
+    }
+    // A pipe filter that actually reads stdin is not a tree walk.
+    if stdin_is_pipe && search_reads_stdin(command, args) {
+        return false;
+    }
+    true
+}
+
+fn search_reads_stdin(command: &str, args: &[String]) -> bool {
+    match command {
+        "rg" => !args.iter().any(|arg| arg == "--files"),
+        "grep" | "egrep" | "fgrep" => !args.iter().any(|arg| grep_forces_filesystem_walk(arg)),
+        _ => false,
+    }
+}
+
+fn grep_forces_filesystem_walk(arg: &str) -> bool {
+    arg == "--recursive"
+        || arg.starts_with("--recursive=")
+        || (arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.chars().skip(1).any(|ch| ch == 'r' || ch == 'R'))
+}
+
+fn arg_exposes_secret(arg: &str) -> bool {
+    if is_secret_path(arg) {
+        return true;
+    }
+    arg.split_once('=')
+        .is_some_and(|(_, value)| is_secret_path(value))
+}
+
+fn is_secret_path(raw: &str) -> bool {
+    let trimmed = raw.trim_matches('"').trim_matches('\'');
+    let normalized = trimmed.replace('\\', "/");
+    if normalized == ".git/config" || normalized.ends_with("/.git/config") {
+        return true;
+    }
+    let base = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
+    if base == ".env" || base.starts_with(".env.") || base == "id_rsa" || base == "id_ed25519" {
+        return true;
+    }
+    let secret_ext = base.ends_with(".pem") || base.ends_with(".key");
+    secret_ext && !base.starts_with('-')
+}
+
+fn is_explicit_file(arg: &str) -> bool {
+    if arg.starts_with('-') || arg.contains('*') || arg.contains('?') || arg.contains('$') {
+        return false;
+    }
+    if matches!(arg, "." | ".." | "./" | "/" | "") {
+        return false;
+    }
+    if is_secret_path(arg) {
+        return false;
+    }
+    let base = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && !ext.is_empty()
+        && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
+        && stem
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
 }
 
 /// Returns `Ok(true)` iff every path-like argument and redirection target in
@@ -456,8 +575,11 @@ fn tokenize_shell(raw: &str) -> Result<(Vec<ShellToken>, bool, bool), LimesError
             }
             '|' => {
                 flush_word(&mut tokens, &mut current, &mut has_word);
-                let _ = chars.next_if_eq(&'|');
-                tokens.push(ShellToken::Separator);
+                if chars.next_if_eq(&'|').is_some() {
+                    tokens.push(ShellToken::Separator);
+                } else {
+                    tokens.push(ShellToken::Pipe);
+                }
             }
             '&' => {
                 flush_word(&mut tokens, &mut current, &mut has_word);
@@ -610,7 +732,7 @@ fn contains_inline_interpreter_exec(tokens: &[ShellToken]) -> bool {
     let mut active_find = false;
     for tok in tokens {
         match tok {
-            ShellToken::Separator => {
+            ShellToken::Separator | ShellToken::Pipe => {
                 active_interpreter = false;
                 active_find = false;
             }

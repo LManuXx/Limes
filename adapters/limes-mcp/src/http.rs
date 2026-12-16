@@ -1,10 +1,11 @@
 //! Streamable HTTP/1.1 endpoint and client (`Content-Length`, `Transfer-Encoding: chunked`,
 //! `Mcp-Session-Id`, and `Accept: text/event-stream` SSE negotiation).
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -28,26 +29,32 @@ pub const MAX_CONCURRENT_HTTP: usize = 32;
 pub struct HttpUpstream {
     addr: String,
     path: String,
+    tls: bool,
 }
 
 impl HttpUpstream {
-    /// Parses an `http://host[:port][/path]` URL into a Streamable HTTP upstream target.
+    /// Parses an `http://` or `https://` URL into a Streamable HTTP upstream target.
     ///
     /// # Errors
-    /// Returns [`GatewayError::Startup`] when the URL is not a valid `http://` endpoint.
+    /// Returns [`GatewayError::Startup`] when the URL is not a valid HTTP endpoint.
     pub fn parse_url(url: &str) -> Result<Self, GatewayError> {
         let trimmed = url.trim();
-        let Some(scheme_prefix) = trimmed.get(..7) else {
+        let Some(scheme_end) = trimmed.find("://") else {
             return Err(GatewayError::Startup(
-                "HttpUpstream URL must start with http://".to_owned(),
+                "HttpUpstream URL must start with http:// or https://".to_owned(),
             ));
         };
-        if !scheme_prefix.eq_ignore_ascii_case("http://") {
+        let scheme = trimmed.get(..scheme_end).unwrap_or("");
+        let tls = if scheme.eq_ignore_ascii_case("https") {
+            true
+        } else if scheme.eq_ignore_ascii_case("http") {
+            false
+        } else {
             return Err(GatewayError::Startup(
-                "HttpUpstream only supports http:// URLs".to_owned(),
+                "HttpUpstream only supports http:// and https:// URLs".to_owned(),
             ));
-        }
-        let rest = trimmed.get(7..).unwrap_or("");
+        };
+        let rest = trimmed.get(scheme_end.saturating_add(3)..).unwrap_or("");
         let (authority, path) = match rest.find('/') {
             Some(idx) => (
                 rest.get(..idx).unwrap_or(""),
@@ -72,7 +79,14 @@ impl HttpUpstream {
         Ok(Self {
             addr,
             path: path.to_owned(),
+            tls,
         })
+    }
+
+    /// Whether the upstream speaks TLS.
+    #[must_use]
+    pub fn uses_tls(&self) -> bool {
+        self.tls
     }
 
     /// Socket address (`host:port`) targeted by this upstream.
@@ -92,10 +106,31 @@ impl McpUpstream for HttpUpstream {
     fn exchange(&mut self, request: &Value) -> Result<Value, GatewayError> {
         let body = serde_json::to_string(request)
             .map_err(|err| GatewayError::Upstream(err.to_string()))?;
-        let mut stream = TcpStream::connect(&self.addr)
-            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        let dial = resolve_upstream_addr(&self.addr)?;
+        let mut stream =
+            TcpStream::connect(dial).map_err(|err| GatewayError::Upstream(err.to_string()))?;
         let _ = stream.set_read_timeout(Some(DEFAULT_HTTP_READ_TIMEOUT));
         let _ = stream.set_write_timeout(Some(DEFAULT_HTTP_WRITE_TIMEOUT));
+        if self.tls {
+            let host = host_from_hostport(&self.addr).to_owned();
+            let name = rustls::pki_types::ServerName::try_from(host)
+                .map_err(|_| GatewayError::Upstream("invalid TLS server name".to_owned()))?;
+            let conn = rustls::ClientConnection::new(tls_client_config()?, name)
+                .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+            let mut tls = rustls::StreamOwned::new(conn, stream);
+            return self.finish_exchange(&mut tls, &body, request.get("id"));
+        }
+        self.finish_exchange(&mut stream, &body, request.get("id"))
+    }
+}
+
+impl HttpUpstream {
+    fn finish_exchange(
+        &self,
+        stream: &mut (impl Read + Write),
+        body: &str,
+        id: Option<&Value>,
+    ) -> Result<Value, GatewayError> {
         let raw_req = format!(
             "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             self.path,
@@ -110,7 +145,12 @@ impl McpUpstream for HttpUpstream {
             .flush()
             .map_err(|err| GatewayError::Upstream(err.to_string()))?;
 
-        let response = read_http_response(&mut stream)?;
+        let response = read_http_response(stream)?;
+        if (300..400).contains(&response.status) {
+            return Err(GatewayError::Upstream(
+                "upstream redirect refused".to_owned(),
+            ));
+        }
         if !(200..300).contains(&response.status) {
             return Err(GatewayError::Upstream(format!(
                 "upstream HTTP status {}",
@@ -122,7 +162,7 @@ impl McpUpstream for HttpUpstream {
             .as_deref()
             .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"))
         {
-            parse_sse_json(&response.body, request.get("id"))
+            parse_sse_json(&response.body, id)
         } else {
             serde_json::from_slice(&response.body)
                 .map_err(|err| GatewayError::Upstream(err.to_string()))
@@ -225,6 +265,120 @@ fn http_roundtrip_bytes(
     ))
 }
 
+struct SessionTurnstile {
+    slots: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl SessionTurnstile {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn slot(&self, key: &str) -> Result<Arc<Mutex<()>>, GatewayError> {
+        let mut slots = self
+            .slots
+            .lock()
+            .map_err(|_| GatewayError::Upstream("session lock poisoned".to_owned()))?;
+        if slots.len() >= 4_096 {
+            slots.retain(|_, slot| Arc::strong_count(slot) > 1);
+        }
+        let key = if slots.len() >= 4_096 {
+            "overflow".to_owned()
+        } else {
+            key.to_owned()
+        };
+        Ok(Arc::clone(
+            slots.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))),
+        ))
+    }
+}
+
+fn http_roundtrip_releasing(
+    gateway: &Mutex<McpGateway>,
+    raw_request: &[u8],
+    upstream: &Mutex<Box<dyn McpUpstream + Send>>,
+    sessions: &SessionTurnstile,
+) -> Result<String, GatewayError> {
+    let parsed = match parse_http_request(raw_request) {
+        Ok(parsed) => parsed,
+        Err(HttpParseError::Incomplete) => {
+            return Err(GatewayError::Startup("incomplete HTTP request".to_owned()));
+        }
+        Err(HttpParseError::Malformed(msg)) => return Err(GatewayError::Startup(msg)),
+    };
+    let auth = {
+        let gw = gateway
+            .lock()
+            .map_err(|_| GatewayError::Upstream("gateway lock poisoned".to_owned()))?;
+        gw.http_auth().cloned()
+    };
+    let (session_id, principal_id) = if let Some(auth) = auth {
+        let now_s = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(elapsed) => elapsed.as_secs(),
+            Err(_) => return Ok(format_unauthorized_response("clock unavailable")),
+        };
+        let Some(ref header) = parsed.authorization else {
+            return Ok(format_unauthorized_response("missing Authorization header"));
+        };
+        let verified = match auth.verify_authorization_header(header, now_s) {
+            Ok(verified) => verified,
+            Err(err) => return Ok(format_unauthorized_response(&err.0)),
+        };
+        let Some(session_id) = parsed.session_id.clone() else {
+            return Ok(format_unauthorized_response("missing Mcp-Session-Id"));
+        };
+        (session_id, verified.principal_id)
+    } else if let Some(session_id) = parsed.session_id.clone() {
+        let principal = gateway
+            .lock()
+            .map_err(|_| GatewayError::Upstream("gateway lock poisoned".to_owned()))?
+            .principal_id()
+            .to_owned();
+        (session_id, principal)
+    } else {
+        let fresh = format!(
+            "loopback-{}",
+            LOOPBACK_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let principal = gateway
+            .lock()
+            .map_err(|_| GatewayError::Upstream("gateway lock poisoned".to_owned()))?
+            .principal_id()
+            .to_owned();
+        (fresh, principal)
+    };
+    let slot = sessions.slot(&session_id)?;
+    let _permit = slot
+        .lock()
+        .map_err(|_| GatewayError::Upstream("session lock poisoned".to_owned()))?;
+    {
+        let mut gw = gateway
+            .lock()
+            .map_err(|_| GatewayError::Upstream("gateway lock poisoned".to_owned()))?;
+        if gw.http_auth().is_some()
+            && let Err(err) = gw.bind_authenticated_session(&session_id, &principal_id)
+        {
+            return Ok(format_unauthorized_response(&err));
+        }
+    }
+    let value: Value = serde_json::from_slice(&parsed.body)
+        .map_err(|err| GatewayError::Startup(err.to_string()))?;
+    let responses =
+        McpGateway::dispatch_releasing(gateway, upstream, &value, &session_id, &principal_id)?;
+    let body = if value.is_array() {
+        Value::Array(responses)
+    } else {
+        responses.into_iter().next().unwrap_or(Value::Null)
+    };
+    Ok(format_http_response(
+        &body.to_string(),
+        Some(&session_id),
+        parsed.wants_sse,
+    ))
+}
+
 /// Serves `POST /mcp` until the process is stopped. Each request uses `upstream`.
 ///
 /// # Errors
@@ -264,8 +418,10 @@ pub fn serve_http_listener(
 /// Serves `POST /mcp` on an already-bound [`TcpListener`] with bounded
 /// multi-threaded concurrency and strict Slowloris read/write timeouts (M11.1).
 ///
-/// Each connection is parsed off-lock so a stalled client cannot block other
-/// clients, while the gateway itself remains strictly serialized per request.
+/// Each connection is parsed off-lock. One session stays serial. The gateway
+/// lock is dropped while that session waits on the upstream, so another session
+/// can be evaluated in the meantime. A single upstream stream is still locked
+/// for its own exchange.
 ///
 /// # Errors
 /// Returns [`GatewayError::Upstream`] when accepting a connection fails.
@@ -276,6 +432,7 @@ pub fn serve_http_concurrent(
     read_timeout: Duration,
 ) -> Result<(), GatewayError> {
     let active = Arc::new(AtomicUsize::new(0));
+    let sessions = Arc::new(SessionTurnstile::new());
     for conn in listener.incoming() {
         let mut stream = conn.map_err(|err| GatewayError::Upstream(err.to_string()))?;
         let prev = active.fetch_add(1, Ordering::AcqRel);
@@ -290,8 +447,10 @@ pub fn serve_http_concurrent(
         let gw_c = Arc::clone(&gateway);
         let up_c = Arc::clone(&upstream);
         let act_c = Arc::clone(&active);
+        let sessions_c = Arc::clone(&sessions);
         let _ = thread::spawn(move || {
-            let _ = serve_concurrent_connection(&gw_c, &up_c, &mut stream, read_timeout);
+            let _ =
+                serve_concurrent_connection(&gw_c, &up_c, &sessions_c, &mut stream, read_timeout);
             let _ = act_c.fetch_sub(1, Ordering::AcqRel);
         });
     }
@@ -301,6 +460,7 @@ pub fn serve_http_concurrent(
 fn serve_concurrent_connection(
     gateway: &Arc<Mutex<McpGateway>>,
     upstream: &Arc<Mutex<Box<dyn McpUpstream + Send>>>,
+    sessions: &SessionTurnstile,
     stream: &mut TcpStream,
     read_timeout: Duration,
 ) -> Result<(), GatewayError> {
@@ -309,7 +469,8 @@ fn serve_concurrent_connection(
     let raw = match read_full_http_request(stream) {
         Ok(buf) => buf,
         Err(err) => {
-            if let Ok(gw) = gateway.lock()
+            if matches!(err, GatewayError::Timeout(_))
+                && let Ok(gw) = gateway.lock()
                 && let Some(m) = gw.metrics()
             {
                 m.record_timeout();
@@ -323,15 +484,7 @@ fn serve_concurrent_connection(
         }
     };
 
-    let response = {
-        let Ok(mut gw) = gateway.lock() else {
-            return Err(GatewayError::Upstream("gateway lock poisoned".to_owned()));
-        };
-        let Ok(mut up) = upstream.lock() else {
-            return Err(GatewayError::Upstream("upstream lock poisoned".to_owned()));
-        };
-        http_roundtrip_bytes(&mut gw, &raw, up.as_mut())
-    };
+    let response = http_roundtrip_releasing(gateway, &raw, upstream, sessions);
 
     match response {
         Ok(resp) => {
@@ -351,13 +504,30 @@ fn serve_concurrent_connection(
     }
 }
 
+/// Reads one HTTP/1.1 request, including a chunked or `Content-Length` body.
+///
+/// Stops at 1 MiB. A socket timeout is [`GatewayError::Timeout`]; a body past
+/// the limit is [`GatewayError::Startup`].
+///
+/// # Errors
+/// Returns [`GatewayError::Timeout`] on a read timeout, [`GatewayError::Startup`]
+/// when the request is incomplete, malformed, or larger than 1 MiB, and
+/// [`GatewayError::Upstream`] on other I/O failures.
+pub fn read_http_request(stream: &mut TcpStream) -> Result<Vec<u8>, GatewayError> {
+    read_full_http_request(stream)
+}
+
 fn read_full_http_request(stream: &mut TcpStream) -> Result<Vec<u8>, GatewayError> {
     let mut buf = Vec::new();
     let mut tmp = [0_u8; 2048];
     loop {
-        let n = stream
-            .read(&mut tmp)
-            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        let n = stream.read(&mut tmp).map_err(|err| {
+            if err.kind() == ErrorKind::TimedOut || err.kind() == ErrorKind::WouldBlock {
+                GatewayError::Timeout(err.to_string())
+            } else {
+                GatewayError::Upstream(err.to_string())
+            }
+        })?;
         if n == 0 {
             break;
         }
@@ -726,7 +896,104 @@ struct ParsedHttpResponse {
     body: Vec<u8>,
 }
 
-fn read_http_response(stream: &mut TcpStream) -> Result<ParsedHttpResponse, GatewayError> {
+fn resolve_upstream_addr(hostport: &str) -> Result<SocketAddr, GatewayError> {
+    let host = host_from_hostport(hostport);
+    let configured_loopback =
+        host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]";
+    let mut chosen: Option<SocketAddr> = None;
+    let addrs = hostport
+        .to_socket_addrs()
+        .map_err(|err| GatewayError::Upstream(format!("resolve {hostport} failed: {err}")))?;
+    for addr in addrs {
+        if ip_is_blocked(addr.ip()) && !(configured_loopback && addr.ip().is_loopback()) {
+            return Err(GatewayError::Upstream(
+                "upstream resolves to a private or local address".to_owned(),
+            ));
+        }
+        if chosen.is_none() {
+            chosen = Some(addr);
+        }
+    }
+    chosen
+        .ok_or_else(|| GatewayError::Upstream(format!("resolve {hostport} returned no addresses")))
+}
+
+fn host_from_hostport(hostport: &str) -> &str {
+    if let Some(rest) = hostport.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(hostport);
+    }
+    hostport.rsplit_once(':').map_or(hostport, |(host, _)| host)
+}
+
+fn ip_is_blocked(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || is_cgnat(v4)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local(v6)
+                || is_v6_link_local(v6)
+        }
+    }
+}
+
+fn is_cgnat(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    octets.first() == Some(&100)
+        && octets
+            .get(1)
+            .is_some_and(|second| (64..128).contains(second))
+}
+
+fn is_unique_local(v6: Ipv6Addr) -> bool {
+    v6.segments()
+        .first()
+        .is_some_and(|first| (first & 0xfe00) == 0xfc00)
+}
+
+fn is_v6_link_local(v6: Ipv6Addr) -> bool {
+    v6.segments()
+        .first()
+        .is_some_and(|first| (first & 0xffc0) == 0xfe80)
+}
+
+fn tls_client_config() -> Result<Arc<rustls::ClientConfig>, GatewayError> {
+    static CONFIG: OnceLock<Result<Arc<rustls::ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(build_tls_client_config)
+        .clone()
+        .map_err(GatewayError::Upstream)
+}
+
+fn build_tls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let with_versions = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .or_else(|_| {
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[&rustls::version::TLS13])
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(Arc::new(
+        with_versions
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+fn read_http_response(stream: &mut impl Read) -> Result<ParsedHttpResponse, GatewayError> {
     let mut buf = Vec::new();
     let mut tmp = [0_u8; 2048];
     let mut eof = false;
@@ -930,6 +1197,39 @@ policy HttpTest {
     }
 
     #[test]
+    fn http_upstream_refuses_a_redirect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = std::io::Write::write_all(
+                &mut sock,
+                b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.2/mcp\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        });
+        let mut upstream = HttpUpstream::parse_url(&format!("http://{addr}/mcp")).unwrap();
+        let err = upstream
+            .exchange(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .expect_err("redirect");
+        assert!(err.to_string().contains("redirect refused"), "{err}");
+    }
+
+    #[test]
+    fn upstream_dial_refuses_private_and_non_loopback_literals() {
+        assert!(resolve_upstream_addr("127.0.0.1:9").is_ok());
+        assert!(resolve_upstream_addr("[::1]:9").is_ok());
+        let blocked = resolve_upstream_addr("127.0.0.2:9").expect_err("127.0.0.2");
+        assert!(blocked.to_string().contains("private or local"));
+        assert!(resolve_upstream_addr("10.1.2.3:9").is_err());
+        assert!(resolve_upstream_addr("192.168.1.1:9").is_err());
+        assert!(resolve_upstream_addr("100.64.0.1:9").is_err());
+        assert!(ip_is_blocked(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1))));
+        assert!(ip_is_blocked(IpAddr::V6(Ipv6Addr::new(
+            0xfc00, 0, 0, 0, 0, 0, 0, 1
+        ))));
+    }
+
+    #[test]
     fn http_roundtrip_handles_session_id_and_sse_negotiation() {
         let mut gw = make_gateway();
         let mut upstream = EchoUpstream;
@@ -986,7 +1286,9 @@ policy HttpTest {
 
     #[test]
     fn http_upstream_parse_url_and_roundtrip_against_serve_http() {
-        assert!(HttpUpstream::parse_url("https://localhost:8080/mcp").is_err());
+        let https = HttpUpstream::parse_url("https://localhost:8080/mcp").unwrap();
+        assert!(https.uses_tls());
+        assert_eq!(https.addr(), "localhost:8080");
         assert!(HttpUpstream::parse_url("http://user@localhost:8080/mcp").is_err());
         let parsed = HttpUpstream::parse_url("http://127.0.0.1:9000/mcp").unwrap();
         assert_eq!(parsed.addr(), "127.0.0.1:9000");
@@ -1087,5 +1389,53 @@ policy HttpTest {
             resp_2.contains(&format!("Mcp-Session-Id: {sid_2}\r\n")),
             "{resp_2}"
         );
+    }
+
+    #[test]
+    fn slow_client_increments_timeout_and_oversized_body_does_not() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        use crate::metrics::LimesMetrics;
+
+        let mut gw = make_gateway();
+        let metrics = Arc::new(LimesMetrics::new());
+        gw.set_metrics(Arc::clone(&metrics));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gw = Arc::new(Mutex::new(gw));
+        let upstream = Arc::new(Mutex::new(
+            Box::new(EchoUpstream) as Box<dyn McpUpstream + Send>
+        ));
+        thread::spawn(move || {
+            let _ = serve_http_concurrent(gw, &listener, upstream, Duration::from_millis(200));
+        });
+        let _slow = TcpStream::connect(addr).unwrap();
+        thread::sleep(Duration::from_millis(700));
+        let rendered = metrics.render_prometheus();
+        assert!(
+            rendered.contains("limes_http_timeouts_total 1"),
+            "{rendered}"
+        );
+
+        let before = metrics.render_prometheus();
+        let big = TcpListener::bind("127.0.0.1:0").unwrap();
+        let big_addr = big.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut sock, _) = big.accept().unwrap();
+            let _ = sock.write_all(
+                b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2000000\r\n\r\nhello",
+            );
+        });
+        let mut client = TcpStream::connect(big_addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let err = read_http_request(&mut client).unwrap_err();
+        assert!(
+            matches!(err, GatewayError::Startup(_)),
+            "oversized body must not be a timeout: {err}"
+        );
+        assert_eq!(metrics.render_prometheus(), before);
     }
 }

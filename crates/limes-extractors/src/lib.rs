@@ -12,15 +12,17 @@ pub mod email;
 pub mod path;
 pub mod regex_dfa;
 pub mod shell;
+pub mod text;
 pub mod uri;
 
 pub use email::{canonicalize_domain, email_domains_all_in, extract_email_domains};
 pub use path::{canonical_lexical_path, path_within};
 pub use regex_dfa::{LinearRegex, MAX_REGEX_DFA_BYTES};
 pub use shell::{
-    ShellAnalysis, analyze_shell_command, shell_commands_in, shell_no_network, shell_no_subshell,
-    shell_paths_within,
+    ShellAnalysis, analyze_shell_command, shell_commands_in, shell_no_network,
+    shell_no_secret_exposure, shell_no_subshell, shell_paths_within,
 };
+pub use text::bounded_token_in;
 pub use uri::{CanonicalUrl, extract_url_host, extract_url_scheme, parse_canonical_url};
 
 #[cfg(test)]
@@ -138,6 +140,24 @@ mod tests {
         assert!(!shell_no_subshell("git -c core.sshCommand=curl push").unwrap());
         assert!(!shell_no_subshell("GIT_SSH_COMMAND=curl git push").unwrap());
         assert!(!shell_no_subshell("rg --pre cat notes.txt").unwrap());
+        assert!(shell_no_secret_exposure("cargo test").unwrap());
+        assert!(shell_no_secret_exposure("git status").unwrap());
+        assert!(shell_no_secret_exposure("rg TODO src/main.rs").unwrap());
+        assert!(shell_no_secret_exposure("git status | rg FAILED").unwrap());
+        assert!(shell_no_secret_exposure("pwd | rg API_KEY").unwrap());
+        assert!(!shell_no_secret_exposure("rg API_KEY | head").unwrap());
+        assert!(!shell_no_secret_exposure("pwd; rg API_KEY").unwrap());
+        assert!(!shell_no_secret_exposure("git status || rg API_KEY").unwrap());
+        assert!(!shell_no_secret_exposure("pwd | grep -r KEY").unwrap());
+        assert!(!shell_no_secret_exposure("pwd | find . -name readme").unwrap());
+        assert!(!shell_no_secret_exposure("git status | rg .env").unwrap());
+        assert!(shell_no_secret_exposure("head -n 5 Cargo.toml").unwrap());
+        assert!(!shell_no_secret_exposure("cat .env").unwrap());
+        assert!(!shell_no_secret_exposure("cat ./.env").unwrap());
+        assert!(!shell_no_secret_exposure("head id_rsa").unwrap());
+        assert!(!shell_no_secret_exposure("grep -r KEY .").unwrap());
+        assert!(!shell_no_secret_exposure("rg API_KEY").unwrap());
+        assert!(!shell_no_secret_exposure("find . -name '*.pem'").unwrap());
         assert!(shell_no_subshell("cargo test").unwrap());
         assert!(shell_no_subshell("cargo test -p limes-cli --lib").unwrap());
         assert!(shell_no_subshell("npm test").unwrap());

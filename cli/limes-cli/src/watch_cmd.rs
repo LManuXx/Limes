@@ -1,24 +1,30 @@
 //! Live color-coded terminal audit monitor (`limes watch <audit.jsonl>`, M13.1).
 //!
-//! Tails a LIMES JSONL audit log, renders ANSI-highlighted verdicts, ambient
-//! Dual-Lattice `(C, I)` state, and continuously verifies BLAKE3 + Ed25519
-//! chain integrity as records stream in.
+//! Tails a LIMES JSONL audit log one complete line at a time. Each record is
+//! checked against the previous digest and then discarded, so memory stays
+//! bounded for a long-running proxy. A line that has not reached `\n` yet is
+//! buffered, not parsed.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{ErrorKind, Read};
 use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
 use ed25519_dalek::VerifyingKey;
-use limes_audit::{AuditRecord, verify_audit_log, verify_audit_log_hashes};
+use limes_audit::{AuditRecord, verify_next_record};
+
+const MAX_PENDING_LINE: usize = 1_048_576;
 
 pub(crate) fn cmd_watch(args: &[String]) -> ExitCode {
     let Some(path) = positional_arg(args) else {
-        eprintln!("usage: limes watch <audit.jsonl> [--pubkey <hex>] [--once] [--no-color]");
+        eprintln!(
+            "usage: limes watch <audit.jsonl> [--pubkey <hex>] [--once] [--wait] [--no-color]"
+        );
         return ExitCode::from(2);
     };
     let once = args.iter().any(|a| a == "--once");
+    let wait = args.iter().any(|a| a == "--wait");
     let no_color = args.iter().any(|a| a == "--no-color");
     let pubkey = if let Some(hex_key) = flag_value(args, "--pubkey") {
         match parse_pubkey(&hex_key) {
@@ -32,58 +38,79 @@ pub(crate) fn cmd_watch(args: &[String]) -> ExitCode {
         None
     };
 
-    let file = match File::open(path) {
-        Ok(f) => f,
+    let mut file = match open_audit(path, wait) {
+        Ok(file) => file,
         Err(err) => {
             eprintln!("limes watch: {err}");
             return ExitCode::from(1);
         }
     };
-    let mut reader = BufReader::new(file);
-    let mut records: Vec<AuditRecord> = Vec::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut prev_hash = [0_u8; 32];
+    let mut expected_seq = 1_u64;
     let mut allow_n = 0_u64;
     let mut mask_n = 0_u64;
     let mut approval_n = 0_u64;
     let mut deny_n = 0_u64;
+    let mut total = 0_u64;
 
     loop {
-        let mut line = String::new();
-        match reader.read_line(&mut line) {
+        let mut buf = [0_u8; 8192];
+        match file.read(&mut buf) {
             Ok(0) => {
                 if once {
                     break;
                 }
                 thread::sleep(Duration::from_millis(200));
             }
-            Ok(_) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let record: AuditRecord = match serde_json::from_str(trimmed) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        eprintln!("limes watch: malformed JSONL record: {err}");
-                        return ExitCode::from(1);
-                    }
-                };
-                match record.verdict.as_str() {
-                    "ALLOW" => allow_n = allow_n.saturating_add(1),
-                    "MASK" => mask_n = mask_n.saturating_add(1),
-                    "REQUIRE_APPROVAL" => approval_n = approval_n.saturating_add(1),
-                    "DENY" => deny_n = deny_n.saturating_add(1),
-                    _ => {}
-                }
-                print_record(&record, !no_color);
-                records.push(record);
-                let verify_res = if let Some(ref vk) = pubkey {
-                    verify_audit_log(&records, vk)
-                } else {
-                    verify_audit_log_hashes(&records)
-                };
-                if let Err(err) = verify_res {
-                    eprintln!("limes watch: AUDIT TAMPER DETECTED: {err}");
+            Ok(n) => {
+                let Some(chunk) = buf.get(..n) else {
+                    eprintln!("limes watch: short read");
                     return ExitCode::from(1);
+                };
+                pending.extend_from_slice(chunk);
+                if pending.len() > MAX_PENDING_LINE {
+                    eprintln!("limes watch: line exceeds 1 MiB without a newline");
+                    return ExitCode::from(1);
+                }
+                while let Some(pos) = pending.iter().position(|byte| *byte == b'\n') {
+                    let line: Vec<u8> = pending.drain(..=pos).collect();
+                    let trimmed = match std::str::from_utf8(&line) {
+                        Ok(text) => text.trim(),
+                        Err(err) => {
+                            eprintln!("limes watch: malformed JSONL record: {err}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let record: AuditRecord = match serde_json::from_str(trimmed) {
+                        Ok(record) => record,
+                        Err(err) => {
+                            eprintln!("limes watch: malformed JSONL record: {err}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                    match record.verdict.as_str() {
+                        "ALLOW" => allow_n = allow_n.saturating_add(1),
+                        "MASK" => mask_n = mask_n.saturating_add(1),
+                        "REQUIRE_APPROVAL" => approval_n = approval_n.saturating_add(1),
+                        "DENY" => deny_n = deny_n.saturating_add(1),
+                        _ => {}
+                    }
+                    print_record(&record, !no_color);
+                    match verify_next_record(&record, expected_seq, &prev_hash, pubkey.as_ref()) {
+                        Ok(digest) => {
+                            prev_hash = digest;
+                            expected_seq = expected_seq.saturating_add(1);
+                            total = total.saturating_add(1);
+                        }
+                        Err(err) => {
+                            eprintln!("limes watch: AUDIT TAMPER DETECTED: {err}");
+                            return ExitCode::from(1);
+                        }
+                    }
                 }
             }
             Err(err) => {
@@ -99,14 +126,21 @@ pub(crate) fn cmd_watch(args: &[String]) -> ExitCode {
         "BLAKE3 CHAIN OK (pass --pubkey for Ed25519)"
     };
     println!(
-        "summary: total={} allow={} mask={} require_approval={} deny={} [{chain_status}]",
-        records.len(),
-        allow_n,
-        mask_n,
-        approval_n,
-        deny_n
+        "summary: total={total} allow={allow_n} mask={mask_n} require_approval={approval_n} deny={deny_n} [{chain_status}]",
     );
     ExitCode::SUCCESS
+}
+
+fn open_audit(path: &str, wait: bool) -> Result<File, String> {
+    loop {
+        match File::open(path) {
+            Ok(file) => return Ok(file),
+            Err(err) if wait && err.kind() == ErrorKind::NotFound => {
+                thread::sleep(Duration::from_millis(200));
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
 }
 
 fn print_record(r: &AuditRecord, color: bool) {
@@ -167,4 +201,88 @@ fn positional_arg(args: &[String]) -> Option<&str> {
         return Some(arg.as_str());
     }
     None
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::io::Write;
+
+    use ed25519_dalek::SigningKey;
+    use limes_audit::{AuditEvent, AuditLogger};
+
+    use super::*;
+
+    fn event(verdict: &str) -> AuditEvent {
+        AuditEvent {
+            timestamp_ms: 1,
+            session_id: "s".to_owned(),
+            principal_id: "p".to_owned(),
+            capability_kind: "tool".to_owned(),
+            target: "shell::bash".to_owned(),
+            phase: "before_call".to_owned(),
+            confidentiality: "PUBLIC".to_owned(),
+            integrity: "TRUSTED_USER".to_owned(),
+            verdict: verdict.to_owned(),
+            triggered_rules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn incremental_watch_detects_tamper_and_ignores_a_partial_line() {
+        let dir =
+            std::env::temp_dir().join(format!("limes-watch-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.jsonl");
+        let mut logger = AuditLogger::new(SigningKey::from_bytes(&[9_u8; 32]), b"policy");
+        let mut body = String::new();
+        for idx in 0..2_000 {
+            let verdict = if idx == 10 { "DENY" } else { "ALLOW" };
+            let record = logger.append(event(verdict), &[]).unwrap();
+            body.push_str(&serde_json::to_string(&record).unwrap());
+            body.push('\n');
+        }
+        std::fs::write(&path, &body).unwrap();
+        let pubkey = hex::encode(logger.verifying_key().to_bytes());
+        let clean = cmd_watch(&[
+            path.display().to_string(),
+            "--once".to_owned(),
+            "--no-color".to_owned(),
+            "--pubkey".to_owned(),
+            pubkey.clone(),
+        ]);
+        assert_eq!(clean, ExitCode::SUCCESS);
+
+        let mut tampered_body = String::new();
+        for (idx, line) in body.lines().enumerate() {
+            if idx == 1998 {
+                tampered_body
+                    .push_str(&line.replace("\"verdict\":\"ALLOW\"", "\"verdict\":\"DENY\""));
+            } else {
+                tampered_body.push_str(line);
+            }
+            tampered_body.push('\n');
+        }
+        std::fs::write(&path, tampered_body).unwrap();
+        let dirty = cmd_watch(&[
+            path.display().to_string(),
+            "--once".to_owned(),
+            "--no-color".to_owned(),
+            "--pubkey".to_owned(),
+            pubkey,
+        ]);
+        assert_eq!(dirty, ExitCode::from(1));
+
+        let partial = dir.join("partial.jsonl");
+        let mut file = File::create(&partial).unwrap();
+        file.write_all(b"{\"sequence\":1").unwrap();
+        let held = cmd_watch(&[
+            partial.display().to_string(),
+            "--once".to_owned(),
+            "--no-color".to_owned(),
+        ]);
+        assert_eq!(held, ExitCode::SUCCESS);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

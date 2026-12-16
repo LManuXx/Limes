@@ -155,31 +155,18 @@ impl SessionVault {
         approved_fields: &[String],
     ) -> Result<(), LimesError> {
         self.hydration_used_short = false;
+        let mut used_short = false;
         let Value::Object(map) = payload else {
             return Ok(());
         };
         for name in approved_fields {
-            let Some(slot) = map.get_mut(name) else {
-                continue;
-            };
-            let Value::String(text) = slot else {
-                continue;
-            };
-            if !VaultTokenHandle::contains_marker(text) {
+            let segments: Vec<&str> = name.split('.').filter(|part| !part.is_empty()).collect();
+            if segments.is_empty() {
                 continue;
             }
-            let handle = VaultTokenHandle::parse(text)?;
-            let Some(entry) = self.token_to_entry.get(&handle) else {
-                return Err(LimesError::InvalidVaultHandle {
-                    input: text.clone(),
-                });
-            };
-            if entry.raw_value.len() < 8 {
-                self.hydration_used_short = true;
-            }
-            let raw = entry.raw_value.clone();
-            *slot = Value::String(raw);
+            walk_hydrate(map, &segments, self, &mut used_short)?;
         }
+        self.hydration_used_short = used_short;
         Ok(())
     }
 
@@ -295,6 +282,74 @@ fn keyed_raw(key: &[u8; 32], raw: &[u8]) -> [u8; 32] {
     out
 }
 
+fn walk_hydrate(
+    map: &mut serde_json::Map<String, Value>,
+    segments: &[&str],
+    vault: &SessionVault,
+    used_short: &mut bool,
+) -> Result<(), LimesError> {
+    let Some((head, tail)) = segments.split_first() else {
+        return Ok(());
+    };
+    let Some(child) = map.get_mut(*head) else {
+        return Ok(());
+    };
+    if tail.is_empty() {
+        hydrate_leaf(child, vault, used_short)
+    } else if let Value::Array(items) = child {
+        for item in items {
+            if let Value::Object(nested) = item {
+                walk_hydrate(nested, tail, vault, used_short)?;
+            }
+        }
+        Ok(())
+    } else if let Value::Object(nested) = child {
+        walk_hydrate(nested, tail, vault, used_short)
+    } else {
+        Ok(())
+    }
+}
+
+fn hydrate_leaf(
+    slot: &mut Value,
+    vault: &SessionVault,
+    used_short: &mut bool,
+) -> Result<(), LimesError> {
+    match slot {
+        Value::String(text) => replace_token_string(text, vault, used_short).map(|_| ()),
+        Value::Array(items) => {
+            for item in items {
+                if let Value::String(text) = item {
+                    let _ = replace_token_string(text, vault, used_short)?;
+                }
+            }
+            Ok(())
+        }
+        Value::Object(_) | Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+    }
+}
+
+fn replace_token_string(
+    text: &mut String,
+    vault: &SessionVault,
+    used_short: &mut bool,
+) -> Result<bool, LimesError> {
+    if !VaultTokenHandle::contains_marker(text) {
+        return Ok(false);
+    }
+    let handle = VaultTokenHandle::parse(text)?;
+    let Some(entry) = vault.token_to_entry.get(&handle) else {
+        return Err(LimesError::InvalidVaultHandle {
+            input: text.clone(),
+        });
+    };
+    if entry.raw_value.len() < 8 {
+        *used_short = true;
+    }
+    *text = entry.raw_value.clone();
+    Ok(true)
+}
+
 fn tag_from_path(path: &FieldPath, level: ConfidentialityLevel) -> String {
     let mut last = String::new();
     for seg in path.segments() {
@@ -335,7 +390,18 @@ fn mask_path(
             if let Value::Object(map) = value
                 && let Some(child) = map.get_mut(key)
             {
-                mask_path(child, tail, replace)?;
+                let descend_array = matches!(child, Value::Array(_))
+                    && !matches!(tail.first(), Some(PathSegment::ArrayWildcard));
+                if descend_array {
+                    let Value::Array(items) = child else {
+                        return Ok(());
+                    };
+                    for item in items {
+                        mask_path(item, tail, replace)?;
+                    }
+                } else {
+                    mask_path(child, tail, replace)?;
+                }
             }
             Ok(())
         }
@@ -888,5 +954,73 @@ mod tests {
         let rendered = echo.to_string();
         assert!(!rendered.contains("4111111111111111"), "{rendered}");
         assert!(rendered.contains("$LIMES:"));
+    }
+
+    #[test]
+    fn assignment_secrets_and_nested_fields_are_masked_and_hydrated() {
+        let mut vault = vault();
+        let mut payload = json!({
+            "note": "secret=supersecret",
+            "cards": [{"pan": "4111111111111111"}],
+            "account": {"iban": "ES9121000418450200051332"}
+        });
+        let rules = [
+            HirMaskRule {
+                selector: HirMaskSelector::Fields(vec![FieldPath::parse("cards.pan").unwrap()]),
+                vault_level: ConfidentialityLevel::Secret,
+            },
+            HirMaskRule {
+                selector: HirMaskSelector::Fields(vec![FieldPath::parse("account.iban").unwrap()]),
+                vault_level: ConfidentialityLevel::Secret,
+            },
+            HirMaskRule {
+                selector: HirMaskSelector::SecretsAuto,
+                vault_level: ConfidentialityLevel::Secret,
+            },
+        ];
+        vault
+            .mask_payload(&mut payload, &rules, IntegrityLevel::Internal)
+            .unwrap();
+        let note = payload.get("note").unwrap().as_str().unwrap();
+        assert!(!note.contains("supersecret"), "{note}");
+        assert!(note.contains("$LIMES:"));
+        let pan = payload
+            .get("cards")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .first()
+            .unwrap()
+            .get("pan")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(pan.starts_with("$LIMES:"), "{pan}");
+        vault
+            .hydrate_arguments(&mut payload, &["account.iban".to_owned()])
+            .unwrap();
+        assert_eq!(
+            payload
+                .get("account")
+                .unwrap()
+                .get("iban")
+                .unwrap()
+                .as_str(),
+            Some("ES9121000418450200051332")
+        );
+        assert_eq!(
+            payload
+                .get("cards")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .first()
+                .unwrap()
+                .get("pan")
+                .unwrap()
+                .as_str(),
+            Some(pan.as_str())
+        );
     }
 }

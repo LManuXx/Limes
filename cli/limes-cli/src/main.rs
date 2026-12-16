@@ -1,5 +1,6 @@
 //! Monolithic `limes` command-line entrypoint.
 
+mod guard_state;
 mod onboarding;
 mod presets;
 mod watch_cmd;
@@ -10,6 +11,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -25,9 +27,10 @@ use limes_hir::compile_str_to_hir;
 use limes_lsp::LspServer;
 use limes_mcp::{
     DEFAULT_HTTP_READ_TIMEOUT, GatewayConfig, GatewayTopology, HttpUpstream, HttpWebhookApprover,
-    InteractiveTtyApprover, JwtEdDsaAuthenticator, LimesMetrics, McpGateway, McpUpstream,
-    PolicyWatcher, SchemaLock, StdioUpstream, WebUiApprover, WebUiState, openai_http_roundtrip,
-    run_stdio_with_upstream, serve_http_concurrent, spawn_metrics_server, spawn_web_ui,
+    InteractiveTtyApprover, JwtEdDsaAuthenticator, LimesMetrics, MAX_CONCURRENT_HTTP, McpGateway,
+    McpUpstream, PolicyWatcher, SchemaLock, StdioUpstream, WebUiApprover, WebUiState,
+    openai_http_roundtrip, read_http_request, run_stdio_with_upstream, serve_http_concurrent,
+    spawn_metrics_server, spawn_web_ui,
 };
 use limes_syntax::{format_policy, parse_policy};
 use limes_types::{ActionEnvelope, CapabilityKind, EnvelopePhase, QualifiedIdent};
@@ -68,9 +71,9 @@ fn main() -> ExitCode {
                  limes unwrap <mcp.json> [--apply]\n  \
                  limes hooks <project-dir> [--preset coding-safe]\n  \
                  limes doctor [project-dir]\n  \
-                 limes guard (--policy <path> | --preset <name>) [--tool ns::name] [--root <dir>] [--json <object> | --stdin] [--runtime interpreter]\n  \
+                 limes guard (--policy <path> | --preset <name>) [--tool ns::name] [--root <dir>] [--state-dir <dir>] [--json <object> | --stdin] [--runtime interpreter]\n  \
                  limes openai (--policy <path> | --preset <name>) [--listen 127.0.0.1:8088] [--token <secret>] [--upstream http://127.0.0.1:11434/v1/chat/completions]\n  \
-                 limes watch <audit.jsonl> [--pubkey <hex>] [--once] [--no-color]\n  \
+                 limes watch <audit.jsonl> [--pubkey <hex>] [--once] [--wait] [--no-color]\n  \
                  limes fmt <policy.limes> [--check]\n  \
                  limes verify <policy.limes|limes.toml>\n  \
                  limes compile <policy.limes|limes.toml> -o <policy.wasm>\n  \
@@ -194,11 +197,38 @@ fn cmd_guard(args: &[String]) -> ExitCode {
         }
     };
     let session = flag_value(args, "--session").unwrap_or_else(|| "hook".to_owned());
+    let state_dir = guard_state_dir(args);
+    let state_lock = if let Some(dir) = state_dir.as_ref() {
+        match guard_state::GuardSessionLock::acquire(dir, &session) {
+            Ok(lock) => Some(lock),
+            Err(err) => {
+                eprintln!("limes guard: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(lock) = state_lock.as_ref() {
+        match lock.load(engine.program().layout.total_bytes) {
+            Ok(Some(bytes)) => {
+                if let Err(err) = engine.restore_session_state(&session, &bytes) {
+                    eprintln!("limes guard: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("limes guard: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |dur| u64::try_from(dur.as_millis()).unwrap_or(u64::MAX));
     let outcome = engine.evaluate_call(ActionEnvelope {
-        session_id: session,
+        session_id: session.clone(),
         principal_id: "hook".to_owned(),
         sequence_no: 1,
         timestamp_ms: now,
@@ -207,6 +237,8 @@ fn cmd_guard(args: &[String]) -> ExitCode {
         phase: EnvelopePhase::BeforeCall,
         payload,
         is_error: false,
+        trusted_text: String::new(),
+        host_grant: false,
     });
     if let Some(mut violation) = outcome.violation {
         if violation.remediation_hint.is_none() {
@@ -218,10 +250,28 @@ fn cmd_guard(args: &[String]) -> ExitCode {
         println!("{{\"verdict\":\"{}\"}}", outcome.verdict);
     }
     if outcome.verdict.is_permitted_inline() {
+        if let Some(lock) = state_lock.as_ref()
+            && let Some(bytes) = engine.copy_session_state(&session)
+            && let Err(err) = lock.store(&bytes)
+        {
+            eprintln!("limes guard: {err}");
+            return ExitCode::from(1);
+        }
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
     }
+}
+
+fn guard_state_dir(args: &[String]) -> Option<std::path::PathBuf> {
+    if let Some(dir) = flag_value(args, "--state-dir") {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    flag_value(args, "--policy").and_then(|policy| {
+        std::path::Path::new(&policy)
+            .parent()
+            .map(|parent| parent.join("state"))
+    })
 }
 
 fn cmd_openai(args: &[String]) -> ExitCode {
@@ -265,7 +315,7 @@ fn cmd_openai(args: &[String]) -> ExitCode {
         eprintln!("limes openai: {err}");
         return ExitCode::from(1);
     }
-    let mut engine = match LimesEngine::from_hir(
+    let engine = match LimesEngine::from_hir(
         &hir,
         SigningKey::from_bytes(&key_bytes),
         PrincipalBudgetStore::memory(),
@@ -290,18 +340,49 @@ fn cmd_openai(args: &[String]) -> ExitCode {
             .map_or(listen, |addr| addr.to_string())
     );
     eprintln!("limes openai bearer token: {token}");
+    let engine = Arc::new(Mutex::new(engine));
+    let token = Arc::new(token);
+    let upstream = Arc::new(upstream);
+    let active = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         let Ok(mut stream) = conn else {
             continue;
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let mut buf = [0_u8; 65_536];
-        let Ok(n) = stream.read(&mut buf) else {
+        let prev = active.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_HTTP {
+            let _ = active.fetch_sub(1, Ordering::AcqRel);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
             continue;
-        };
-        let raw = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
-        let response = openai_http_roundtrip(&mut engine, &raw, &token, upstream.as_deref());
-        let _ = stream.write_all(response.as_bytes());
+        }
+        let engine = Arc::clone(&engine);
+        let token = Arc::clone(&token);
+        let upstream = Arc::clone(&upstream);
+        let active = Arc::clone(&active);
+        let _ = thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+            let response = match read_http_request(&mut stream) {
+                Ok(bytes) => {
+                    let raw = String::from_utf8_lossy(&bytes);
+                    let Ok(mut engine) = engine.lock() else {
+                        let _ = active.fetch_sub(1, Ordering::AcqRel);
+                        return;
+                    };
+                    openai_http_roundtrip(&mut engine, &raw, &token, upstream.as_deref())
+                }
+                Err(err) => {
+                    let body = format!("{{\"error\":{err:?}}}");
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+            };
+            let _ = stream.write_all(response.as_bytes());
+            let _ = active.fetch_sub(1, Ordering::AcqRel);
+        });
     }
     ExitCode::SUCCESS
 }
@@ -543,6 +624,11 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
     let shadow = proxy_args.iter().any(|a| a == "--shadow");
+    if shadow {
+        eprintln!(
+            "limes proxy: --shadow does not block; calls the policy would deny are forwarded to the upstream"
+        );
+    }
     let shadow_out = flag_value(proxy_args, "--shadow-out");
     let shadow_lock = flag_value(proxy_args, "--shadow-lock");
     if (shadow_out.is_some() || shadow_lock.is_some()) && !shadow {
@@ -851,8 +937,29 @@ fn cmd_proxy(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+    } else if watch_policy {
+        let Some(ref policy_path) = policy else {
+            eprintln!("limes proxy: --watch-policy requires --policy <path>");
+            return ExitCode::from(2);
+        };
+        let mut watcher = match PolicyWatcher::new(policy_path) {
+            Ok(watcher) => watcher,
+            Err(err) => {
+                eprintln!("limes proxy: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        run_stdio_with_upstream(&mut gateway, upstream.as_mut(), |gw| {
+            match watcher.poll_reload(gw) {
+                Ok(true) => eprintln!("limes proxy: policy hot-reloaded"),
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!("limes proxy: hot-reload failed (kept previous policy): {err}");
+                }
+            }
+        })
     } else {
-        run_stdio_with_upstream(&mut gateway, upstream.as_mut())
+        run_stdio_with_upstream(&mut gateway, upstream.as_mut(), |_| {})
     };
     if let Err(err) = run_result {
         eprintln!("limes proxy: {err}");
@@ -1265,9 +1372,15 @@ fn guard_remediation_hint(rule_id: &str) -> Option<String> {
                 .to_owned(),
         );
     }
-    if rule_id.contains("SensitiveDotfiles") {
+    if rule_id.contains("SensitiveDotfiles") || rule_id.contains("Secrets") {
         return Some(
-            "Secret and key files (.env*, SSH keys, .git/config, *.pem, *.key) cannot be read or modified by the agent."
+            "Secret and key files (.env*, SSH keys, .git/config, *.pem, *.key) cannot be read or modified. rg, grep, and find need an explicit non-secret file."
+                .to_owned(),
+        );
+    }
+    if rule_id.contains("StatefulBudget") || rule_id.contains("session shell") {
+        return Some(
+            "This session has used its shell-call budget. Start a fresh session or narrow the command."
                 .to_owned(),
         );
     }

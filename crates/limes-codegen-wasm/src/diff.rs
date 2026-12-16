@@ -127,6 +127,8 @@ fn envelope(
         phase,
         payload,
         is_error,
+        trusted_text: String::new(),
+        host_grant: false,
     }
 }
 

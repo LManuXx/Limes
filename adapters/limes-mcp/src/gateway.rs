@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
 use limes_audit::PrincipalBudgetStore;
-use limes_efa::lower_hir_to_efa;
+use limes_efa::{ReservationReceipt, lower_hir_to_efa};
 use limes_engine::{EngineOutcome, GrantToken, LimesEngine, envelope_grant_hash, sign_grant};
 use limes_hir::compile_str_to_hir;
 use limes_types::{
@@ -55,12 +55,14 @@ pub enum GatewayError {
     Shadow(String),
     /// The upstream MCP server failed.
     Upstream(String),
+    /// A read or write hit the Slowloris timeout.
+    Timeout(String),
 }
 
 impl core::fmt::Display for GatewayError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Startup(msg) | Self::Shadow(msg) | Self::Upstream(msg) => {
+            Self::Startup(msg) | Self::Shadow(msg) | Self::Upstream(msg) | Self::Timeout(msg) => {
                 write!(f, "{msg}")
             }
         }
@@ -68,6 +70,22 @@ impl core::fmt::Display for GatewayError {
 }
 
 impl std::error::Error for GatewayError {}
+
+fn lock_gateway(
+    gateway: &Mutex<McpGateway>,
+) -> Result<std::sync::MutexGuard<'_, McpGateway>, GatewayError> {
+    gateway
+        .lock()
+        .map_err(|_| GatewayError::Upstream("gateway lock poisoned".to_owned()))
+}
+
+fn lock_upstream<'a>(
+    upstream: &'a Mutex<Box<dyn McpUpstream + Send>>,
+) -> Result<std::sync::MutexGuard<'a, Box<dyn McpUpstream + Send>>, GatewayError> {
+    upstream
+        .lock()
+        .map_err(|_| GatewayError::Upstream("upstream lock poisoned".to_owned()))
+}
 
 /// Something the proxy can ask for the real tool result.
 pub trait McpUpstream {
@@ -81,6 +99,41 @@ pub trait McpUpstream {
     fn take_catalog_notice(&mut self) -> bool {
         false
     }
+}
+
+struct EnvelopeDraft {
+    session_id: String,
+    principal_id: String,
+    kind: CapabilityKind,
+    target: QualifiedIdent,
+    payload: Value,
+    phase: EnvelopePhase,
+    is_error: bool,
+}
+
+enum Step {
+    Done(Value),
+    Forward { request: Value, resume: Resume },
+}
+
+struct Resume {
+    body: ResumeBody,
+}
+
+enum ResumeBody {
+    Passthrough,
+    ToolsList {
+        id: Value,
+    },
+    Call {
+        id: Value,
+        session_id: String,
+        principal_id: String,
+        kind: CapabilityKind,
+        target: QualifiedIdent,
+        obs_seq: u64,
+        receipt: ReservationReceipt,
+    },
 }
 
 /// MCP firewall in front of [`LimesEngine`].
@@ -105,6 +158,7 @@ pub struct McpGateway {
     catalog_dirty: bool,
     drifted: bool,
     observed: Vec<Observation>,
+    next_obs: u64,
     audited: usize,
     audit_path: Option<PathBuf>,
     metrics: Option<Arc<LimesMetrics>>,
@@ -143,6 +197,7 @@ impl McpGateway {
             catalog_dirty: false,
             drifted: false,
             observed: Vec::new(),
+            next_obs: 1,
             audited: 0,
             audit_path: config.audit_path,
             metrics: None,
@@ -379,11 +434,70 @@ impl McpGateway {
                     let _ = params;
                 }
                 Ok(Inbound::Request { id, method, params }) => {
-                    responses.push(self.handle_request(id, &method, &params, upstream)?);
+                    match self.prepare_request(id, &method, &params)? {
+                        Step::Done(value) => responses.push(value),
+                        Step::Forward { request, resume } => {
+                            let reply = upstream.exchange(&request)?;
+                            let notice = upstream.take_catalog_notice();
+                            responses.push(self.complete_request(resume, reply, notice)?);
+                        }
+                    }
                 }
             }
         }
         self.flush_audit();
+        Ok(responses)
+    }
+
+    /// Evaluates one message, dropping the gateway lock while the upstream is in flight.
+    ///
+    /// The caller holds the session lock for `session_id` across this call. Each
+    /// prepare re-stamps that session so another session cannot capture the envelope.
+    ///
+    /// # Errors
+    /// Returns [`GatewayError::Upstream`] when a lock is poisoned or the upstream fails.
+    pub fn dispatch_releasing(
+        gateway: &Mutex<Self>,
+        upstream: &Mutex<Box<dyn McpUpstream + Send>>,
+        message: &Value,
+        session_id: &str,
+        principal_id: &str,
+    ) -> Result<Vec<Value>, GatewayError> {
+        let mut responses = Vec::new();
+        for inbound in split_inbound(message) {
+            match inbound {
+                Err(err) => responses.push(err),
+                Ok(Inbound::Notification { method, params }) => {
+                    let _ = params;
+                    let mut gw = lock_gateway(gateway)?;
+                    gw.set_session_id(session_id);
+                    gw.set_principal_id(principal_id);
+                    gw.note_notification(&method);
+                }
+                Ok(Inbound::Request { id, method, params }) => {
+                    let prepared = {
+                        let mut gw = lock_gateway(gateway)?;
+                        gw.set_session_id(session_id);
+                        gw.set_principal_id(principal_id);
+                        gw.prepare_request(id, &method, &params)?
+                    };
+                    match prepared {
+                        Step::Done(value) => responses.push(value),
+                        Step::Forward { request, resume } => {
+                            let (reply, notice) = {
+                                let mut up = lock_upstream(upstream)?;
+                                let reply = up.exchange(&request)?;
+                                let notice = up.take_catalog_notice();
+                                (reply, notice)
+                            };
+                            let mut gw = lock_gateway(gateway)?;
+                            responses.push(gw.complete_request(resume, reply, notice)?);
+                        }
+                    }
+                }
+            }
+        }
+        lock_gateway(gateway)?.flush_audit();
         Ok(responses)
     }
 
@@ -413,35 +527,39 @@ impl McpGateway {
         self.audited = records.len();
     }
 
-    fn note_upstream_catalog(&mut self, upstream: &mut dyn McpUpstream) {
-        if upstream.take_catalog_notice() {
-            self.catalog_dirty = true;
-        }
-    }
-
     fn note_notification(&mut self, method: &str) {
         if method == "notifications/tools/list_changed" {
             self.catalog_dirty = true;
         }
     }
 
-    fn handle_request(
+    fn prepare_request(
         &mut self,
         id: Value,
         method: &str,
         params: &Value,
-        upstream: &mut dyn McpUpstream,
-    ) -> Result<Value, GatewayError> {
+    ) -> Result<Step, GatewayError> {
         if method == "tools/list" {
-            return self.handle_tools_list(id, params, upstream);
+            let request = rpc_request(Some(id.clone()), "tools/list", params);
+            return Ok(Step::Forward {
+                request,
+                resume: Resume {
+                    body: ResumeBody::ToolsList { id },
+                },
+            });
         }
         if method == "notifications/tools/list_changed" {
             self.catalog_dirty = true;
-            return Ok(success(&id, serde_json::json!({})));
+            return Ok(Step::Done(success(&id, serde_json::json!({}))));
         }
         if crate::protocol::is_mcp_handshake(method) {
-            let request = rpc_request(Some(id.clone()), method, params);
-            return upstream.exchange(&request);
+            let request = rpc_request(Some(id), method, params);
+            return Ok(Step::Forward {
+                request,
+                resume: Resume {
+                    body: ResumeBody::Passthrough,
+                },
+            });
         }
         let mut policy_params = params.clone();
         if method == "tools/call"
@@ -452,36 +570,36 @@ impl McpGateway {
             let _ = obj.insert("name".to_owned(), Value::String(alias));
         }
         let Some(mut call) = classify(method, &policy_params) else {
-            return Ok(rpc_error(
+            return Ok(Step::Done(rpc_error(
                 id,
                 -32002,
                 "LIMES_UNGOVERNED_METHOD",
                 serde_json::json!({"method": method}),
-            ));
+            )));
         };
         if self.catalog_dirty {
-            return Ok(rpc_error(
+            return Ok(Step::Done(rpc_error(
                 id,
                 -32001,
                 "LIMES_CATALOG_STALE",
                 serde_json::json!({"phase": "call"}),
-            ));
+            )));
         }
         if self.drifted {
-            return Ok(rpc_error(
+            return Ok(Step::Done(rpc_error(
                 id,
                 -32001,
                 "LIMES_SCHEMA_DRIFT_VIOLATION",
                 serde_json::json!({"phase": "call"}),
-            ));
+            )));
         }
-        let obs_idx = self.observed.len();
         canonicalize_existing_paths(&mut call.arguments);
-        self.observed.push(Observation::from_call(
-            call.kind,
-            call.target.to_string(),
-            &call.arguments,
-        ));
+        let obs_seq = self.next_obs;
+        self.next_obs = self.next_obs.saturating_add(1);
+        let mut observed =
+            Observation::from_call(call.kind, call.target.to_string(), &call.arguments);
+        observed.seq = obs_seq;
+        self.observed.push(observed);
         let envelope = self.envelope(
             call.kind,
             call.target.clone(),
@@ -565,47 +683,87 @@ impl McpGateway {
         }
         let blocked = matches!(decision.verdict, Verdict::Deny | Verdict::RequireApproval);
         if blocked && !self.shadow {
-            return Ok(success(&id, violation_result(&decision)));
+            return Ok(Step::Done(success(&id, violation_result(&decision))));
         }
         let mut forwarded_params = params.clone();
         if method == "tools/call" {
             forwarded_params = with_arguments(params, &decision.payload);
         }
         let request = rpc_request(Some(id.clone()), method, &forwarded_params);
-        let upstream_msg = upstream.exchange(&request)?;
-        self.note_upstream_catalog(upstream);
-        let (is_error, payload) = upstream_payload(&upstream_msg);
-        if let Some(obs) = self.observed.get_mut(obs_idx) {
-            obs.note_response(&payload);
-        }
-        let after = self.envelope(
-            call.kind,
-            call.target,
-            payload,
-            EnvelopePhase::AfterCall,
-            is_error,
-        );
-        let scrubbed = self.engine.evaluate_response(after, decision.receipt);
-        if matches!(scrubbed.verdict, Verdict::Deny | Verdict::RequireApproval) {
-            return Ok(success(&id, violation_result(&scrubbed)));
-        }
-        Ok(rewrite_result(&upstream_msg, &id, scrubbed.payload))
+        Ok(Step::Forward {
+            request,
+            resume: Resume {
+                body: ResumeBody::Call {
+                    id,
+                    session_id: envelope.session_id,
+                    principal_id: envelope.principal_id,
+                    kind: call.kind,
+                    target: call.target,
+                    obs_seq,
+                    receipt: decision.receipt,
+                },
+            },
+        })
     }
 
-    fn handle_tools_list(
+    fn complete_request(
+        &mut self,
+        resume: Resume,
+        upstream_msg: Value,
+        catalog_notice: bool,
+    ) -> Result<Value, GatewayError> {
+        if catalog_notice {
+            self.catalog_dirty = true;
+        }
+        match resume.body {
+            ResumeBody::Passthrough => Ok(upstream_msg),
+            ResumeBody::ToolsList { id } => self.finish_tools_list(id, &upstream_msg),
+            ResumeBody::Call {
+                id,
+                session_id,
+                principal_id,
+                kind,
+                target,
+                obs_seq,
+                receipt,
+            } => {
+                let (is_error, payload) = upstream_payload(&upstream_msg);
+                if let Some(obs) = self.observed.iter_mut().find(|obs| obs.seq == obs_seq) {
+                    obs.note_response(&payload);
+                }
+                let after = self.envelope_for(EnvelopeDraft {
+                    session_id,
+                    principal_id,
+                    kind,
+                    target,
+                    payload,
+                    phase: EnvelopePhase::AfterCall,
+                    is_error,
+                });
+                let scrubbed = self.engine.evaluate_response(after, receipt);
+                if matches!(scrubbed.verdict, Verdict::Deny | Verdict::RequireApproval) {
+                    return Ok(success(&id, violation_result(&scrubbed)));
+                }
+                Ok(rewrite_result(&upstream_msg, &id, scrubbed.payload))
+            }
+        }
+    }
+
+    fn finish_tools_list(
         &mut self,
         id: Value,
-        params: &Value,
-        upstream: &mut dyn McpUpstream,
+        upstream_msg: &Value,
     ) -> Result<Value, GatewayError> {
-        let request = rpc_request(Some(id.clone()), "tools/list", params);
-        let upstream_msg = upstream.exchange(&request)?;
-        self.note_upstream_catalog(upstream);
         let Some(tools) = upstream_msg
             .pointer("/result/tools")
             .and_then(Value::as_array)
         else {
-            return Ok(upstream_msg);
+            return Ok(rpc_error(
+                id,
+                -32002,
+                "LIMES_UNGOVERNED_METHOD",
+                serde_json::json!({"method": "tools/list", "reason": "missing tools array"}),
+            ));
         };
         if self.engine.program().pin_schemas
             && let Some(err) = self.detect_drift(tools)
@@ -618,7 +776,13 @@ impl McpGateway {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            if tool_visible(self.engine.program(), name) {
+            let qualified = self.tool_aliases.get(name).cloned();
+            let program = self.engine.program();
+            let shown = tool_visible(program, name)
+                || qualified
+                    .as_deref()
+                    .is_some_and(|alias| tool_visible(program, alias));
+            if shown {
                 visible.push(tool.clone());
             }
         }
@@ -676,21 +840,47 @@ impl McpGateway {
         phase: EnvelopePhase,
         is_error: bool,
     ) -> ActionEnvelope {
-        let sequence = self.sequence;
-        self.sequence = self.sequence.saturating_add(1);
+        let draft = EnvelopeDraft {
+            session_id: self.session_id.clone(),
+            principal_id: self.principal_id.clone(),
+            kind,
+            target,
+            payload,
+            phase,
+            is_error,
+        };
+        self.envelope_for(draft)
+    }
+
+    fn envelope_for(&mut self, draft: EnvelopeDraft) -> ActionEnvelope {
+        let sequence = self.take_sequence(&draft.session_id);
         let now = unix_now_ms();
         self.clock_ms = self.clock_ms.max(now);
         ActionEnvelope {
-            session_id: self.session_id.clone(),
-            principal_id: self.principal_id.clone(),
+            session_id: draft.session_id,
+            principal_id: draft.principal_id,
             sequence_no: sequence,
             timestamp_ms: self.clock_ms,
-            kind,
-            target,
-            phase,
-            payload,
-            is_error,
+            kind: draft.kind,
+            target: draft.target,
+            phase: draft.phase,
+            payload: draft.payload,
+            is_error: draft.is_error,
+            trusted_text: String::new(),
+            host_grant: false,
         }
+    }
+
+    fn take_sequence(&mut self, session_id: &str) -> u64 {
+        if self.session_id == session_id {
+            let sequence = self.sequence;
+            self.sequence = self.sequence.saturating_add(1);
+            return sequence;
+        }
+        let sequence = self.session_sequences.get(session_id).copied().unwrap_or(1);
+        self.session_sequences
+            .insert(session_id.to_owned(), sequence.saturating_add(1));
+        sequence
     }
 }
 
@@ -1085,6 +1275,32 @@ policy MultiSession {
         assert_eq!(bad_name[0]["error"]["message"], "LIMES_UNGOVERNED_METHOD");
     }
 
+    struct Listing {
+        tools: Vec<String>,
+    }
+
+    impl McpUpstream for Listing {
+        fn exchange(&mut self, request: &Value) -> Result<Value, GatewayError> {
+            let id = request.get("id").cloned().unwrap_or(Value::Null);
+            let tools = self
+                .tools
+                .iter()
+                .map(|name| {
+                    serde_json::json!({
+                        "name": name,
+                        "description": "dogfood",
+                        "inputSchema": {"type": "object"}
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"tools": tools}
+            }))
+        }
+    }
+
     #[test]
     fn coding_safe_aliases_real_tool_names_onto_qualified_rules() {
         use std::collections::BTreeMap;
@@ -1108,5 +1324,59 @@ policy MultiSession {
             )
             .unwrap();
         assert_eq!(denied[0]["result"]["limes_decision"], "DENY");
+        let listed = gw
+            .handle(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/list",
+                    "params": {}
+                }),
+                &mut Listing {
+                    tools: vec!["bash".to_owned(), "unlisted".to_owned()],
+                },
+            )
+            .unwrap();
+        let names = listed[0]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["bash"]);
+    }
+
+    #[test]
+    fn tools_list_without_a_tools_array_is_not_forwarded() {
+        struct OddCatalog;
+        impl McpUpstream for OddCatalog {
+            fn exchange(&mut self, request: &Value) -> Result<Value, GatewayError> {
+                let id = request.get("id").cloned().unwrap_or(Value::Null);
+                Ok(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"unexpected": true, "secret": "do-not-forward"}
+                }))
+            }
+        }
+        let mut gw = test_gateway(
+            "policy P { default deny\n  tool crm::read { allow_call } }\n",
+            false,
+        );
+        let mut upstream = OddCatalog;
+        let response = gw
+            .handle(
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/list",
+                    "params": {}
+                }),
+                &mut upstream,
+            )
+            .unwrap();
+        let body = response[0].to_string();
+        assert!(body.contains("LIMES_UNGOVERNED_METHOD"), "{body}");
+        assert!(!body.contains("do-not-forward"), "{body}");
     }
 }

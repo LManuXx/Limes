@@ -160,6 +160,21 @@ policy CodingSafePreset version "1.0" {
       message "LIMES: shell command references a path outside /workspace."
   }
 
+  rule DenyShellSecrets {
+    deny tool shell::exec(cmd)
+      when not shell_no_secret_exposure(cmd)
+      message "LIMES: shell command would read a secret file, or rg/grep/find has no explicit non-secret file."
+  }
+
+  rule DenyBashSecrets {
+    deny tool shell::bash(command)
+      when not shell_no_secret_exposure(command)
+      message "LIMES: shell command would read a secret file, or rg/grep/find has no explicit non-secret file."
+  }
+
   limit count(shell::exec) <= 50 per session
     message "LIMES: session shell invocation limit reached."
+
+  limit count(shell::bash) <= 50 per session
+    message "LIMES: session shell invocation limit reached. The hook counts the call before execution; result masking stays on the MCP proxy."
 }

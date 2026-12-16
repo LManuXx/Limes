@@ -656,6 +656,9 @@ fn classify_word(word: &str) -> TokenKind {
         "shell_no_subshell" => TokenKind::Builtin(BuiltinFn::ShellNoSubshell),
         "shell_no_network" => TokenKind::Builtin(BuiltinFn::ShellNoNetwork),
         "shell_paths_within" => TokenKind::Builtin(BuiltinFn::ShellPathsWithin),
+        "shell_no_secret_exposure" => TokenKind::Builtin(BuiltinFn::ShellNoSecretExposure),
+        "in_trusted_text" => TokenKind::Builtin(BuiltinFn::InTrustedText),
+        "arg_present" => TokenKind::Builtin(BuiltinFn::ArgPresent),
         other => TokenKind::Ident(other.to_owned()),
     }
 }

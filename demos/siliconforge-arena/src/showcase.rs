@@ -174,6 +174,8 @@ fn tap(
         phase: EnvelopePhase::BeforeCall,
         payload,
         is_error: false,
+        trusted_text: String::new(),
+        host_grant: false,
     };
     let started = Instant::now();
     let outcome = engine.evaluate_call(envelope);

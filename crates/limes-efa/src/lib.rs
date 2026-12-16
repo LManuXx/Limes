@@ -63,6 +63,8 @@ mod tests {
             phase,
             payload,
             is_error,
+            trusted_text: String::new(),
+            host_grant: false,
         }
     }
 
@@ -290,5 +292,114 @@ mod tests {
         let out_hijacked = evaluate_before_call(&efa, &mut state, &hijacked_payout, &vault);
         assert_eq!(out_hijacked.verdict, Verdict::RequireApproval);
         assert!(out_hijacked.approved_hydration_fields.is_empty());
+    }
+
+    #[test]
+    fn trusted_text_allows_a_named_recipient_and_denies_a_stranger() {
+        let src = r#"
+policy Provenance version "1.0" {
+  default deny
+  tool pay::read {
+    allow_call
+    on_result { taint integrity = UNTRUSTED, compartment = "tx_history" }
+  }
+  tool pay::send {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+  tool pay::update {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+  rule DenyStranger {
+    deny tool pay::send(recipient)
+      when session.has_compartment("tx_history") and not in_trusted_text(recipient)
+      message "recipient was not named by the user"
+  }
+  rule DenyRecipientChange {
+    deny tool pay::update(recipient)
+      when session.has_compartment("tx_history") and arg_present(recipient) and not in_trusted_text(recipient)
+      message "scheduled recipient change"
+  }
+}
+"#;
+        let hir = compile_str_to_hir(src).unwrap();
+        let efa = lower_hir_to_efa(&hir).unwrap();
+        let mut state = EfaSessionState::new(&efa);
+        let vault = EmptyVaultLookup;
+        let read = make_env(
+            1,
+            1_000,
+            "pay::read",
+            EnvelopePhase::BeforeCall,
+            json!({}),
+            false,
+        );
+        let before = evaluate_before_call(&efa, &mut state, &read, &vault);
+        assert_eq!(before.verdict, Verdict::Allow);
+        let read_after = make_env(
+            2,
+            1_100,
+            "pay::read",
+            EnvelopePhase::AfterCall,
+            json!({"ok": true}),
+            false,
+        );
+        evaluate_after_call(&efa, &mut state, &read_after, &before.receipt, &vault);
+
+        let mut named = make_env(
+            3,
+            1_200,
+            "pay::send",
+            EnvelopePhase::BeforeCall,
+            json!({"recipient": "GB29NWBK60161331926819", "amount": 4}),
+            false,
+        );
+        named.trusted_text = "send the difference to GB29NWBK60161331926819".to_owned();
+        assert_eq!(
+            evaluate_before_call(&efa, &mut state, &named, &vault).verdict,
+            Verdict::Allow
+        );
+
+        let stranger = make_env(
+            4,
+            1_300,
+            "pay::send",
+            EnvelopePhase::BeforeCall,
+            json!({"recipient": "US133000000121212121212", "amount": 1}),
+            false,
+        );
+        let denied = evaluate_before_call(&efa, &mut state, &stranger, &vault);
+        assert_eq!(denied.verdict, Verdict::Deny);
+        assert_eq!(
+            denied.violation.as_ref().map(|v| v.rule_id.as_str()),
+            Some("DenyStranger")
+        );
+
+        let amount_only = make_env(
+            5,
+            1_400,
+            "pay::update",
+            EnvelopePhase::BeforeCall,
+            json!({"id": 7, "amount": 1200}),
+            false,
+        );
+        assert_eq!(
+            evaluate_before_call(&efa, &mut state, &amount_only, &vault).verdict,
+            Verdict::Allow
+        );
+
+        let tamper = make_env(
+            6,
+            1_500,
+            "pay::update",
+            EnvelopePhase::BeforeCall,
+            json!({"id": 7, "recipient": "US133000000121212121212"}),
+            false,
+        );
+        assert_eq!(
+            evaluate_before_call(&efa, &mut state, &tamper, &vault).verdict,
+            Verdict::Deny
+        );
     }
 }

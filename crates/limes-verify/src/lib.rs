@@ -183,6 +183,8 @@ mod tests {
                 phase: EnvelopePhase::BeforeCall,
                 payload: step.call_args.clone(),
                 is_error: false,
+                trusted_text: String::new(),
+                host_grant: false,
             };
             let out = evaluate_before_call(&efa, &mut sim_state, &before_env, &EmptyVaultLookup);
             assert_eq!(out.verdict, Verdict::Allow);

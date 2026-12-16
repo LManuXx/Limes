@@ -455,6 +455,8 @@ fn derive_ephemeral_signing_key(handle: u64, policy_source: &str) -> SigningKey 
         phase: EnvelopePhase::BeforeCall,
         payload: json!({ "policy_source": policy_source }),
         is_error: false,
+        trusted_text: String::new(),
+        host_grant: false,
     };
     let bytes = envelope_grant_hash(&synthetic);
     SigningKey::from_bytes(&bytes)
@@ -544,6 +546,8 @@ mod tests {
             phase: EnvelopePhase::BeforeCall,
             payload,
             is_error: false,
+            trusted_text: String::new(),
+            host_grant: false,
         }
     }
 
@@ -558,6 +562,8 @@ mod tests {
             phase: EnvelopePhase::AfterCall,
             payload,
             is_error,
+            trusted_text: String::new(),
+            host_grant: false,
         }
     }
 

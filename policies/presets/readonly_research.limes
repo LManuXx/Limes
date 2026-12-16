@@ -44,7 +44,7 @@ policy ReadonlyResearchPreset version "1.0" {
 
   rule BlockLocalSsrfHosts {
     deny tool web::fetch(url)
-      when url_host(url) in ["localhost", "127.0.0.1", "0.0.0.0", "169.254.169.254", "[::1]"]
+      when url_host(url) in ["localhost", "127.0.0.1", "127.0.0.2", "127.0.0.0", "0.0.0.0", "169.254.169.254", "[::1]"]
       message "LIMES: loopback and metadata SSRF hosts are forbidden."
   }
 

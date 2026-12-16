@@ -240,6 +240,8 @@ pub extern "C" fn proxy_on_http_request_body(
             phase: EnvelopePhase::BeforeCall,
             payload: arguments,
             is_error: false,
+            trusted_text: String::new(),
+            host_grant: false,
         };
 
         let state = sessions
@@ -326,6 +328,8 @@ pub extern "C" fn proxy_on_http_response_body(
             phase: EnvelopePhase::AfterCall,
             payload: body_value,
             is_error,
+            trusted_text: String::new(),
+            host_grant: false,
         };
         if let Some(state) = sessions.get_mut(&pending.session_id) {
             evaluate_after_call(

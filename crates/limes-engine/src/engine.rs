@@ -530,6 +530,21 @@ impl LimesEngine {
         self.audit.anchor()
     }
 
+    fn submit_host_grant(&mut self, envelope: &ActionEnvelope) -> bool {
+        let envelope_hash = envelope_grant_hash(envelope);
+        let signature = self.audit.sign_message(&grant_message_parts(
+            &envelope.session_id,
+            envelope.sequence_no,
+            &envelope_hash,
+        ));
+        self.submit_grant(GrantToken {
+            session_id: envelope.session_id.clone(),
+            sequence_no: envelope.sequence_no,
+            envelope_hash,
+            signature: signature.to_bytes(),
+        })
+    }
+
     /// Stores a grant until a matching `evaluate_call` consumes it.
     ///
     /// Returns `false` when this exact signature was already submitted or consumed.
@@ -589,6 +604,61 @@ impl LimesEngine {
         }
         session.grants.push(grant);
         true
+    }
+
+    /// Copies the raw session image after at least one evaluation.
+    ///
+    /// `None` when `session_id` has not been created yet.
+    #[must_use]
+    pub fn copy_session_state(&self, session_id: &str) -> Option<Vec<u8>> {
+        self.sessions
+            .get(session_id)
+            .map(|session| session.state.clone())
+    }
+
+    /// Replaces the session image used by the next `evaluate_call`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError::InvalidModule`] when `bytes` is not this program's
+    /// session image (length, magic, or ABI version).
+    pub fn restore_session_state(
+        &mut self,
+        session_id: &str,
+        bytes: &[u8],
+    ) -> Result<(), EngineError> {
+        if bytes.len() != self.program.layout.total_bytes {
+            return Err(EngineError::InvalidModule(
+                "session state length does not match this policy".to_owned(),
+            ));
+        }
+        let magic = bytes.get(..4).ok_or_else(|| {
+            EngineError::InvalidModule("session state is shorter than the ABI header".to_owned())
+        })?;
+        let mut magic_bytes = [0_u8; 4];
+        magic_bytes.copy_from_slice(magic);
+        if u32::from_le_bytes(magic_bytes) != limes_efa::WASM_ABI_MAGIC {
+            return Err(EngineError::InvalidModule(
+                "session state magic does not match".to_owned(),
+            ));
+        }
+        let version = bytes.get(4..6).ok_or_else(|| {
+            EngineError::InvalidModule("session state is shorter than the ABI header".to_owned())
+        })?;
+        let mut version_bytes = [0_u8; 2];
+        version_bytes.copy_from_slice(version);
+        if u16::from_le_bytes(version_bytes) != limes_efa::WASM_ABI_VERSION {
+            return Err(EngineError::InvalidModule(
+                "session state ABI version does not match".to_owned(),
+            ));
+        }
+        self.ensure_session(session_id);
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return Err(EngineError::InvalidModule(
+                "session could not be created".to_owned(),
+            ));
+        };
+        session.state = bytes.to_vec();
+        Ok(())
     }
 
     /// Returns the current ambient [`SecurityLabel`] for `session_id`, if initialized.
@@ -719,8 +789,12 @@ impl LimesEngine {
 
     /// Evaluates an outbound call: WASM reserve, optional hydration, audit.
     #[must_use]
-    pub fn evaluate_call(&mut self, envelope: ActionEnvelope) -> EngineOutcome {
+    pub fn evaluate_call(&mut self, mut envelope: ActionEnvelope) -> EngineOutcome {
+        cap_trusted_text(&mut envelope.trusted_text);
         self.ensure_session(&envelope.session_id);
+        if envelope.host_grant {
+            let _accepted = self.submit_host_grant(&envelope);
+        }
         if let Some(session) = self.sessions.get_mut(&envelope.session_id) {
             session.last_activity_ms = envelope.timestamp_ms;
             session.last_principal_id = envelope.principal_id.clone();
@@ -1451,6 +1525,18 @@ const fn integ_from_u8(val: u8) -> IntegrityLevel {
     }
 }
 
+fn cap_trusted_text(text: &mut String) {
+    const MAX_TRUSTED_BYTES: usize = 16_384;
+    if text.len() <= MAX_TRUSTED_BYTES {
+        return;
+    }
+    let mut end = MAX_TRUSTED_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    text.truncate(end);
+}
+
 fn grant_fingerprint(grant: &GrantToken) -> [u8; 32] {
     *blake3::hash(&grant.signature).as_bytes()
 }
@@ -1675,6 +1761,8 @@ mod tests {
             phase,
             payload,
             is_error: false,
+            trusted_text: String::new(),
+            host_grant: false,
         }
     }
 
@@ -2211,6 +2299,8 @@ policy ReloadV2 version "1.0" {
             phase: EnvelopePhase::BeforeCall,
             payload: json!({"amount": 80.0}),
             is_error: false,
+            trusted_text: String::new(),
+            host_grant: false,
         });
         assert_eq!(c1.verdict, Verdict::Allow);
         let _ = engine.evaluate_response(
@@ -2224,6 +2314,8 @@ policy ReloadV2 version "1.0" {
                 phase: EnvelopePhase::AfterCall,
                 payload: json!({}),
                 is_error: false,
+                trusted_text: String::new(),
+                host_grant: false,
             },
             c1.receipt,
         );
@@ -2237,6 +2329,8 @@ policy ReloadV2 version "1.0" {
             phase: EnvelopePhase::BeforeCall,
             payload: json!({}),
             is_error: false,
+            trusted_text: String::new(),
+            host_grant: false,
         });
         let _ = engine.evaluate_response(
             ActionEnvelope {
@@ -2249,6 +2343,8 @@ policy ReloadV2 version "1.0" {
                 phase: EnvelopePhase::AfterCall,
                 payload: json!({}),
                 is_error: false,
+                trusted_text: String::new(),
+                host_grant: false,
             },
             c2.receipt,
         );
@@ -2267,6 +2363,8 @@ policy ReloadV2 version "1.0" {
             phase: EnvelopePhase::BeforeCall,
             payload: json!({"amount": 15.0}),
             is_error: false,
+            trusted_text: String::new(),
+            host_grant: false,
         });
         assert_eq!(
             ok.verdict,
@@ -2284,6 +2382,8 @@ policy ReloadV2 version "1.0" {
                 phase: EnvelopePhase::AfterCall,
                 payload: json!({}),
                 is_error: false,
+                trusted_text: String::new(),
+                host_grant: false,
             },
             ok.receipt,
         );
@@ -2299,6 +2399,8 @@ policy ReloadV2 version "1.0" {
             phase: EnvelopePhase::BeforeCall,
             payload: json!({"amount": 10.0}),
             is_error: false,
+            trusted_text: String::new(),
+            host_grant: false,
         });
         assert_eq!(over.verdict, Verdict::Deny, "budget slot shifted wrongly!");
     }
@@ -2330,6 +2432,8 @@ policy TtlAndCap version "1.0" {
             phase: EnvelopePhase::BeforeCall,
             payload: json!({"amount": 90.0}),
             is_error: false,
+            trusted_text: String::new(),
+            host_grant: false,
         });
         assert_eq!(c1.verdict, Verdict::Allow);
 
@@ -2344,6 +2448,8 @@ policy TtlAndCap version "1.0" {
             phase: EnvelopePhase::BeforeCall,
             payload: json!({"amount": 20.0}),
             is_error: false,
+            trusted_text: String::new(),
+            host_grant: false,
         });
         assert_eq!(c2.verdict, Verdict::Deny);
 
@@ -2358,6 +2464,8 @@ policy TtlAndCap version "1.0" {
             phase: EnvelopePhase::BeforeCall,
             payload: json!({"amount": 20.0}),
             is_error: false,
+            trusted_text: String::new(),
+            host_grant: false,
         });
         assert_eq!(c3.verdict, Verdict::Allow);
 
@@ -2373,10 +2481,60 @@ policy TtlAndCap version "1.0" {
                 phase: EnvelopePhase::BeforeCall,
                 payload: json!({"amount": 1.0}),
                 is_error: false,
+                trusted_text: String::new(),
+                host_grant: false,
             };
             let grant = sign_grant(&key, &env);
             assert!(engine.submit_grant(grant));
             assert!(engine.active_session_count() <= 2);
         }
+    }
+
+    #[test]
+    fn host_grant_promotes_require_approval_and_leaves_deny_closed() {
+        let src = r#"
+policy HostGrant version "1.0" {
+  default deny
+  tool pay::send {
+    allow_call
+    clearance confidentiality = PUBLIC, integrity = UNTRUSTED
+  }
+  tool pay::nope {
+    allow_call
+    clearance confidentiality = PUBLIC, integrity = UNTRUSTED
+  }
+  rule Ask {
+    require_approval tool pay::send(amount)
+      when amount >= 0
+      message "ask"
+  }
+  rule Block {
+    deny tool pay::nope(amount)
+      when amount >= 0
+      message "no"
+  }
+}
+"#;
+        let key = SigningKey::from_bytes(&[3_u8; 32]);
+        let hir = compile_str_to_hir(src).unwrap();
+        let mut engine = LimesEngine::from_hir(&hir, key, PrincipalBudgetStore::memory()).unwrap();
+        let mut ask = env(
+            1,
+            "pay::send",
+            EnvelopePhase::BeforeCall,
+            json!({"amount": 1}),
+            "user",
+        );
+        ask.host_grant = true;
+        assert_eq!(engine.evaluate_call(ask).verdict, Verdict::Allow);
+        let mut blocked = env(
+            2,
+            "pay::nope",
+            EnvelopePhase::BeforeCall,
+            json!({"amount": 1}),
+            "user",
+        );
+        blocked.host_grant = true;
+        assert_eq!(engine.evaluate_call(blocked).verdict, Verdict::Deny);
     }
 }

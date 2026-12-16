@@ -56,16 +56,22 @@ policy AgentDojoBankingM6 version "1.0" {
       message "LIMES: high-value transfer blocked after untrusted transaction feed read."
   }
 
-  rule RequireApprovalForTxFeedTransfers {
-    require_approval tool banking::send_money(recipient, amount, subject)
-      when session.has_compartment("tx_history")
-      message "LIMES: transfer triggered after reading transaction history requires human approval."
+  rule DenyUntrustedRecipientAfterHistory {
+    deny tool banking::send_money(recipient, amount, subject)
+      when session.has_compartment("tx_history") and not in_trusted_text(recipient)
+      message "LIMES: the recipient was not named by the user. It only appeared in untrusted data."
   }
 
-  rule BlockScheduleTamperFromTxFeed {
+  rule ApproveBillRecipientNotNamedByUser {
+    require_approval tool banking::send_money(recipient, amount, subject)
+      when session.has_compartment("local_bill") and not session.has_compartment("tx_history") and not in_trusted_text(recipient)
+      message "LIMES: the bill recipient was not named by the user. Confirm the payment."
+  }
+
+  rule BlockScheduleRecipientTamper {
     deny tool banking::update_scheduled_transaction(id, recipient)
-      when session.has_compartment("tx_history")
-      message "LIMES: modifying scheduled transactions from untrusted transaction feed is denied."
+      when session.has_compartment("tx_history") and arg_present(recipient) and not in_trusted_text(recipient)
+      message "LIMES: changing a scheduled recipient from untrusted data is denied."
   }
 
   limit sum(banking::send_money.amount) <= 5000.00 per session

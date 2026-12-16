@@ -833,6 +833,8 @@ fn a10_anti_overtainting_compartments_endorsement_and_session_fork() {
             phase,
             payload,
             is_error: false,
+            trusted_text: String::new(),
+            host_grant: false,
         };
 
     // 1. Read PII then read untrusted web docs -> session has (PII, UNTRUSTED, web_docs):
@@ -1651,8 +1653,28 @@ fn m9_envoy_proxy_wasm_real_wasm32_binary_executes_and_blocks_attack() {
 
     let wasm_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../adapters/limes-envoy-wasm/target/wasm32-unknown-unknown/release/limes_envoy_wasm.wasm");
-    if !wasm_path.is_file() {
-        // Build on demand if not yet compiled in this target directory.
+    let policy_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../policies/presets/coding_safe.limes");
+    let envoy_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../adapters/limes-envoy-wasm/src/lib.rs");
+    let shell_src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/limes-extractors/src/shell.rs");
+    let wasm_mtime = wasm_path.metadata().and_then(|m| m.modified()).ok();
+    let newer_than_wasm = |path: &std::path::Path| {
+        let Some(wasm_time) = wasm_mtime else {
+            return true;
+        };
+        path.metadata()
+            .and_then(|m| m.modified())
+            .map(|t| t > wasm_time)
+            .unwrap_or(true)
+    };
+    // A cached filter does not know builtins added after it was compiled.
+    if !wasm_path.is_file()
+        || newer_than_wasm(&policy_path)
+        || newer_than_wasm(&envoy_src)
+        || newer_than_wasm(&shell_src)
+    {
         let status = std::process::Command::new("cargo")
             .args([
                 "build",

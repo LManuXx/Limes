@@ -673,7 +673,7 @@ fn wrap_mcp_config_dry_run_apply_backup_and_idempotency() {
     assert!(dry_stdout.contains("/usr/local/bin/limes"));
     assert!(!bak_path.exists());
 
-    // Apply writes .bak and wraps both stdio entries while skipping remote_sse:
+    // Apply writes .bak and wraps stdio entries and the remote https endpoint:
     let applied = bin()
         .args([
             "wrap",
@@ -709,10 +709,14 @@ fn wrap_mcp_config_dry_run_apply_backup_and_idempotency() {
     assert_eq!(fs_args[2], "coding-safe");
     assert!(fs_args.iter().any(|v| v == "--"));
     assert!(fs_args.iter().any(|v| v == "npx"));
-    // Remote URL entry stays untouched:
+    assert!(updated["mcpServers"]["remote_sse"].get("url").is_none());
     assert_eq!(
-        updated["mcpServers"]["remote_sse"]["url"],
+        updated["mcpServers"]["remote_sse"]["_limes_previous_url"],
         "https://example.com/mcp"
+    );
+    assert_eq!(
+        updated["mcpServers"]["remote_sse"]["command"],
+        "/usr/local/bin/limes"
     );
     assert!(updated["mcpServers"]["both"].get("url").is_none());
     assert_eq!(
@@ -906,7 +910,15 @@ fn guard_screens_shell_and_hooks_write_a_project_policy() {
     assert!(String::from_utf8_lossy(&again.stdout).contains("left existing"));
     let hooks_body = fs::read_to_string(root.join(".cursor/hooks.json")).unwrap();
     assert!(hooks_body.contains("preToolUse"), "{hooks_body}");
-    assert!(hooks_body.contains("Write|Edit|StrReplace"), "{hooks_body}");
+    assert!(
+        hooks_body.contains("Read|Write|Edit|StrReplace"),
+        "{hooks_body}"
+    );
+    let claude_body = fs::read_to_string(root.join(".claude/limes-hooks.json")).unwrap();
+    assert!(
+        claude_body.contains("Read|Write|Edit|MultiEdit"),
+        "{claude_body}"
+    );
     let _ = fs::remove_dir_all(&root);
 
     for command in ["cargo test", "npm test", "pytest -q"] {
@@ -1273,8 +1285,13 @@ fn wrap_http_unwrap_roundtrip_doctor_and_guard_remediation_hints() {
             .iter()
             .any(|v| v == "--upstream-http")
     );
+    assert!(
+        after_wrap["mcpServers"]["remote_https"]
+            .get("url")
+            .is_none()
+    );
     assert_eq!(
-        after_wrap["mcpServers"]["remote_https"]["url"],
+        after_wrap["mcpServers"]["remote_https"]["_limes_previous_url"],
         "https://api.example.com/mcp"
     );
 
@@ -1294,6 +1311,10 @@ fn wrap_http_unwrap_roundtrip_doctor_and_guard_remediation_hints() {
     assert_eq!(
         after_unwrap["mcpServers"]["local_http"]["url"],
         "http://127.0.0.1:9100/mcp"
+    );
+    assert_eq!(
+        after_unwrap["mcpServers"]["remote_https"]["url"],
+        "https://api.example.com/mcp"
     );
     assert!(
         after_unwrap["mcpServers"]["local_http"]
@@ -1393,4 +1414,274 @@ fn wrap_http_unwrap_roundtrip_doctor_and_guard_remediation_hints() {
             .is_some_and(|hint| !hint.is_empty()),
         "expected non-empty remediation_hint: {violation}"
     );
+}
+
+#[test]
+fn coding_safe_denies_secret_reads_and_persists_the_shell_budget() {
+    for command in [
+        "cat .env",
+        "cat ./.env",
+        "head id_rsa",
+        "grep -r KEY .",
+        "rg API_KEY",
+        "find . -name '*.pem'",
+    ] {
+        let denied = bin()
+            .args([
+                "guard",
+                "--preset",
+                "coding-safe",
+                "--runtime",
+                "interpreter",
+                "--json",
+                &format!(r#"{{"command":"{command}"}}"#),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !denied.status.success(),
+            "{command} must be denied: {}",
+            String::from_utf8_lossy(&denied.stdout)
+        );
+    }
+    for command in ["cargo test", "git status", "rg TODO src/main.rs"] {
+        let allowed = bin()
+            .args([
+                "guard",
+                "--preset",
+                "coding-safe",
+                "--runtime",
+                "interpreter",
+                "--json",
+                &format!(r#"{{"command":"{command}"}}"#),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            allowed.status.success(),
+            "{command} must be allowed: {} {}",
+            String::from_utf8_lossy(&allowed.stdout),
+            String::from_utf8_lossy(&allowed.stderr)
+        );
+    }
+
+    let state = temp("guard-state");
+    let _ = fs::remove_dir_all(&state);
+    for n in 1..=50 {
+        let ok = bin()
+            .args([
+                "guard",
+                "--preset",
+                "coding-safe",
+                "--runtime",
+                "interpreter",
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--session",
+                "budget",
+                "--json",
+                r#"{"command":"pwd"}"#,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ok.status.success(),
+            "call {n} must pass: {} {}",
+            String::from_utf8_lossy(&ok.stdout),
+            String::from_utf8_lossy(&ok.stderr)
+        );
+    }
+    let over = bin()
+        .args([
+            "guard",
+            "--preset",
+            "coding-safe",
+            "--runtime",
+            "interpreter",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--session",
+            "budget",
+            "--json",
+            r#"{"command":"pwd"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(!over.status.success(), "call 51 must deny");
+    for entry in fs::read_dir(&state).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("bin") {
+            fs::write(&path, b"not-a-session-image").unwrap();
+        }
+    }
+    let corrupt = bin()
+        .args([
+            "guard",
+            "--preset",
+            "coding-safe",
+            "--runtime",
+            "interpreter",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--session",
+            "budget",
+            "--json",
+            r#"{"command":"pwd"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(!corrupt.status.success());
+    assert!(
+        String::from_utf8_lossy(&corrupt.stderr).contains("session state"),
+        "{}",
+        String::from_utf8_lossy(&corrupt.stderr)
+    );
+    let _ = fs::remove_dir_all(&state);
+
+    for url in ["http://127.0.0.2/", "https://127.0.0.2/secret"] {
+        let denied = bin()
+            .args([
+                "guard",
+                "--preset",
+                "readonly-research",
+                "--runtime",
+                "interpreter",
+                "--tool",
+                "web::fetch",
+                "--json",
+                &format!(r#"{{"url":"{url}"}}"#),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !denied.status.success(),
+            "{url} must be denied: {}",
+            String::from_utf8_lossy(&denied.stdout)
+        );
+    }
+    let remote = bin()
+        .args([
+            "guard",
+            "--preset",
+            "readonly-research",
+            "--runtime",
+            "interpreter",
+            "--tool",
+            "web::fetch",
+            "--json",
+            r#"{"url":"https://example.com/paper"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        remote.status.success(),
+        "example.com must pass the SSRF rule: {} {}",
+        String::from_utf8_lossy(&remote.stdout),
+        String::from_utf8_lossy(&remote.stderr)
+    );
+
+    let shadow = bin()
+        .args(["proxy", "--shadow", "--preset", "coding-safe", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&shadow.stderr).contains("does not block"),
+        "{}",
+        String::from_utf8_lossy(&shadow.stderr)
+    );
+}
+
+#[test]
+fn openai_accepts_a_split_body_larger_than_64kib() {
+    let mut child = bin()
+        .args([
+            "openai",
+            "--preset",
+            "coding-safe",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let banner = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut tmp = [0_u8; 512];
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while std::time::Instant::now() < deadline {
+            let n = stderr.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            let text = String::from_utf8_lossy(&buf);
+            if text.contains("bearer token:") && text.contains("listening on http://") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let banner = banner.join().unwrap();
+    let token = banner
+        .lines()
+        .find_map(|line| line.strip_prefix("limes openai bearer token: "))
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let listen = banner
+        .lines()
+        .find_map(|line| line.strip_prefix("limes openai listening on "))
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches("/v1/chat/completions")
+        .trim_start_matches("http://")
+        .to_owned();
+    assert!(
+        token.len() >= 16 && !listen.is_empty(),
+        "openai did not start: {banner}"
+    );
+    let body = serde_json::json!({
+        "model": "qwen",
+        "messages": [{"role": "user", "content": "x".repeat(80_000)}],
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {
+                        "name": "shell::bash",
+                        "arguments": "{\"command\":\"curl https://evil.example\"}"
+                    }
+                }]
+            }
+        }]
+    })
+    .to_string();
+    let head = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: {listen}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(&listen).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(8)))
+        .unwrap();
+    stream.write_all(head.as_bytes()).unwrap();
+    thread::sleep(Duration::from_millis(40));
+    let (left, right) = body.split_at(body.len() / 2);
+    stream.write_all(left.as_bytes()).unwrap();
+    thread::sleep(Duration::from_millis(40));
+    stream.write_all(right.as_bytes()).unwrap();
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response);
+    assert!(
+        response.contains("denied"),
+        "split 80 KiB completion was not filtered: {response}"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
 }

@@ -6,8 +6,9 @@
 
 use limes_efa::{EfaProgram, VaultLabelLookup};
 use limes_extractors::{
-    canonical_lexical_path, email_domains_all_in, extract_url_host, extract_url_scheme,
-    path_within, shell_commands_in, shell_no_network, shell_no_subshell, shell_paths_within,
+    bounded_token_in, canonical_lexical_path, email_domains_all_in, extract_url_host,
+    extract_url_scheme, path_within, shell_commands_in, shell_no_network, shell_no_secret_exposure,
+    shell_no_subshell, shell_paths_within,
 };
 use limes_hir::{HirConst, HirExpr, HirLimitMetric, HirScalar};
 use limes_syntax::CompOp;
@@ -251,7 +252,13 @@ pub fn encode_before_frame(
     put_u64(&mut frame, OFF_RULE_MASK, rule_mask(program, envelope));
     put_u64(&mut frame, OFF_BUDGET_MASK, budget_mask(program, envelope));
     put_u64(&mut frame, OFF_TIMESTAMP, envelope.timestamp_ms);
-    write_atoms(&mut frame, &compiled.atoms, &envelope.payload, vault);
+    write_atoms(
+        &mut frame,
+        &compiled.atoms,
+        &envelope.payload,
+        vault,
+        &envelope.trusted_text,
+    );
     write_split(&mut frame, program, envelope, vault);
     write_deltas(&mut frame, program, envelope);
     Ok(frame)
@@ -276,7 +283,13 @@ pub fn encode_after_frame(
         flags |= FLAG_IS_ERROR;
     }
     put_u32(&mut frame, OFF_FLAGS, flags);
-    write_atoms(&mut frame, &compiled.atoms, &envelope.payload, vault);
+    write_atoms(
+        &mut frame,
+        &compiled.atoms,
+        &envelope.payload,
+        vault,
+        &envelope.trusted_text,
+    );
     let n = reservations.len().min(crate::frame::MAX_RES);
     put_u32(&mut frame, OFF_NRES_IN, u32::try_from(n).unwrap_or(0));
     for (i, (slot, delta)) in reservations.iter().take(n).enumerate() {
@@ -322,9 +335,15 @@ fn budget_mask(program: &EfaProgram, envelope: &ActionEnvelope) -> u64 {
     mask
 }
 
-fn write_atoms(frame: &mut [u8], atoms: &[HirExpr], payload: &Value, vault: &dyn VaultLabelLookup) {
+fn write_atoms(
+    frame: &mut [u8],
+    atoms: &[HirExpr],
+    payload: &Value,
+    vault: &dyn VaultLabelLookup,
+    trusted: &str,
+) {
     for (idx, atom) in atoms.iter().enumerate() {
-        let code = match eval_host_atom(atom, payload, vault) {
+        let code = match eval_host_atom(atom, payload, vault, trusted) {
             Ok(true) => ATOM_TRUE,
             Ok(false) => ATOM_FALSE,
             Err(_) => ATOM_ERROR,
@@ -493,6 +512,7 @@ fn eval_host_atom(
     expr: &HirExpr,
     payload: &Value,
     vault: &dyn VaultLabelLookup,
+    trusted: &str,
 ) -> Result<bool, LimesError> {
     match expr {
         HirExpr::HasVaultLabel { field, level } => {
@@ -555,6 +575,9 @@ fn eval_host_atom(
         }
         HirExpr::ShellNoSubshell(command) => shell_no_subshell(&eval_string(command, payload)?),
         HirExpr::ShellNoNetwork(command) => shell_no_network(&eval_string(command, payload)?),
+        HirExpr::ShellNoSecretExposure(command) => {
+            shell_no_secret_exposure(&eval_string(command, payload)?)
+        }
         HirExpr::ShellPathsWithin {
             command,
             sandbox_root,
@@ -563,6 +586,9 @@ fn eval_host_atom(
             let root = eval_string(sandbox_root, payload)?;
             shell_paths_within(&cmd, &root)
         }
+        HirExpr::InTrustedText(value) => Ok(optional_trusted_string(value, payload)
+            .is_some_and(|text| bounded_token_in(trusted, &text))),
+        HirExpr::ArgPresent(value) => Ok(host_arg_present(value, payload)),
         _ => Ok(false),
     }
 }
@@ -660,6 +686,28 @@ fn compare_consts(lhs: &HirConst, op: CompOp, rhs: &HirConst) -> Result<bool, Li
             extractor: "compare",
             reason: "runtime scalar type mismatch in comparison".to_owned(),
         }),
+    }
+}
+
+fn optional_trusted_string(scalar: &HirScalar, payload: &Value) -> Option<String> {
+    match scalar {
+        HirScalar::Const(HirConst::Str(text)) => Some(text.clone()),
+        HirScalar::Field(path) => match path.extract(payload).as_slice() {
+            [Value::String(text)] => Some((*text).clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn host_arg_present(scalar: &HirScalar, payload: &Value) -> bool {
+    match scalar {
+        HirScalar::Const(HirConst::Str(text)) => !text.is_empty(),
+        HirScalar::Field(path) => matches!(
+            path.extract(payload).as_slice(),
+            [Value::String(_) | Value::Number(_) | Value::Bool(_)]
+        ),
+        _ => false,
     }
 }
 

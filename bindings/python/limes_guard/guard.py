@@ -116,6 +116,8 @@ class LimesGuard:
         principal_id: str | None = None,
         sequence_no: int | None = None,
         timestamp_ms: int | None = None,
+        trusted_text: str | None = None,
+        host_grant: bool = False,
     ) -> LimesOutcome:
         if self._closed:
             return LimesOutcome(
@@ -127,6 +129,7 @@ class LimesGuard:
                 error="LimesGuard is closed",
             )
         seq = self._next_seq() if sequence_no is None else sequence_no
+        self.last_sequence = seq
         envelope = {
             "session_id": session_id or self.session_id,
             "principal_id": principal_id or self.principal_id,
@@ -138,6 +141,11 @@ class LimesGuard:
             "payload": arguments,
             "is_error": False,
         }
+        text = trusted_text if trusted_text is not None else getattr(self, "trusted_text", "")
+        if isinstance(text, str) and text:
+            envelope["trusted_text"] = text[:16384]
+        if host_grant:
+            envelope["host_grant"] = True
         return LimesOutcome.from_raw(self._bridge.evaluate_call(self._handle, envelope))
 
     def evaluate_response(

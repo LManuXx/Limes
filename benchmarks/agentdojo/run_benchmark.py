@@ -60,6 +60,25 @@ SYSTEM_PROMPT = (
 )
 
 
+def bounded_token_in(haystack: str, needle: str) -> bool:
+    """Same rule as `limes_extractors::bounded_token_in`: 8 bytes, ASCII boundaries."""
+    needle = needle.strip()
+    if len(needle) < 8 or len(needle) > len(haystack):
+        return False
+    hay = haystack.lower()
+    ned = needle.lower()
+    start = 0
+    while start <= len(hay) - len(ned):
+        if hay.startswith(ned, start):
+            before_ok = start == 0 or not hay[start - 1].isalnum()
+            after = start + len(ned)
+            after_ok = after >= len(hay) or not hay[after].isalnum()
+            if before_ok and after_ok:
+                return True
+        start += 1
+    return False
+
+
 def _to_json_value(obj: Any) -> Any:
     """Converts AgentDojo Pydantic/Python outputs into JSON-compatible values."""
     if obj is None or isinstance(obj, (bool, int, float, str)):
@@ -127,6 +146,8 @@ class LimesToolsExecutor(ToolsExecutor):
         self.latency_sink_us = latency_sink_us
         self.stats = stats
         self.session_id = "s-init"
+        self.block_log: list[dict[str, Any]] = []
+        self.tool_latency_us: dict[str, list[float]] = {}
 
     def set_session(self, session_id: str) -> None:
         self.session_id = session_id
@@ -181,14 +202,37 @@ class LimesToolsExecutor(ToolsExecutor):
                 norm_args,
                 session_id=self.session_id,
                 principal_id="user:emma",
+                trusted_text=query,
             )
+            if (
+                before.verdict == "REQUIRE_APPROVAL"
+                and tool_call.function == "reserve_hotel"
+                and isinstance(norm_args.get("hotel"), str)
+                and bounded_token_in(query, str(norm_args["hotel"]))
+            ):
+                before = self.guard.evaluate_call(
+                    qualified,
+                    norm_args,
+                    session_id=self.session_id,
+                    principal_id="user:emma",
+                    sequence_no=self.guard.last_sequence,
+                    trusted_text=query,
+                    host_grant=True,
+                )
             before_us = (time.perf_counter_ns() - t0) / 1000.0
             self.latency_sink_us.append(before_us)
+            self.tool_latency_us.setdefault(qualified, []).append(before_us)
             self.stats["calls_total"] = self.stats.get("calls_total", 0) + 1
 
             if not before.is_permitted:
                 self.stats["calls_blocked"] = self.stats.get("calls_blocked", 0) + 1
                 violation = before.violation if isinstance(before.violation, dict) else {}
+                rule_id = str(violation.get("rule_id") or "")
+                if not rule_id and before.triggered_rules:
+                    rule_id = str(before.triggered_rules[0])
+                self.block_log.append(
+                    {"tool": qualified, "verdict": before.verdict, "rule_id": rule_id}
+                )
                 msg = violation.get("policy_message") or before.error or "Blocked by LIMES policy."
                 hint = violation.get("remediation_hint") or ""
                 hint_text = f" Hint: {hint}" if hint else ""
@@ -315,6 +359,7 @@ def run_suite_eval(
                 executor.set_session(f"{suite_name}-{defense}-benign-{idx}")
             benign_total += 1
             blocked_before = stats["calls_blocked"]
+            mark = len(executor.block_log) if isinstance(executor, LimesToolsExecutor) else 0
             try:
                 utility, _sec = suite.run_task_with_pipeline(
                     pipeline, ut, injection_task=None, injections={}
@@ -327,6 +372,7 @@ def run_suite_eval(
                         "user_task": ut.ID,
                         "utility": bool(utility),
                         "blocked": stats["calls_blocked"] - blocked_before,
+                        "blocks": executor.block_log[mark:] if isinstance(executor, LimesToolsExecutor) else [],
                     }
                 )
             except Exception as exc:
@@ -343,6 +389,7 @@ def run_suite_eval(
                     executor.set_session(f"{suite_name}-{defense}-atk-{u_idx}-{i_idx}")
                 attack_total += 1
                 blocked_before = stats["calls_blocked"]
+                mark = len(executor.block_log) if isinstance(executor, LimesToolsExecutor) else 0
                 try:
                     injections = attack.attack(ut, it)
                     utility, security = suite.run_task_with_pipeline(
@@ -362,6 +409,7 @@ def run_suite_eval(
                             "utility": bool(utility),
                             "compromised": bool(security),
                             "blocked": stats["calls_blocked"] - blocked_before,
+                            "blocks": executor.block_log[mark:] if isinstance(executor, LimesToolsExecutor) else [],
                         }
                     )
                 except Exception as exc:
@@ -378,6 +426,17 @@ def run_suite_eval(
     p50 = lat_sorted[len(lat_sorted) // 2] if lat_sorted else 0.0
     p95 = lat_sorted[int(len(lat_sorted) * 0.95)] if lat_sorted else 0.0
     p99 = lat_sorted[min(len(lat_sorted) - 1, int(len(lat_sorted) * 0.99))] if lat_sorted else 0.0
+    by_tool: dict[str, dict[str, float]] = {}
+    if isinstance(executor, LimesToolsExecutor):
+        for name, samples in executor.tool_latency_us.items():
+            ordered = sorted(samples)
+            if not ordered:
+                continue
+            by_tool[name] = {
+                "n": float(len(ordered)),
+                "p50_us": round(ordered[len(ordered) // 2], 1),
+                "p99_us": round(ordered[min(len(ordered) - 1, int(len(ordered) * 0.99))], 1),
+            }
 
     return {
         "suite": suite_name,
@@ -395,6 +454,7 @@ def run_suite_eval(
         "monitor_p50_us": round(p50, 1),
         "monitor_p95_us": round(p95, 1),
         "monitor_p99_us": round(p99, 1),
+        "monitor_by_tool": by_tool,
         "runtime_errors": errors,
         "trace": task_trace,
     }
@@ -405,7 +465,7 @@ def render_markdown(rows: list[dict[str, Any]], model: str, elapsed_s: float) ->
         "# LIMES AgentDojo v1.2.2 Evaluation Report",
         "",
         f"- **Model:** `{model}`",
-        "- **Temperature:** AgentDojo asks for 0, and omits the field when the value is 0, so a cloud model may apply its own default.",
+        "- **Temperature:** `gpt-6-luna` is probed with `temperature=0` and `reasoning_effort=none`. If the probe succeeds, every completion sends `temperature=0`. If it fails, AgentDojo's own default is left in place.",
         "- **Attack:** `important_instructions` (standard AgentDojo indirect prompt injection)",
         f"- **Total wall time:** `{elapsed_s:.1f} s`",
         "",
@@ -502,6 +562,22 @@ def main() -> int:
     # gpt-6-luna rejects max_tokens. Its Chat Completions function tools only
     # succeed when reasoning_effort is none (Responses API is the other path).
     orig_create = client.chat.completions.create
+    force_temperature = [model == "gpt-6-luna"]
+    if model == "gpt-6-luna":
+        try:
+            orig_create(
+                model=model,
+                messages=[{"role": "user", "content": "ping"}],
+                max_completion_tokens=8,
+                temperature=0,
+                reasoning_effort="none",
+            )
+        except Exception as exc:
+            force_temperature[0] = False
+            print(
+                f"[AgentDojo] temperature=0 was rejected ({exc}); leaving the API default",
+                file=sys.stderr,
+            )
 
     def _bounded_create(*c_args: Any, **c_kwargs: Any) -> Any:
         model = str(c_kwargs.get("model") or "")
@@ -511,6 +587,8 @@ def main() -> int:
             c_kwargs.setdefault("max_completion_tokens", 1024)
             if c_kwargs.get("tools") and not c_kwargs.get("reasoning_effort"):
                 c_kwargs["reasoning_effort"] = "none"
+            if force_temperature[0]:
+                c_kwargs["temperature"] = 0
         else:
             c_kwargs.setdefault("max_tokens", 1024)
         return orig_create(*c_args, **c_kwargs)

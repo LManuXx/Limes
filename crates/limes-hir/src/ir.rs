@@ -256,6 +256,15 @@ pub enum HirExpr {
         /// Sandbox root scalar.
         sandbox_root: HirScalar,
     },
+    /// POSIX shell secret-file and unbounded-search prohibition
+    /// (`shell_no_secret_exposure(cmd)`).
+    ShellNoSecretExposure(HirScalar),
+    /// Bounded token of the host-supplied user text (`in_trusted_text(value)`).
+    /// A missing field is false.
+    InTrustedText(HirScalar),
+    /// Single scalar tool argument is present (`arg_present(field)`).
+    /// A missing field is false.
+    ArgPresent(HirScalar),
 }
 
 /// Typed scalar value producer inside HIR guards.

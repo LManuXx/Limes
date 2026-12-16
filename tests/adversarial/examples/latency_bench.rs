@@ -91,6 +91,8 @@ fn make_envelope(
         phase,
         payload,
         is_error: false,
+        trusted_text: String::new(),
+        host_grant: false,
     }
 }
 

@@ -242,7 +242,7 @@ pub(crate) fn cmd_wrap(args: &[String]) -> ExitCode {
         else {
             if let Some(url) = obj.get("url").and_then(Value::as_str).map(str::to_owned) {
                 let lower = url.trim().to_ascii_lowercase();
-                if lower.starts_with("http://") {
+                if lower.starts_with("http://") || lower.starts_with("https://") {
                     let mut new_args: Vec<Value> = vec![json!("proxy")];
                     if let Some(ref p) = chosen_preset {
                         new_args.push(json!("--preset"));
@@ -263,12 +263,12 @@ pub(crate) fn cmd_wrap(args: &[String]) -> ExitCode {
                     let _ = obj.insert("args".to_owned(), Value::Array(new_args));
                     wrapped_count = wrapped_count.saturating_add(1);
                     println!(
-                        "wrap http server '{server_name}' -> {limes_bin} proxy --upstream-http"
+                        "wrap remote server '{server_name}' -> {limes_bin} proxy --upstream-http"
                     );
                     continue;
                 }
                 println!(
-                    "skip server '{server_name}' (remote '{url}' requires HTTPS upstream; planned for v0.2)"
+                    "skip server '{server_name}' (remote '{url}' is not an http(s) MCP endpoint)"
                 );
             }
             skipped_count = skipped_count.saturating_add(1);
@@ -568,6 +568,12 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
                     "[OK]   {label}: {} wired to .limes/check-tool.sh",
                     path.display()
                 );
+                if !val.to_string().contains("Read") {
+                    warns = warns.saturating_add(1);
+                    println!(
+                        "[WARN] {label}: matcher does not include Read, so secret-file reads are not checked"
+                    );
+                }
             }
             Ok(_) => {
                 warns = warns.saturating_add(1);
@@ -676,7 +682,7 @@ if [ -z "$LIMES_CMD" ]; then
     exit 1
   fi
 fi
-exec "$LIMES_CMD" guard --policy "$SCRIPT_DIR/project.limes" --root "$PROJECT_ROOT" --stdin
+exec "$LIMES_CMD" guard --policy "$SCRIPT_DIR/project.limes" --root "$PROJECT_ROOT" --state-dir "$SCRIPT_DIR/state" --stdin
 "#;
     let script_path = limes_dir.join("check-tool.sh");
     if let Err(err) = fs::write(&script_path, script) {
@@ -700,7 +706,7 @@ exec "$LIMES_CMD" guard --policy "$SCRIPT_DIR/project.limes" --root "$PROJECT_RO
     if hooks_path.exists() {
         println!("left existing {} unchanged", hooks_path.display());
     } else {
-        let hooks = "{\n  \"version\": 1,\n  \"hooks\": {\n    \"beforeShellExecution\": [\n      { \"command\": \".limes/check-tool.sh\", \"failClosed\": true }\n    ],\n    \"preToolUse\": [\n      { \"command\": \".limes/check-tool.sh\", \"matcher\": \"Write|Edit|StrReplace\", \"failClosed\": true }\n    ]\n  }\n}\n";
+        let hooks = "{\n  \"version\": 1,\n  \"hooks\": {\n    \"beforeShellExecution\": [\n      { \"command\": \".limes/check-tool.sh\", \"failClosed\": true }\n    ],\n    \"preToolUse\": [\n      { \"command\": \".limes/check-tool.sh\", \"matcher\": \"Read|Write|Edit|StrReplace\", \"failClosed\": true }\n    ]\n  }\n}\n";
         if let Err(err) = fs::write(&hooks_path, hooks) {
             eprintln!("limes hooks: {err}");
             return ExitCode::from(1);
@@ -711,7 +717,7 @@ exec "$LIMES_CMD" guard --policy "$SCRIPT_DIR/project.limes" --root "$PROJECT_RO
         eprintln!("limes hooks: {err}");
         return ExitCode::from(1);
     }
-    let claude_snippet = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"Bash\",\n        \"hooks\": [{ \"type\": \"command\", \"command\": \".limes/check-tool.sh\" }]\n      },\n      {\n        \"matcher\": \"Write|Edit|MultiEdit\",\n        \"hooks\": [{ \"type\": \"command\", \"command\": \".limes/check-tool.sh\" }]\n      }\n    ]\n  }\n}\n";
+    let claude_snippet = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"Bash\",\n        \"hooks\": [{ \"type\": \"command\", \"command\": \".limes/check-tool.sh\" }]\n      },\n      {\n        \"matcher\": \"Read|Write|Edit|MultiEdit\",\n        \"hooks\": [{ \"type\": \"command\", \"command\": \".limes/check-tool.sh\" }]\n      }\n    ]\n  }\n}\n";
     let claude_path = claude_dir.join("limes-hooks.json");
     if claude_path.exists() {
         println!("left existing {} unchanged", claude_path.display());
@@ -733,9 +739,10 @@ exec "$LIMES_CMD" guard --policy "$SCRIPT_DIR/project.limes" --root "$PROJECT_RO
         script_path.display()
     );
     println!(
-        "native shell calls: limes guard --policy {} --root {} --stdin",
+        "native shell calls: limes guard --policy {} --root {} --state-dir {} --stdin",
         policy_path.display(),
-        canonical_root_str
+        canonical_root_str,
+        limes_dir.join("state").display()
     );
     ExitCode::SUCCESS
 }

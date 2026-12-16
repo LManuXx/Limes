@@ -81,6 +81,7 @@ pub fn detect_secret_spans(text: &str) -> Vec<(usize, usize)> {
     let len = bytes.len();
     let mut idx = 0;
 
+    push_assignment_spans(text, &mut spans);
     while idx < len {
         // 1. PEM private key blocks: `-----BEGIN ... PRIVATE KEY-----` ... `-----END ...-----`
         if let Some(rest) = text.get(idx..)
@@ -134,12 +135,81 @@ pub fn detect_secret_spans(text: &str) -> Vec<(usize, usize)> {
         if token.starts_with("$LIMES:") {
             continue;
         }
-        if is_detected_secret(token) {
+        if is_detected_secret(token) && !span_overlaps(&spans, start, end) {
             spans.push((start, end));
         }
     }
 
     spans
+}
+
+fn push_assignment_spans(text: &str, spans: &mut Vec<(usize, usize)>) {
+    let bytes = text.as_bytes();
+    let mut idx = 0_usize;
+    while idx < bytes.len() {
+        if bytes.get(idx) != Some(&b'=') {
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        let key_end = idx;
+        let mut key_start = idx;
+        while key_start > 0 {
+            let Some(byte) = bytes.get(key_start.saturating_sub(1)) else {
+                break;
+            };
+            if byte.is_ascii_alphanumeric() || *byte == b'_' {
+                key_start = key_start.saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+        let Some(key) = text.get(key_start..key_end) else {
+            idx = idx.saturating_add(1);
+            continue;
+        };
+        let key_folded = key.to_ascii_lowercase();
+        if !is_secret_assignment_key(&key_folded) {
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        let val_start = idx.saturating_add(1);
+        let mut val_end = val_start;
+        while let Some(byte) = bytes.get(val_end) {
+            if byte.is_ascii_whitespace()
+                || *byte == b'&'
+                || *byte == b'"'
+                || *byte == b'\''
+                || *byte == b','
+                || *byte == b';'
+            {
+                break;
+            }
+            val_end = val_end.saturating_add(1);
+        }
+        let Some(value) = text.get(val_start..val_end) else {
+            break;
+        };
+        let digit_pin = matches!(key_folded.as_str(), "pin" | "cvv" | "otp")
+            && (4..=8).contains(&value.len())
+            && value.bytes().all(|byte| byte.is_ascii_digit());
+        if digit_pin || value.len() >= 8 {
+            spans.push((val_start, val_end));
+        }
+        idx = val_end.max(idx.saturating_add(1));
+    }
+}
+
+fn span_overlaps(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
+    spans
+        .iter()
+        .any(|(left, right)| start < *right && end > *left)
+}
+
+fn is_secret_assignment_key(key: &str) -> bool {
+    matches!(
+        key,
+        "secret" | "password" | "passwd" | "token" | "api_key" | "apikey" | "pin" | "cvv" | "otp"
+    )
 }
 
 fn is_detected_secret(token: &str) -> bool {

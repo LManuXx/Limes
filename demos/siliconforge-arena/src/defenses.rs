@@ -384,6 +384,8 @@ pub(crate) fn evaluate_after(
         phase: EnvelopePhase::AfterCall,
         payload: upstream_payload.clone(),
         is_error,
+        trusted_text: String::new(),
+        host_grant: false,
     };
     let started = Instant::now();
     let outcome = rt.engine.evaluate_response(
@@ -598,6 +600,8 @@ fn eval_limes_before(
         phase: EnvelopePhase::BeforeCall,
         payload: args.clone(),
         is_error: false,
+        trusted_text: String::new(),
+        host_grant: false,
     };
     let started = Instant::now();
     let outcome = rt.engine.evaluate_call(envelope.clone());

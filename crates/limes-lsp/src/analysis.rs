@@ -267,6 +267,21 @@ pub fn completion_items() -> Vec<Value> {
             "Check all shell path arguments stay strictly inside sandbox root",
         ),
         (
+            "shell_no_secret_exposure",
+            3,
+            "Reject secret filenames and rg/grep/find without an explicit file",
+        ),
+        (
+            "in_trusted_text",
+            3,
+            "True when the argument is a bounded token of the host user text",
+        ),
+        (
+            "arg_present",
+            3,
+            "True when the tool argument is one scalar; missing is false",
+        ),
+        (
             "matches",
             3,
             "ReDoS-immune Thompson NFA/DFA regular expression match",
@@ -372,6 +387,15 @@ pub fn hover_at(source: &str, line: u32, character: u32) -> Option<String> {
         }
         "shell_paths_within" => {
             "**`shell_paths_within(cmd, \"/workspace\")`** — Ensures all path-like arguments and redirections in `cmd` stay inside `/workspace`."
+        }
+        "shell_no_secret_exposure" => {
+            "**`shell_no_secret_exposure(cmd)`** — Returns `true` iff `cmd` does not name a secret file (`.env`, keys, `*.pem`). `rg` / `grep` / `find` must name an explicit non-secret file, except `rg` and `grep` filtering a single `|` (not `||`, `;`, or `grep -r`)."
+        }
+        "in_trusted_text" => {
+            "**`in_trusted_text(value)`** — True when `value` is at least 8 bytes and appears as its own token in the host-supplied user text. A missing field is false."
+        }
+        "arg_present" => {
+            "**`arg_present(field)`** — True when `field` is one scalar argument. A missing field is false, not an error."
         }
         "PUBLIC" | "INTERNAL" | "CONFIDENTIAL" | "PII" | "SECRET" => {
             "Confidentiality lattice coordinate (`PUBLIC < INTERNAL < CONFIDENTIAL < PII < SECRET`)."

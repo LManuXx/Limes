@@ -114,6 +114,8 @@ fn screen_one(
         phase: EnvelopePhase::BeforeCall,
         payload: arguments,
         is_error: false,
+        trusted_text: String::new(),
+        host_grant: false,
     };
     let outcome = engine.evaluate_call(envelope);
     if !matches!(outcome.verdict, Verdict::Allow | Verdict::Mask) {
@@ -131,6 +133,8 @@ fn screen_one(
         phase: EnvelopePhase::AfterCall,
         payload: json!({}),
         is_error: false,
+        trusted_text: String::new(),
+        host_grant: false,
     };
     let after = engine.evaluate_response(after_env, outcome.receipt);
     if matches!(after.verdict, Verdict::Allow | Verdict::Mask) {

@@ -63,4 +63,16 @@ pub struct ActionEnvelope {
     /// Whether an `after_call` payload represents an upstream protocol/tool error
     /// (`isError: true` in MCP, gating `called_before` history updates).
     pub is_error: bool,
+    /// Host-supplied user text. Tool arguments stay in [`Self::payload`].
+    /// Empty means `in_trusted_text` is false. Not part of the grant hash.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trusted_text: String,
+    /// When true, the engine signs a one-shot grant for this envelope before
+    /// deciding. That only upgrades `RequireApproval`. A deny stays a deny.
+    #[serde(default, skip_serializing_if = "skip_false")]
+    pub host_grant: bool,
+}
+
+fn skip_false(value: &bool) -> bool {
+    !*value
 }

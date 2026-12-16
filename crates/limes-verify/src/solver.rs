@@ -432,6 +432,38 @@ fn apply_theory_atom(atom: &HirExpr, polarity: bool, env: &mut SymbolicEnv) -> b
             }
             true
         }
+        HirExpr::InTrustedText(_) => !polarity,
+        HirExpr::ArgPresent(value) => {
+            if polarity && let Some(key) = extract_string_field_key(value) {
+                if !ensure_string_sort(&key, env) {
+                    return false;
+                }
+                let dom = env.strings.entry(key).or_default();
+                if dom.exact.is_none() {
+                    dom.exact = Some("GB29NWBK60161331926819".to_owned());
+                }
+            }
+            true
+        }
+        HirExpr::ShellNoSecretExposure(command) => {
+            if let Some(key) = extract_string_field_key(command) {
+                if !ensure_string_sort(&key, env) {
+                    return false;
+                }
+                let dom = env.strings.entry(key).or_default();
+                let holds = dom.exact.as_deref().is_some_and(|sample| {
+                    limes_extractors::shell_no_secret_exposure(sample).unwrap_or(false) == polarity
+                });
+                if !holds {
+                    dom.exact = Some(if polarity {
+                        "ls /workspace".to_owned()
+                    } else {
+                        "cat .env".to_owned()
+                    });
+                }
+            }
+            true
+        }
         HirExpr::ShellPathsWithin {
             command,
             sandbox_root,

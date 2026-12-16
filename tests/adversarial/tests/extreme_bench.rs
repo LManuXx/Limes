@@ -104,6 +104,8 @@ fn call_env(
         phase: EnvelopePhase::BeforeCall,
         payload,
         is_error: false,
+        trusted_text: String::new(),
+        host_grant: false,
     }
 }
 
@@ -126,6 +128,8 @@ fn resp_env(
         phase: EnvelopePhase::AfterCall,
         payload,
         is_error,
+        trusted_text: String::new(),
+        host_grant: false,
     }
 }
 

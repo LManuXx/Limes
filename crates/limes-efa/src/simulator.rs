@@ -4,8 +4,9 @@
 use std::collections::VecDeque;
 
 use limes_extractors::{
-    canonical_lexical_path, email_domains_all_in, extract_url_host, extract_url_scheme,
-    path_within, shell_commands_in, shell_no_network, shell_no_subshell, shell_paths_within,
+    bounded_token_in, canonical_lexical_path, email_domains_all_in, extract_url_host,
+    extract_url_scheme, path_within, shell_commands_in, shell_no_network, shell_no_secret_exposure,
+    shell_no_subshell, shell_paths_within,
 };
 use limes_hir::{HirConst, HirExpr, HirLimitMetric, HirScalar};
 use limes_syntax::{CompOp, LogicalOp};
@@ -175,7 +176,14 @@ pub fn evaluate_before_call(
                     explicitly_allowed = true;
                 }
                 Some(cond) => {
-                    match eval_bool_expr(cond, state, program, &envelope.payload, vault) {
+                    match eval_bool_expr(
+                        cond,
+                        state,
+                        program,
+                        &envelope.payload,
+                        vault,
+                        &envelope.trusted_text,
+                    ) {
                         Ok(true) => explicitly_allowed = true,
                         Ok(false) => {}
                         Err(err) => {
@@ -204,7 +212,14 @@ pub fn evaluate_before_call(
         }
         let matched = match &rule.condition {
             None => true,
-            Some(cond) => match eval_bool_expr(cond, state, program, &envelope.payload, vault) {
+            Some(cond) => match eval_bool_expr(
+                cond,
+                state,
+                program,
+                &envelope.payload,
+                vault,
+                &envelope.trusted_text,
+            ) {
                 Ok(b) => b,
                 Err(err) => {
                     return deny_outcome("FailClosedRuleError", false, None, err.to_string());
@@ -290,7 +305,14 @@ pub fn evaluate_before_call(
         }
 
         if let Some(cond) = &budget.condition {
-            match eval_bool_expr(cond, state, program, &envelope.payload, vault) {
+            match eval_bool_expr(
+                cond,
+                state,
+                program,
+                &envelope.payload,
+                vault,
+                &envelope.trusted_text,
+            ) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(err) => {
@@ -468,9 +490,15 @@ pub fn evaluate_after_call(
         {
             let should_commit = match &cap.on_result.commit_history_guard {
                 None | Some(None) => true,
-                Some(Some(pred)) => {
-                    eval_bool_expr(pred, state, program, &envelope.payload, vault).unwrap_or(false)
-                }
+                Some(Some(pred)) => eval_bool_expr(
+                    pred,
+                    state,
+                    program,
+                    &envelope.payload,
+                    vault,
+                    &envelope.trusted_text,
+                )
+                .unwrap_or(false),
             };
             if should_commit {
                 state.set_history_bit(bit);
@@ -632,29 +660,32 @@ fn eval_bool_expr(
     program: &EfaProgram,
     payload: &Value,
     vault: &dyn VaultLabelLookup,
+    trusted: &str,
 ) -> Result<bool, LimesError> {
     match expr {
         HirExpr::BoolLit(b) => Ok(*b),
         HirExpr::Logical { left, op, right } => {
-            let l = eval_bool_expr(left, state, program, payload, vault)?;
+            let l = eval_bool_expr(left, state, program, payload, vault, trusted)?;
             match op {
                 LogicalOp::And => {
                     if !l {
                         Ok(false)
                     } else {
-                        eval_bool_expr(right, state, program, payload, vault)
+                        eval_bool_expr(right, state, program, payload, vault, trusted)
                     }
                 }
                 LogicalOp::Or => {
                     if l {
                         Ok(true)
                     } else {
-                        eval_bool_expr(right, state, program, payload, vault)
+                        eval_bool_expr(right, state, program, payload, vault, trusted)
                     }
                 }
             }
         }
-        HirExpr::Not(inner) => Ok(!eval_bool_expr(inner, state, program, payload, vault)?),
+        HirExpr::Not(inner) => Ok(!eval_bool_expr(
+            inner, state, program, payload, vault, trusted,
+        )?),
         HirExpr::CompareSessionConf { op, level } => {
             Ok(cmp_ord(state.ambient_label.confidentiality, *level, *op))
         }
@@ -742,6 +773,10 @@ fn eval_bool_expr(
             let cmd = eval_string_scalar(command, payload)?;
             shell_no_network(&cmd)
         }
+        HirExpr::ShellNoSecretExposure(command) => {
+            let cmd = eval_string_scalar(command, payload)?;
+            shell_no_secret_exposure(&cmd)
+        }
         HirExpr::ShellPathsWithin {
             command,
             sandbox_root,
@@ -750,6 +785,32 @@ fn eval_bool_expr(
             let root = eval_string_scalar(sandbox_root, payload)?;
             shell_paths_within(&cmd, &root)
         }
+        HirExpr::InTrustedText(value) => Ok(
+            optional_string(value, payload).is_some_and(|text| bounded_token_in(trusted, &text))
+        ),
+        HirExpr::ArgPresent(value) => Ok(scalar_is_present(value, payload)),
+    }
+}
+
+fn optional_string(scalar: &HirScalar, payload: &Value) -> Option<String> {
+    match scalar {
+        HirScalar::Const(HirConst::Str(text)) => Some(text.clone()),
+        HirScalar::Field(path) => match path.extract(payload).as_slice() {
+            [Value::String(text)] => Some(text.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn scalar_is_present(scalar: &HirScalar, payload: &Value) -> bool {
+    match scalar {
+        HirScalar::Const(HirConst::Str(text)) => !text.is_empty(),
+        HirScalar::Field(path) => matches!(
+            path.extract(payload).as_slice(),
+            [Value::String(_) | Value::Number(_) | Value::Bool(_)]
+        ),
+        _ => false,
     }
 }
 

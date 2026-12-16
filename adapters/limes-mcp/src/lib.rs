@@ -24,7 +24,8 @@ pub use hitl::{
 };
 pub use http::{
     DEFAULT_HTTP_READ_TIMEOUT, DEFAULT_HTTP_WRITE_TIMEOUT, HttpUpstream, MAX_CONCURRENT_HTTP,
-    handle_http_body, http_roundtrip, serve_http, serve_http_concurrent, serve_http_listener,
+    handle_http_body, http_roundtrip, read_http_request, serve_http, serve_http_concurrent,
+    serve_http_listener,
 };
 pub use lockfile::{LockError, SchemaLock, fingerprint_tool};
 pub use metrics::{LimesMetrics, spawn_metrics_server};

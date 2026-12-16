@@ -252,6 +252,12 @@ impl AuditLogger {
         self.signing_key.verifying_key()
     }
 
+    /// Signs `message` with the logger key. The key itself is not exported.
+    #[must_use]
+    pub fn sign_message(&self, message: &[u8]) -> Signature {
+        self.signing_key.sign(message)
+    }
+
     /// Updates the bound `policy.wasm` SHA-256 digest after an atomic hot-reload
     /// without resetting `prev_hash` or `sequence` (preserving hash-chain continuity).
     pub fn update_policy_wasm(&mut self, policy_wasm: &[u8]) {
@@ -378,83 +384,100 @@ fn verify_audit_log_inner(
     let mut prev = [0_u8; 32];
     for (offset, record) in records.iter().enumerate() {
         let expected = u64::try_from(offset).unwrap_or(0).saturating_add(1);
-        if record.sequence != expected {
-            return Err(AuditVerifyError::SequenceGap {
-                expected,
-                found: record.sequence,
-            });
-        }
-        if record.prev_hash_blake3 != hex::encode(prev) {
-            return Err(AuditVerifyError::BrokenLink {
-                sequence: record.sequence,
-            });
-        }
-        let wasm_hash = match hex::decode(&record.policy_wasm_sha256) {
-            Ok(bytes) if bytes.len() == 32 => {
-                let mut arr = [0_u8; 32];
-                arr.copy_from_slice(&bytes);
-                arr
-            }
-            _ => {
-                return Err(AuditVerifyError::HashMismatch {
-                    sequence: record.sequence,
-                });
-            }
-        };
-        let body = json!({
-            "schema_version": record.schema_version,
-            "sequence": record.sequence,
-            "timestamp_ms": record.timestamp_ms,
-            "session_id": record.session_id,
-            "principal_id": record.principal_id,
-            "policy_wasm_sha256": record.policy_wasm_sha256,
-            "capability_kind": record.capability_kind,
-            "target": record.target,
-            "phase": record.phase,
-            "ambient_lattice": {
-                "confidentiality": record.ambient_lattice.confidentiality,
-                "integrity": record.ambient_lattice.integrity,
-            },
-            "verdict": record.verdict,
-            "triggered_rules": record.triggered_rules,
-            "prev_hash_blake3": record.prev_hash_blake3,
+        prev = verify_next_record(record, expected, &prev, verifying_key)?;
+    }
+    Ok(())
+}
+
+/// Checks one record against `expected_sequence` and `prev_hash`.
+///
+/// Returns the record digest, which is the previous hash of the next record.
+/// Callers that tail a log keep this digest and the next sequence number
+/// instead of the whole chain.
+///
+/// # Errors
+/// Returns the first [`AuditVerifyError`] for this record.
+pub fn verify_next_record(
+    record: &AuditRecord,
+    expected_sequence: u64,
+    prev_hash: &[u8; 32],
+    verifying_key: Option<&VerifyingKey>,
+) -> Result<[u8; 32], AuditVerifyError> {
+    if record.sequence != expected_sequence {
+        return Err(AuditVerifyError::SequenceGap {
+            expected: expected_sequence,
+            found: record.sequence,
         });
-        let jcs = to_jcs_bytes(&body);
-        let digest = chain_hash(&prev, &wasm_hash, &jcs);
-        if hex::encode(digest) != record.record_hash_blake3 {
+    }
+    if record.prev_hash_blake3 != hex::encode(prev_hash) {
+        return Err(AuditVerifyError::BrokenLink {
+            sequence: record.sequence,
+        });
+    }
+    let wasm_hash = match hex::decode(&record.policy_wasm_sha256) {
+        Ok(bytes) if bytes.len() == 32 => {
+            let mut arr = [0_u8; 32];
+            arr.copy_from_slice(&bytes);
+            arr
+        }
+        _ => {
             return Err(AuditVerifyError::HashMismatch {
                 sequence: record.sequence,
             });
         }
-        if is_critical(&record.verdict, &record.phase) && record.ed25519_signature.is_empty() {
-            return Err(AuditVerifyError::UnsignedCritical {
-                sequence: record.sequence,
-            });
-        }
-        if !record.ed25519_signature.is_empty()
-            && let Some(vk) = verifying_key
-        {
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(&record.ed25519_signature)
-                .map_err(|_| AuditVerifyError::BadSignature {
-                    sequence: record.sequence,
-                })?;
-            let sig_bytes: [u8; 64] =
-                bytes
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| AuditVerifyError::BadSignature {
-                        sequence: record.sequence,
-                    })?;
-            let signature = Signature::from_bytes(&sig_bytes);
-            vk.verify(&digest, &signature)
-                .map_err(|_| AuditVerifyError::BadSignature {
-                    sequence: record.sequence,
-                })?;
-        }
-        prev = digest;
+    };
+    let body = json!({
+        "schema_version": record.schema_version,
+        "sequence": record.sequence,
+        "timestamp_ms": record.timestamp_ms,
+        "session_id": record.session_id,
+        "principal_id": record.principal_id,
+        "policy_wasm_sha256": record.policy_wasm_sha256,
+        "capability_kind": record.capability_kind,
+        "target": record.target,
+        "phase": record.phase,
+        "ambient_lattice": {
+            "confidentiality": record.ambient_lattice.confidentiality,
+            "integrity": record.ambient_lattice.integrity,
+        },
+        "verdict": record.verdict,
+        "triggered_rules": record.triggered_rules,
+        "prev_hash_blake3": record.prev_hash_blake3,
+    });
+    let jcs = to_jcs_bytes(&body);
+    let digest = chain_hash(prev_hash, &wasm_hash, &jcs);
+    if hex::encode(digest) != record.record_hash_blake3 {
+        return Err(AuditVerifyError::HashMismatch {
+            sequence: record.sequence,
+        });
     }
-    Ok(())
+    if is_critical(&record.verdict, &record.phase) && record.ed25519_signature.is_empty() {
+        return Err(AuditVerifyError::UnsignedCritical {
+            sequence: record.sequence,
+        });
+    }
+    if !record.ed25519_signature.is_empty()
+        && let Some(vk) = verifying_key
+    {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&record.ed25519_signature)
+            .map_err(|_| AuditVerifyError::BadSignature {
+                sequence: record.sequence,
+            })?;
+        let sig_bytes: [u8; 64] =
+            bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| AuditVerifyError::BadSignature {
+                    sequence: record.sequence,
+                })?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        vk.verify(&digest, &signature)
+            .map_err(|_| AuditVerifyError::BadSignature {
+                sequence: record.sequence,
+            })?;
+    }
+    Ok(digest)
 }
 
 /// Verifies the chain and that `anchor` signs this exact tip and length.

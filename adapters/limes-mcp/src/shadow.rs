@@ -28,6 +28,8 @@ pub(crate) struct Observation {
     pub observed_url_host: Option<String>,
     pub saw_url_arg: bool,
     pub saw_secret_in_response: bool,
+    /// Stable id so a response can be attached after another session observed a call.
+    pub seq: u64,
 }
 
 impl Observation {
@@ -52,6 +54,7 @@ impl Observation {
             observed_url_host,
             saw_url_arg,
             saw_secret_in_response: false,
+            seq: 0,
         }
     }
 

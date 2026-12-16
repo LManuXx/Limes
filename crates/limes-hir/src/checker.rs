@@ -969,7 +969,9 @@ fn lower_bool_builtin(func: BuiltinFn, args: &[Expr], span: Span) -> Result<HirE
             })?;
             Ok(HirExpr::Matches { haystack, regex })
         }
-        BuiltinFn::ShellNoSubshell | BuiltinFn::ShellNoNetwork => {
+        BuiltinFn::ShellNoSubshell
+        | BuiltinFn::ShellNoNetwork
+        | BuiltinFn::ShellNoSecretExposure => {
             let Some(a0) = args.first() else {
                 return Err(HirError::TypeMismatch {
                     message: format!("'{}' expects exactly 1 string argument", func.as_str()),
@@ -991,7 +993,33 @@ fn lower_bool_builtin(func: BuiltinFn, args: &[Expr], span: Span) -> Result<HirE
             }
             Ok(match func {
                 BuiltinFn::ShellNoSubshell => HirExpr::ShellNoSubshell(cmd),
-                _ => HirExpr::ShellNoNetwork(cmd),
+                BuiltinFn::ShellNoNetwork => HirExpr::ShellNoNetwork(cmd),
+                _ => HirExpr::ShellNoSecretExposure(cmd),
+            })
+        }
+        BuiltinFn::InTrustedText | BuiltinFn::ArgPresent => {
+            let Some(a0) = args.first() else {
+                return Err(HirError::TypeMismatch {
+                    message: format!("'{}' expects exactly 1 string argument", func.as_str()),
+                    span,
+                });
+            };
+            if args.len() != 1 {
+                return Err(HirError::TypeMismatch {
+                    message: format!("'{}' expects exactly 1 string argument", func.as_str()),
+                    span,
+                });
+            }
+            let (value, sort0) = lower_scalar(a0)?;
+            if !matches!(sort0, ScalarSort::Dynamic | ScalarSort::Str) {
+                return Err(HirError::TypeMismatch {
+                    message: format!("'{}' argument must be a string or field", func.as_str()),
+                    span: a0.span(),
+                });
+            }
+            Ok(match func {
+                BuiltinFn::ArgPresent => HirExpr::ArgPresent(value),
+                _ => HirExpr::InTrustedText(value),
             })
         }
         BuiltinFn::ShellPathsWithin => {

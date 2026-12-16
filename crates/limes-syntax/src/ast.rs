@@ -412,6 +412,14 @@ pub enum BuiltinFn {
     ShellNoNetwork,
     /// `shell_paths_within(cmd, root)` -> `Bool`
     ShellPathsWithin,
+    /// `shell_no_secret_exposure(cmd)` -> `Bool`
+    ShellNoSecretExposure,
+    /// `in_trusted_text(value)` -> `Bool`. True when the value is a bounded token
+    /// of the host-supplied user text on the envelope.
+    InTrustedText,
+    /// `arg_present(field)` -> `Bool`. True when the tool argument is a single scalar.
+    /// A missing field is false, not an evaluation error.
+    ArgPresent,
 }
 
 impl BuiltinFn {
@@ -432,6 +440,9 @@ impl BuiltinFn {
             Self::ShellNoSubshell => "shell_no_subshell",
             Self::ShellNoNetwork => "shell_no_network",
             Self::ShellPathsWithin => "shell_paths_within",
+            Self::ShellNoSecretExposure => "shell_no_secret_exposure",
+            Self::InTrustedText => "in_trusted_text",
+            Self::ArgPresent => "arg_present",
         }
     }
 }

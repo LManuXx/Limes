@@ -29,6 +29,9 @@
 .vscode/
 .idea/
 
+# Local secrets. Never commit.
+.env
+
 # Ephemeral runtime & local site preview files
 *.wal
 *.shm

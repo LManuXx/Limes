@@ -41,7 +41,13 @@ export declare class LimesGuard {
   evaluateCall(
     target: string,
     args: Record<string, unknown>,
-    opts?: { kind?: string; sessionId?: string; principalId?: string; timestampMs?: number },
+    opts?: {
+      kind?: string;
+      sessionId?: string;
+      principalId?: string;
+      timestampMs?: number;
+      trustedText?: string;
+    },
   ): Promise<LimesOutcome>;
   evaluateResponse(
     target: string,

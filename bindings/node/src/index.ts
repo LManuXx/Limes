@@ -198,23 +198,33 @@ export class LimesGuard {
   async evaluateCall(
     target: string,
     args: Record<string, unknown>,
-    opts?: { kind?: string; sessionId?: string; principalId?: string; timestampMs?: number },
+    opts?: {
+      kind?: string;
+      sessionId?: string;
+      principalId?: string;
+      timestampMs?: number;
+      trustedText?: string;
+    },
   ): Promise<LimesOutcome> {
     this.sequence += 1;
+    const envelope: Record<string, unknown> = {
+      session_id: opts?.sessionId ?? this.sessionId,
+      principal_id: opts?.principalId ?? this.principalId,
+      sequence_no: this.sequence,
+      timestamp_ms: opts?.timestampMs ?? Date.now(),
+      kind: opts?.kind ?? "tool",
+      target: encodeTarget(target),
+      phase: "before_call",
+      payload: args,
+      is_error: false,
+    };
+    if (typeof opts?.trustedText === "string" && opts.trustedText.length > 0) {
+      envelope.trusted_text = opts.trustedText.slice(0, 16384);
+    }
     const raw = await this.send({
       op: "evaluate_call",
       handle: this.handle,
-      payload: {
-        session_id: opts?.sessionId ?? this.sessionId,
-        principal_id: opts?.principalId ?? this.principalId,
-        sequence_no: this.sequence,
-        timestamp_ms: opts?.timestampMs ?? Date.now(),
-        kind: opts?.kind ?? "tool",
-        target: encodeTarget(target),
-        phase: "before_call",
-        payload: args,
-        is_error: false,
-      },
+      payload: envelope,
     });
     return raw as unknown as LimesOutcome;
   }

@@ -659,6 +659,12 @@ fn classify_word(word: &str) -> TokenKind {
         "shell_no_secret_exposure" => TokenKind::Builtin(BuiltinFn::ShellNoSecretExposure),
         "in_trusted_text" => TokenKind::Builtin(BuiltinFn::InTrustedText),
         "arg_present" => TokenKind::Builtin(BuiltinFn::ArgPresent),
+        "path_is_secret" => TokenKind::Builtin(BuiltinFn::PathIsSecret),
+        "path_is_control_plane" => TokenKind::Builtin(BuiltinFn::PathIsControlPlane),
+        "sql_is_readonly" => TokenKind::Builtin(BuiltinFn::SqlIsReadOnly),
+        "url_is_public_host" => TokenKind::Builtin(BuiltinFn::UrlIsPublicHost),
+        "windows_path_within" => TokenKind::Builtin(BuiltinFn::WindowsPathWithin),
+        "powershell_safe" => TokenKind::Builtin(BuiltinFn::PowershellSafe),
         other => TokenKind::Ident(other.to_owned()),
     }
 }

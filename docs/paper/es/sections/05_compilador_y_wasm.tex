@@ -28,7 +28,7 @@ Dentro de cada módulo \texttt{policy.wasm}, el estado mutable completo $\Sessio
   \item \texttt{history\_bitmap: u64}: Mapa de bits de hasta $64$ prerrequisitos \texttt{called\_before(ns::tool)}.
   \item \texttt{committed\_counts: [u32; P]} e \texttt{inflight\_counts: [u32; P]}: Contadores confirmados y en vuelo.
   \item \texttt{committed\_sums: [i64; Q]} e \texttt{inflight\_sums: [i64; Q]}: Acumuladores enteros en coma fija (escala $10^{-4}$ para erradicar desviaciones de redondeo IEEE-754 entre arquitecturas).
-  \item \texttt{ring\_buffers: [WindowRing; W]}: Búferes circulares acotados con tuplas \texttt{(timestamp\_ms: u64, delta: i64)} para ventanas deslizantes (\texttt{per 1h}), purgados usando el reloj monótono inyectado por el anfitrión.
+  \item \texttt{ring\_buffers: [WindowRing; W]}: Anillos fijos de $16$ sub-cubetas conservadoras \texttt{(bucket\_end\_ms: u64, delta: i64)} de ancho $\lceil W_{\text{ms}} / 15 \rceil$ para ventanas deslizantes (\texttt{per 1h}), agregando cuotas de alta frecuencia ($>16$ llamadas por ventana) dentro de $256\,\text{B}$ sin olvidar gasto anticipadamente.
 \end{itemize}
 
 Con menos de $4\,\text{KB}$ por sesión, un único nodo proxy con $1\,\text{GB}$ de RAM aloja más de $250{,}000$ sesiones activas simultáneas sin pausas de recolección de basura.

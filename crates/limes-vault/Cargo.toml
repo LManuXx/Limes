@@ -7,11 +7,15 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+default = ["os-rng"]
+os-rng = ["dep:getrandom"]
+
 [dependencies]
 aho-corasick.workspace = true
 base64.workspace = true
 blake3.workspace = true
-getrandom.workspace = true
+getrandom = { workspace = true, optional = true }
 hex.workspace = true
 limes-efa.workspace = true
 limes-extractors.workspace = true

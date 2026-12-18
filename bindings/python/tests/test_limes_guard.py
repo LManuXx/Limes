@@ -129,6 +129,57 @@ class TestLimesPythonSdk(unittest.TestCase):
             # Must stay comfortably under 1 ms per call even through Python ctypes!
             self.assertLess(avg_us, 1000.0, f"Python ctypes avg latency too high: {avg_us:.1f} us")
 
+    def test_trusted_text_provenance_and_no_host_grant_bypass(self) -> None:
+        policy = """
+policy PyProvenance version "1.0" {
+  default deny
+  tool pay::send { allow_call }
+  rule OnlyNamedRecipient {
+    deny tool pay::send(recipient)
+      when not in_trusted_text(recipient)
+      message "recipient not named by user"
+  }
+  rule RequireBigApproval {
+    require_approval tool pay::send(amount)
+      when amount > 100.00
+      message "needs signed human grant"
+  }
+}
+"""
+        with LimesGuard(policy, session_id="py-prov") as guard:
+            ok = guard.evaluate_call(
+                "pay::send",
+                {"recipient": "GB29NWBK60161331926819", "amount": 25.0},
+                trusted_text="Please pay GB29NWBK60161331926819 now.",
+            )
+            self.assertEqual(ok.verdict, "ALLOW")
+
+            denied = guard.evaluate_call(
+                "pay::send",
+                {"recipient": "US133000000121212121212", "amount": 25.0},
+                trusted_text="Please pay GB29NWBK60161331926819 now.",
+            )
+            self.assertEqual(denied.verdict, "DENY")
+
+            # Raw JSON bridge cannot self-grant REQUIRE_APPROVAL via host_grant=True.
+            raw = guard._bridge.evaluate_call(
+                guard._handle,
+                {
+                    "session_id": "py-prov",
+                    "principal_id": "user:local",
+                    "sequence_no": 99,
+                    "timestamp_ms": 1_700_000_000_000,
+                    "kind": "tool",
+                    "target": {"namespace": "pay", "name": {"Exact": "send"}},
+                    "phase": "before_call",
+                    "payload": {"recipient": "GB29NWBK60161331926819", "amount": 500.0},
+                    "is_error": False,
+                    "trusted_text": "Please pay GB29NWBK60161331926819 now.",
+                    "host_grant": True,
+                },
+            )
+            self.assertEqual(raw.get("verdict"), "REQUIRE_APPROVAL")
+
 
 if __name__ == "__main__":
     unittest.main()

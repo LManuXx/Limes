@@ -5,8 +5,9 @@ use std::collections::VecDeque;
 
 use limes_extractors::{
     bounded_token_in, canonical_lexical_path, email_domains_all_in, extract_url_host,
-    extract_url_scheme, path_within, shell_commands_in, shell_no_network, shell_no_secret_exposure,
-    shell_no_subshell, shell_paths_within,
+    extract_url_scheme, path_is_control_plane, path_is_secret, path_within, powershell_safe,
+    shell_commands_in, shell_no_network, shell_no_secret_exposure, shell_no_subshell,
+    shell_paths_within, sql_is_readonly, url_is_public_host, windows_path_within,
 };
 use limes_hir::{HirConst, HirExpr, HirLimitMetric, HirScalar};
 use limes_syntax::{CompOp, LogicalOp};
@@ -17,7 +18,9 @@ use limes_types::{
 };
 use serde_json::Value;
 
-use crate::model::{BudgetSlotId, EfaProgram, HistoryBitId, WINDOW_RING_CAPACITY};
+use crate::model::{
+    BudgetSlotId, EfaProgram, HistoryBitId, WINDOW_RING_CAPACITY, sliding_bucket_end_ms,
+};
 
 /// Lookup trait allowing the EFA evaluator to query security labels of symbolic
 /// `$LIMES:<TAG>:<NONCE>$` handles stored in `limes-vault` without coupling
@@ -128,6 +131,24 @@ impl EfaSessionState {
         self.ambient_label.integrity = self.ambient_label.integrity.max_trust(target_integrity);
         self.ambient_label.compartments =
             CompartmentMask(self.ambient_label.compartments.0 & !clear_compartments.0);
+    }
+
+    /// Releases previously reserved `inflight` budget deltas without committing
+    /// them (used when an in-flight call is aborted, reset, or fails hydration
+    /// before reaching the upstream tool).
+    pub fn release_inflight_receipt(&mut self, receipt: &ReservationReceipt) {
+        for &(slot_id, delta) in &receipt.reservations {
+            if let Some(slot) = self.budget_slots.get_mut(usize::from(slot_id.0)) {
+                let next_raw = slot
+                    .inflight
+                    .as_fixed()
+                    .raw_scaled()
+                    .saturating_sub(delta.as_fixed().raw_scaled());
+                slot.inflight =
+                    BudgetDelta::try_new(FixedI64::from_scaled(core::cmp::max(0, next_raw)))
+                        .unwrap_or(BudgetDelta::ZERO);
+            }
+        }
     }
 }
 
@@ -337,14 +358,18 @@ pub fn evaluate_before_call(
             );
         };
         slot_state.evict_expired(envelope.timestamp_ms, budget.window);
-        if matches!(budget.window, WindowSpec::SlidingMs(_)) {
-            let pending = usize::from(slot_state.inflight.as_fixed().raw_scaled() > 0);
-            if slot_state.sliding_entries.len().saturating_add(pending) >= WINDOW_RING_CAPACITY {
+        if let WindowSpec::SlidingMs(win_ms) = budget.window {
+            let bucket_end = sliding_bucket_end_ms(envelope.timestamp_ms, win_ms);
+            let can_coalesce = slot_state
+                .sliding_entries
+                .back()
+                .is_some_and(|&(ts, _)| ts == bucket_end);
+            if slot_state.sliding_entries.len() >= WINDOW_RING_CAPACITY && !can_coalesce {
                 return deny_outcome(
                     "SlidingWindowAccountingFull",
                     false,
                     None,
-                    "LIMES sliding window cannot track another in-window event without forgetting spend."
+                    "LIMES sliding window cannot track another in-window bucket without forgetting spend."
                         .to_owned(),
                 );
             }
@@ -450,12 +475,17 @@ pub fn evaluate_after_call(
             slot_state.evict_expired(envelope.timestamp_ms, spec.window);
             if let Ok(new_comm) = slot_state.committed.checked_add(delta) {
                 slot_state.committed = new_comm;
-                if matches!(spec.window, WindowSpec::SlidingMs(_))
-                    && slot_state.sliding_entries.len() < WINDOW_RING_CAPACITY
-                {
-                    slot_state
-                        .sliding_entries
-                        .push_back((envelope.timestamp_ms, delta));
+                if let WindowSpec::SlidingMs(win_ms) = spec.window {
+                    let bucket_end = sliding_bucket_end_ms(envelope.timestamp_ms, win_ms);
+                    if let Some((last_ts, last_delta)) = slot_state.sliding_entries.back_mut()
+                        && *last_ts == bucket_end
+                    {
+                        if let Ok(merged) = last_delta.checked_add(delta) {
+                            *last_delta = merged;
+                        }
+                    } else if slot_state.sliding_entries.len() < WINDOW_RING_CAPACITY {
+                        slot_state.sliding_entries.push_back((bucket_end, delta));
+                    }
                 }
             }
         }
@@ -789,6 +819,21 @@ fn eval_bool_expr(
             optional_string(value, payload).is_some_and(|text| bounded_token_in(trusted, &text))
         ),
         HirExpr::ArgPresent(value) => Ok(scalar_is_present(value, payload)),
+        HirExpr::PathIsSecret(path) => path_is_secret(&eval_string_scalar(path, payload)?),
+        HirExpr::PathIsControlPlane(path) => {
+            path_is_control_plane(&eval_string_scalar(path, payload)?)
+        }
+        HirExpr::SqlIsReadOnly(sql) => sql_is_readonly(&eval_string_scalar(sql, payload)?),
+        HirExpr::UrlIsPublicHost(url) => url_is_public_host(&eval_string_scalar(url, payload)?),
+        HirExpr::WindowsPathWithin {
+            candidate,
+            sandbox_root,
+        } => {
+            let cand = eval_string_scalar(candidate, payload)?;
+            let root = eval_string_scalar(sandbox_root, payload)?;
+            windows_path_within(&cand, &root)
+        }
+        HirExpr::PowershellSafe(cmd) => powershell_safe(&eval_string_scalar(cmd, payload)?),
     }
 }
 

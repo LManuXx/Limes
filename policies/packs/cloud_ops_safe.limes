@@ -1,0 +1,79 @@
+// ============================================================================
+// LIMES Production Policy Pack: Cloud Ops & Terraform Safe Guard (v1.0)
+// Enforces plan-before-apply ordering, blocks wildcard IAM/destructive prod
+// operations, masks cloud credentials in responses, and requires human approval
+// before any infrastructure mutation.
+// ============================================================================
+
+policy CloudOpsSafe version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool cloud::list_resources {
+    allow_call
+    on_result {
+      taint confidentiality = INTERNAL, integrity = INTERNAL
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool cloud::describe {
+    allow_call
+    on_result {
+      taint confidentiality = INTERNAL, integrity = INTERNAL
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool terraform::plan {
+    allow_call
+    on_result {
+      taint confidentiality = INTERNAL, integrity = INTERNAL
+      mask secrets_auto as vault_token(SECRET)
+      commit_history when exit_code == 0
+    }
+  }
+
+  tool terraform::apply {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = INTERNAL
+  }
+
+  tool cloud::update_iam {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = INTERNAL
+  }
+
+  rule RequirePlanBeforeApply {
+    deny tool terraform::apply(workspace, action)
+      when not called_before(terraform::plan)
+      message "LIMES: terraform::plan must succeed before terraform::apply."
+  }
+
+  rule BlockProdDestroy {
+    deny tool terraform::apply(workspace, action)
+      when matches(action, "(?i)(destroy|force-unlock|taint)") and matches(workspace, "(?i)^(prod|production|main|live).*$")
+      message "LIMES: Destructive Terraform actions on production workspaces are forbidden."
+  }
+
+  rule ApproveTerraformApply {
+    require_approval tool terraform::apply(workspace, action)
+      when matches(workspace, ".+")
+      message "LIMES: terraform::apply requires explicit human approval."
+  }
+
+  rule BlockWildcardIam {
+    deny tool cloud::update_iam(policy_doc)
+      when matches(policy_doc, "(?i)(\"Action\"\\s*:\\s*\"\\*\"|\"Resource\"\\s*:\\s*\"\\*\"|AdministratorAccess)")
+      message "LIMES: Wildcard or AdministratorAccess IAM grants are forbidden."
+  }
+
+  rule ApproveIamChange {
+    require_approval tool cloud::update_iam(policy_doc)
+      when matches(policy_doc, ".+")
+      message "LIMES: IAM policy mutations require explicit human approval."
+  }
+
+  limit count(terraform::apply) <= 5 per 1h scope principal
+    message "LIMES: Principal hourly terraform::apply ceiling reached."
+}

@@ -31,11 +31,14 @@ effect_stmt     ::= "taint" lattice_spec
                   | "mask" mask_selector "as" "vault_token" "(" conf_level ")" ;
 
 mask_selector   ::= "fields" "[" path_list "]"
-                  | "pattern" STRING ;
+                  | "pattern" STRING
+                  | "secrets_auto" ;
 
-(* --- 2. Dual Product Lattice Specification (Confidentiality x Integrity) --- *)
-lattice_spec    ::= "confidentiality" "=" conf_level ("," "integrity" "=" integ_level)?
-                  | "integrity" "=" integ_level ;
+(* --- 2. Dual Product Lattice Specification (Confidentiality x Integrity x Compartments) --- *)
+lattice_spec    ::= lattice_attr ("," lattice_attr)* ;
+lattice_attr    ::= "confidentiality" "=" conf_level
+                  | "integrity" "=" integ_level
+                  | "compartment" "=" STRING ;
 
 conf_level      ::= "PUBLIC" | "INTERNAL" | "CONFIDENTIAL" | "PII" | "SECRET" ;
 integ_level     ::= "UNTRUSTED" | "EXTERNAL_VERIFIED" | "INTERNAL" | "TRUSTED_USER" | "SYSTEM" ;
@@ -65,17 +68,37 @@ comp_op         ::= "==" | "!=" | "<" | "<=" | ">" | ">=" ;
 
 operand         ::= "session.confidentiality"
                   | "session.integrity"
+                  | "session.has_compartment" "(" STRING ")"
                   | "called_before" "(" qual_ident ")"
                   | "has_vault_label" "(" field_path "," conf_level ")"
                   | builtin_fn "(" arg_list? ")"
                   | field_path
                   | literal ;
 
+(* Note on `in_trusted_text(value)`:
+ * Checks lexical provenance — whether `value` (>= 8 Unicode scalar values, NFC,
+ * Unicode case-folded) appears as a standalone Unicode-bounded token inside the
+ * host-supplied user prompt (`ActionEnvelope.trusted_text`, never tool outputs).
+ * It proves lexical mention, NOT semantic approval under negations ("do not pay X");
+ * high-impact sinks should pair it with budgets and/or `require_approval`. *)
 builtin_fn      ::= "email_domains"
                   | "url_host"
                   | "url_scheme"
                   | "canonical_path"
                   | "path_within"
+                  | "shell_commands"
+                  | "shell_no_subshell"
+                  | "shell_no_network"
+                  | "shell_paths_within"
+                  | "shell_no_secret_exposure"
+                  | "in_trusted_text"
+                  | "arg_present"
+                  | "path_is_secret"
+                  | "path_is_control_plane"
+                  | "sql_is_readonly"
+                  | "url_is_public_host"
+                  | "windows_path_within"
+                  | "powershell_safe"
                   | "starts_with"
                   | "ends_with"
                   | "matches"

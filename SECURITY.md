@@ -21,10 +21,10 @@ We aim to acknowledge reports within **72 hours** and publish a verified fix plu
 
 ## Threat Model & Honest Residual Boundaries
 
-LIMES enforces **deterministic, fail-closed control-plane boundaries** at the tool/MCP/SDK/mesh interface:
-- **In scope:** policy evaluation bypasses, WASM ABI / fuel escapes, Dual-Lattice IFC or compartment leaks, Vault v2 tokenization/hydration/scrubbing leaks, extractor bypasses (RFC-5322 email, RFC-3986 URL, POSIX path, POSIX Shell AST, ReDoS), budget accounting/TOCTOU races, JWT/HMAC/Ed25519 verification bypasses, HTTP request smuggling, audit-chain forgery, and panics/DoS in parsers.
+LIMES enforces **deterministic, fail-closed control-plane boundaries** at the tool/MCP/AI-gateway/SDK/mesh interface:
+- **In scope:** policy evaluation bypasses, WASM ABI / fuel escapes, Dual-Lattice IFC or compartment leaks, Vault v2.5 tokenization/hydration/scrubbing leaks, extractor bypasses (RFC-5322 email, RFC-3986 URL, CIDR/DNS/redirect anti-SSRF, POSIX & Windows paths, symlink escapes, POSIX Shell AST, SQL read-only AST, PowerShell/`cmd.exe` AST, ReDoS), budget accounting/TOCTOU races, JWT/HMAC/Ed25519/signed-bundle verification bypasses, HTTP request smuggling, audit-chain forgery, and panics/DoS in parsers.
 - **Explicitly outside any tool-bus monitor (documented in our whitepaper §8):**
   1. Pure text-only persuasion in natural-language LLM replies that invoke no tool call and access no vaulted secret.
   2. Secrets embedded in unstructured free text that match neither declared JSON `FieldPath` rules nor `secrets_auto` heuristics (handled conservatively via session-level confidentiality tainting).
   3. Host UI Markdown image rendering (`![leak](https://evil.example/...)`), which must be mitigated by host CSP (`img-src 'self'`).
-  4. Native Windows path/PowerShell syntax (POSIX-only in `v0.1.x`) and DNS-rebinding/HTTP-redirect resolution inside `readonly_research` (planned for `v0.2`).
+  4. DNS-rebinding attacks occurring inside an external upstream MCP server that performs its own HTTP fetches outside `limes proxy`'s `HttpUpstream` / `post_http_json_checked` boundary.

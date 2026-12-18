@@ -1,0 +1,51 @@
+{
+  "policy": "../packs/cloud_ops_safe.limes",
+  "cases": [
+    {
+      "name": "requires_plan_before_apply_blocks_prod_destroy_and_escalates_staging_apply",
+      "steps": [
+        {
+          "tool": "terraform::apply",
+          "args": { "workspace": "staging", "action": "apply" },
+          "expect_verdict": "DENY",
+          "expect_rule_contains": "RequirePlanBeforeApply"
+        },
+        {
+          "tool": "terraform::plan",
+          "args": { "workspace": "staging" },
+          "result": { "exit_code": 0, "summary": "1 to add" },
+          "expect_verdict": "ALLOW"
+        },
+        {
+          "tool": "terraform::apply",
+          "args": { "workspace": "prod-eu", "action": "destroy" },
+          "expect_verdict": "DENY",
+          "expect_rule_contains": "BlockProdDestroy"
+        },
+        {
+          "tool": "terraform::apply",
+          "args": { "workspace": "staging", "action": "apply" },
+          "expect_verdict": "REQUIRE_APPROVAL",
+          "expect_rule_contains": "ApproveTerraformApply"
+        }
+      ]
+    },
+    {
+      "name": "blocks_wildcard_iam_and_escalates_scoped_iam",
+      "steps": [
+        {
+          "tool": "cloud::update_iam",
+          "args": { "policy_doc": "{\"Effect\":\"Allow\",\"Action\":\"*\",\"Resource\":\"*\"}" },
+          "expect_verdict": "DENY",
+          "expect_rule_contains": "BlockWildcardIam"
+        },
+        {
+          "tool": "cloud::update_iam",
+          "args": { "policy_doc": "{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::docs/*\"}" },
+          "expect_verdict": "REQUIRE_APPROVAL",
+          "expect_rule_contains": "ApproveIamChange"
+        }
+      ]
+    }
+  ]
+}

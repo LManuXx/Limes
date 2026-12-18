@@ -13,9 +13,19 @@ const MIN_ENTROPY_MILLI_BITS: u32 = 3_800;
 
 /// Known high-confidence credential prefixes.
 const KNOWN_SECRET_PREFIXES: &[&str] = &[
+    "sk-ant-",
+    "sk-proj-",
     "sk-",
     "sk_live_",
     "sk_test_",
+    "rk_live_",
+    "rk_test_",
+    "whsec_",
+    "xai-",
+    "hf_",
+    "SG.",
+    "sq0atp-",
+    "sq0csp-",
     "ghp_",
     "gho_",
     "ghu_",
@@ -28,6 +38,7 @@ const KNOWN_SECRET_PREFIXES: &[&str] = &[
     "xoxp-",
     "xoxa-",
     "xoxr-",
+    "xoxe-",
     "AIza",
     "glpat-",
     "npm_",
@@ -71,9 +82,11 @@ pub fn encoded_secret_variants(raw: &str) -> Vec<String> {
     variants
 }
 
-/// Finds non-overlapping byte spans `(start, end)` of likely secrets in
-/// free-form text using known credential prefixes, PEM headers, JWT shapes,
-/// and integer-only Shannon entropy.
+/// Finds strictly ascending, non-overlapping byte spans `(start, end)` of
+/// likely secrets in free-form text using known credential prefixes, PEM
+/// private key blocks, JWT shapes, `=` / `:` assignments (YAML/JSON/INI/dotenv),
+/// `Bearer`/`Basic` authorization headers, credential-bearing URIs, and
+/// integer-only Shannon entropy.
 #[must_use]
 pub fn detect_secret_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
@@ -82,6 +95,8 @@ pub fn detect_secret_spans(text: &str) -> Vec<(usize, usize)> {
     let mut idx = 0;
 
     push_assignment_spans(text, &mut spans);
+    push_auth_header_spans(text, &mut spans);
+    push_credential_uri_spans(text, &mut spans);
     while idx < len {
         // 1. PEM private key blocks: `-----BEGIN ... PRIVATE KEY-----` ... `-----END ...-----`
         if let Some(rest) = text.get(idx..)
@@ -140,24 +155,51 @@ pub fn detect_secret_spans(text: &str) -> Vec<(usize, usize)> {
         }
     }
 
+    normalize_spans(&mut spans);
     spans
+}
+
+fn normalize_spans(spans: &mut Vec<(usize, usize)>) {
+    spans.sort_by_key(|&(start, end)| (start, core::cmp::Reverse(end)));
+    let mut kept: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    let mut last_end = 0_usize;
+    for &(start, end) in spans.iter() {
+        if start < end && start >= last_end {
+            kept.push((start, end));
+            last_end = end;
+        }
+    }
+    *spans = kept;
 }
 
 fn push_assignment_spans(text: &str, spans: &mut Vec<(usize, usize)>) {
     let bytes = text.as_bytes();
     let mut idx = 0_usize;
     while idx < bytes.len() {
-        if bytes.get(idx) != Some(&b'=') {
+        let Some(&sep) = bytes.get(idx) else {
+            break;
+        };
+        let is_sep =
+            sep == b'=' || (sep == b':' && bytes.get(idx.saturating_add(1)) != Some(&b'/'));
+        if !is_sep {
             idx = idx.saturating_add(1);
             continue;
         }
-        let key_end = idx;
-        let mut key_start = idx;
+
+        // Walk backward over horizontal whitespace and optional closing quote around key.
+        let mut key_end = idx;
+        while key_end > 0 && matches!(bytes.get(key_end.saturating_sub(1)), Some(b' ' | b'\t')) {
+            key_end = key_end.saturating_sub(1);
+        }
+        if key_end > 0 && matches!(bytes.get(key_end.saturating_sub(1)), Some(b'"' | b'\'')) {
+            key_end = key_end.saturating_sub(1);
+        }
+        let mut key_start = key_end;
         while key_start > 0 {
-            let Some(byte) = bytes.get(key_start.saturating_sub(1)) else {
+            let Some(&byte) = bytes.get(key_start.saturating_sub(1)) else {
                 break;
             };
-            if byte.is_ascii_alphanumeric() || *byte == b'_' {
+            if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' {
                 key_start = key_start.saturating_sub(1);
             } else {
                 break;
@@ -167,36 +209,206 @@ fn push_assignment_spans(text: &str, spans: &mut Vec<(usize, usize)>) {
             idx = idx.saturating_add(1);
             continue;
         };
-        let key_folded = key.to_ascii_lowercase();
+        // Never re-tokenize inside an existing `$LIMES:<TAG>:<16-hex>$` vault handle.
+        if text
+            .get(..key_start)
+            .is_some_and(|prefix| prefix.ends_with("$LIMES:"))
+        {
+            idx = idx.saturating_add(1);
+            continue;
+        }
+        let key_folded = key.to_ascii_lowercase().replace('-', "_");
         if !is_secret_assignment_key(&key_folded) {
             idx = idx.saturating_add(1);
             continue;
         }
-        let val_start = idx.saturating_add(1);
-        let mut val_end = val_start;
-        while let Some(byte) = bytes.get(val_end) {
-            if byte.is_ascii_whitespace()
-                || *byte == b'&'
-                || *byte == b'"'
-                || *byte == b'\''
-                || *byte == b','
-                || *byte == b';'
-            {
-                break;
-            }
-            val_end = val_end.saturating_add(1);
+
+        // Walk forward over horizontal whitespace after separator.
+        let mut cursor = idx.saturating_add(1);
+        while matches!(bytes.get(cursor), Some(b' ' | b'\t')) {
+            cursor = cursor.saturating_add(1);
         }
+
+        let (val_start, val_end, next_idx) = match bytes.get(cursor) {
+            Some(&q @ (b'"' | b'\'')) => {
+                let start = cursor.saturating_add(1);
+                let mut end = start;
+                while let Some(&b) = bytes.get(end) {
+                    if b == b'\\' && end.saturating_add(1) < bytes.len() {
+                        end = end.saturating_add(2);
+                        continue;
+                    }
+                    if b == q || b == b'\n' || b == b'\r' {
+                        break;
+                    }
+                    end = end.saturating_add(1);
+                }
+                let advance = if bytes.get(end) == Some(&q) {
+                    end.saturating_add(1)
+                } else {
+                    end
+                };
+                (start, end, advance)
+            }
+            _ => {
+                let start = cursor;
+                let mut end = start;
+                while let Some(&byte) = bytes.get(end) {
+                    if byte.is_ascii_whitespace()
+                        || matches!(byte, b'&' | b'"' | b'\'' | b',' | b';' | b')' | b'}' | b']')
+                    {
+                        break;
+                    }
+                    end = end.saturating_add(1);
+                }
+                (start, end, end)
+            }
+        };
+
         let Some(value) = text.get(val_start..val_end) else {
             break;
         };
-        let digit_pin = matches!(key_folded.as_str(), "pin" | "cvv" | "otp")
-            && (4..=8).contains(&value.len())
-            && value.bytes().all(|byte| byte.is_ascii_digit());
-        if digit_pin || value.len() >= 8 {
-            spans.push((val_start, val_end));
+        if !value.starts_with("$LIMES:") {
+            let digit_pin = matches!(key_folded.as_str(), "pin" | "cvv" | "otp")
+                && (4..=8).contains(&value.len())
+                && value.bytes().all(|byte| byte.is_ascii_digit());
+            if (digit_pin || value.len() >= 8) && !span_overlaps(spans, val_start, val_end) {
+                spans.push((val_start, val_end));
+            }
         }
-        idx = val_end.max(idx.saturating_add(1));
+        idx = next_idx.max(idx.saturating_add(1));
     }
+}
+
+fn push_auth_header_spans(text: &str, spans: &mut Vec<(usize, usize)>) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0_usize;
+    while i < len {
+        let preceded_by_word = i > 0
+            && bytes
+                .get(i.saturating_sub(1))
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if !preceded_by_word {
+            let scheme_len = if starts_with_ignore_ascii_case(bytes, i, b"bearer") {
+                Some(6)
+            } else if starts_with_ignore_ascii_case(bytes, i, b"basic") {
+                Some(5)
+            } else {
+                None
+            };
+            if let Some(slen) = scheme_len {
+                let after_scheme = i.saturating_add(slen);
+                if matches!(bytes.get(after_scheme), Some(b' ' | b'\t')) {
+                    let mut tok_start = after_scheme;
+                    while matches!(bytes.get(tok_start), Some(b' ' | b'\t')) {
+                        tok_start = tok_start.saturating_add(1);
+                    }
+                    let mut tok_end = tok_start;
+                    while let Some(&b) = bytes.get(tok_end) {
+                        if b.is_ascii_alphanumeric()
+                            || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+                        {
+                            tok_end = tok_end.saturating_add(1);
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(tok) = text.get(tok_start..tok_end)
+                        && tok.len() >= 12
+                        && !tok.starts_with("$LIMES:")
+                        && !span_overlaps(spans, tok_start, tok_end)
+                    {
+                        spans.push((tok_start, tok_end));
+                        i = tok_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+fn push_credential_uri_spans(text: &str, spans: &mut Vec<(usize, usize)>) {
+    let bytes = text.as_bytes();
+    let mut search_from = 0_usize;
+    while let Some(rel) = text.get(search_from..).and_then(|s| s.find("://")) {
+        let sep = search_from.saturating_add(rel);
+        let mut scheme_start = sep;
+        while scheme_start > 0 {
+            let Some(&b) = bytes.get(scheme_start.saturating_sub(1)) else {
+                break;
+            };
+            if b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.' {
+                scheme_start = scheme_start.saturating_sub(1);
+            } else {
+                break;
+            }
+        }
+        let scheme = text
+            .get(scheme_start..sep)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let auth_start = sep.saturating_add(3);
+        search_from = auth_start;
+        if !matches!(
+            scheme.as_str(),
+            "postgres"
+                | "postgresql"
+                | "mysql"
+                | "redis"
+                | "rediss"
+                | "amqp"
+                | "amqps"
+                | "mongodb"
+                | "mongodb+srv"
+                | "http"
+                | "https"
+        ) {
+            continue;
+        }
+        let mut auth_end = auth_start;
+        while let Some(&b) = bytes.get(auth_end) {
+            if b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'/' | b'?' | b'#' | b'"' | b'\'' | b',' | b';' | b')' | b'}' | b']'
+                )
+            {
+                break;
+            }
+            auth_end = auth_end.saturating_add(1);
+        }
+        let Some(authority) = text.get(auth_start..auth_end) else {
+            continue;
+        };
+        let Some(at_rel) = authority.rfind('@') else {
+            continue;
+        };
+        let Some(userinfo) = authority.get(..at_rel) else {
+            continue;
+        };
+        let Some(colon_rel) = userinfo.find(':') else {
+            continue;
+        };
+        let pass_start = auth_start.saturating_add(colon_rel).saturating_add(1);
+        let pass_end = auth_start.saturating_add(at_rel);
+        if let Some(pass) = text.get(pass_start..pass_end)
+            && pass.len() >= 4
+            && !pass.starts_with("$LIMES:")
+            && !span_overlaps(spans, pass_start, pass_end)
+        {
+            spans.push((pass_start, pass_end));
+        }
+    }
+}
+
+fn starts_with_ignore_ascii_case(haystack: &[u8], offset: usize, needle: &[u8]) -> bool {
+    let Some(slice) = haystack.get(offset..offset.saturating_add(needle.len())) else {
+        return false;
+    };
+    slice.eq_ignore_ascii_case(needle)
 }
 
 fn span_overlaps(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
@@ -206,10 +418,36 @@ fn span_overlaps(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
 }
 
 fn is_secret_assignment_key(key: &str) -> bool {
-    matches!(
+    if matches!(
         key,
-        "secret" | "password" | "passwd" | "token" | "api_key" | "apikey" | "pin" | "cvv" | "otp"
-    )
+        "secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "token"
+            | "api_key"
+            | "apikey"
+            | "private_key"
+            | "access_key"
+            | "client_secret"
+            | "signing_key"
+            | "master_key"
+            | "webhook_secret"
+            | "pin"
+            | "cvv"
+            | "otp"
+    ) {
+        return true;
+    }
+    key.ends_with("_secret")
+        || key.ends_with("_password")
+        || key.ends_with("_passwd")
+        || key.ends_with("_token")
+        || key.ends_with("_api_key")
+        || key.ends_with("_apikey")
+        || key.ends_with("_private_key")
+        || key.ends_with("_access_key")
+        || key.ends_with("_signing_key")
 }
 
 fn is_detected_secret(token: &str) -> bool {
@@ -225,6 +463,13 @@ fn is_detected_secret(token: &str) -> bool {
     // JWT shape: three base64url segments starting with `eyJ`.
     if token.starts_with("eyJ") && token.bytes().filter(|&b| b == b'.').count() == 2 {
         return true;
+    }
+    // Plain URLs without credentials and absolute filesystem paths are handled
+    // by `push_credential_uri_spans` / `push_assignment_spans`; skip generic
+    // entropy flagging so normal URLs (`https://docs.example.com:8443/v1/guide`)
+    // are not corrupted.
+    if token.starts_with("http://") || token.starts_with("https://") || token.starts_with('/') {
+        return false;
     }
     if token.len() < MIN_ENTROPY_TOKEN_LEN {
         return false;

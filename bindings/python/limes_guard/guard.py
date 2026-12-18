@@ -117,7 +117,6 @@ class LimesGuard:
         sequence_no: int | None = None,
         timestamp_ms: int | None = None,
         trusted_text: str | None = None,
-        host_grant: bool = False,
     ) -> LimesOutcome:
         if self._closed:
             return LimesOutcome(
@@ -144,8 +143,6 @@ class LimesGuard:
         text = trusted_text if trusted_text is not None else getattr(self, "trusted_text", "")
         if isinstance(text, str) and text:
             envelope["trusted_text"] = text[:16384]
-        if host_grant:
-            envelope["host_grant"] = True
         return LimesOutcome.from_raw(self._bridge.evaluate_call(self._handle, envelope))
 
     def evaluate_response(

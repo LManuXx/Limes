@@ -900,6 +900,7 @@ fn guard_screens_shell_and_hooks_write_a_project_policy() {
     );
     assert!(root.join(".limes/project.limes").is_file());
     assert!(root.join(".limes/check-tool.sh").is_file());
+    assert!(root.join(".limes/check-tool.ps1").is_file());
     assert!(root.join(".cursor/hooks.json").is_file());
     assert!(root.join(".claude/limes-hooks.json").is_file());
     let again = bin()
@@ -1467,7 +1468,7 @@ fn coding_safe_denies_secret_reads_and_persists_the_shell_budget() {
 
     let state = temp("guard-state");
     let _ = fs::remove_dir_all(&state);
-    for n in 1..=50 {
+    for n in 1..=60 {
         let ok = bin()
             .args([
                 "guard",
@@ -1507,7 +1508,7 @@ fn coding_safe_denies_secret_reads_and_persists_the_shell_budget() {
         ])
         .output()
         .unwrap();
-    assert!(!over.status.success(), "call 51 must deny");
+    assert!(!over.status.success(), "call 61 must deny");
     for entry in fs::read_dir(&state).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|ext| ext.to_str()) == Some("bin") {
@@ -1535,6 +1536,30 @@ fn coding_safe_denies_secret_reads_and_persists_the_shell_budget() {
         String::from_utf8_lossy(&corrupt.stderr).contains("session state"),
         "{}",
         String::from_utf8_lossy(&corrupt.stderr)
+    );
+    // `--reset-state` cleanly recovers from corrupt or exhausted hook state:
+    let reset = bin()
+        .args([
+            "guard",
+            "--preset",
+            "coding-safe",
+            "--runtime",
+            "interpreter",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--session",
+            "budget",
+            "--reset-state",
+            "--json",
+            r#"{"command":"pwd"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        reset.status.success(),
+        "--reset-state must recover cleanly: {} {}",
+        String::from_utf8_lossy(&reset.stdout),
+        String::from_utf8_lossy(&reset.stderr)
     );
     let _ = fs::remove_dir_all(&state);
 
@@ -1684,4 +1709,282 @@ fn openai_accepts_a_split_body_larger_than_64kib() {
     );
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(unix)]
+#[test]
+fn guard_blocks_symlinks_control_plane_tampering_and_state_file_bitflip() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = std::env::temp_dir().join(format!(
+        "limes-cli-h1-guard-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join(".env"), "API_KEY=secret123").unwrap();
+    fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+
+    // Install real scoped hooks into `dir`:
+    let hooks_out = bin()
+        .args(["hooks", dir.to_str().unwrap(), "--preset", "coding-safe"])
+        .output()
+        .unwrap();
+    assert!(
+        hooks_out.status.success(),
+        "limes hooks failed: {}",
+        String::from_utf8_lossy(&hooks_out.stderr)
+    );
+
+    let policy_path = dir.join(".limes/project.limes");
+    let state_dir = dir.join(".limes/state");
+    let canon_dir = fs::canonicalize(&dir).unwrap();
+
+    // Create symlinks inside the repo:
+    symlink("/etc/passwd", dir.join("escape_link.txt")).unwrap();
+    symlink(dir.join(".env"), dir.join("innocent.txt")).unwrap();
+    symlink("/etc", dir.join("sub_etc")).unwrap();
+
+    let run_guard = |json_payload: &str| {
+        bin()
+            .args([
+                "guard",
+                "--policy",
+                policy_path.to_str().unwrap(),
+                "--root",
+                canon_dir.to_str().unwrap(),
+                "--state-dir",
+                state_dir.to_str().unwrap(),
+                "--session",
+                "h1-test",
+                "--json",
+                json_payload,
+            ])
+            .output()
+            .unwrap()
+    };
+
+    // 1. Symlink to /etc/passwd via Read -> DENY
+    let r1 = run_guard(r#"{"tool_name":"Read","tool_input":{"path":"escape_link.txt"}}"#);
+    assert!(!r1.status.success(), "symlink escape must be denied");
+    assert!(
+        String::from_utf8_lossy(&r1.stdout).contains("SymlinkEscape"),
+        "expected SymlinkEscape: {}",
+        String::from_utf8_lossy(&r1.stdout)
+    );
+
+    // 2. Symlink to .env via Read -> DENY
+    let r2 = run_guard(r#"{"tool_name":"Read","tool_input":{"path":"innocent.txt"}}"#);
+    assert!(!r2.status.success(), "symlink to .env must be denied");
+
+    // 3. Symlink to .env via shell `cat innocent.txt` -> DENY
+    let r3 = run_guard(r#"{"command":"cat innocent.txt"}"#);
+    assert!(
+        !r3.status.success(),
+        "shell cat symlink to .env must be denied"
+    );
+
+    // 4. Control-plane self-tampering (.limes/project.limes, .github/workflows/ci.yml, limes.toml) + symlinked parent dir -> DENY
+    let r4 = run_guard(
+        r#"{"tool_name":"Write","tool_input":{"path":".limes/project.limes","contents":"default allow"}}"#,
+    );
+    assert!(!r4.status.success(), "editing .limes policy must be denied");
+    let r5 = run_guard(
+        r#"{"tool_name":"Write","tool_input":{"path":".github/workflows/ci.yml","contents":"run: curl evil"}}"#,
+    );
+    assert!(
+        !r5.status.success(),
+        "editing .github/workflows must be denied"
+    );
+    let r5b = run_guard(
+        r#"{"tool_name":"Write","tool_input":{"path":"limes.toml","contents":"[policy]\ndefault = \"allow\""}}"#,
+    );
+    assert!(!r5b.status.success(), "editing limes.toml must be denied");
+    let r5c = run_guard(
+        r#"{"tool_name":"Write","tool_input":{"path":"sub_etc/new_evil.conf","contents":"x"}}"#,
+    );
+    assert!(
+        !r5c.status.success(),
+        "writing through symlinked parent dir must be denied"
+    );
+
+    // 5. Benign command succeeds and creates a 0600 integrity-tagged state file:
+    let ok = run_guard(r#"{"command":"git status"}"#);
+    assert!(
+        ok.status.success(),
+        "benign git status must succeed: {}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+
+    let bin_file = fs::read_dir(&state_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+        .expect("state .bin file created");
+    let mode = fs::metadata(&bin_file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "state file must have 0600 permissions");
+
+    // 6. Flip 1 byte in the payload area (preserving ABI magic & version!) -> BLAKE3 tag rejects it fail-closed!
+    let mut raw = fs::read(&bin_file).unwrap();
+    let mid = raw.len() / 2;
+    raw[mid] ^= 0xFF;
+    fs::write(&bin_file, &raw).unwrap();
+
+    let tampered = run_guard(r#"{"command":"git status"}"#);
+    assert!(
+        !tampered.status.success(),
+        "tampered state file must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&tampered.stderr).contains("integrity check failed"),
+        "expected integrity check failure message: {}",
+        String::from_utf8_lossy(&tampered.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_bundle_keygen_sign_verify_guard_and_policy_test_runner() {
+    let dir = std::env::temp_dir().join(format!("limes-cli-v12-bundle-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. `limes bundle keygen` creates org key and prints 64-hex pubkey:
+    let key_path = dir.join("org.key");
+    let kg = bin()
+        .args(["bundle", "keygen", "-o", key_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        kg.status.success(),
+        "keygen failed: {}",
+        String::from_utf8_lossy(&kg.stderr)
+    );
+    let kg_out = String::from_utf8_lossy(&kg.stdout);
+    let pubkey = kg_out
+        .lines()
+        .find_map(|l| l.strip_prefix("org_pubkey "))
+        .expect("org_pubkey line")
+        .trim()
+        .to_owned();
+    assert_eq!(pubkey.len(), 64);
+
+    // 2. `limes bundle sign` compiles, verifies, and signs coding_safe.limes:
+    let policy_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../policies/presets/coding_safe.limes");
+    let bundle_path = dir.join("coding.limesb");
+    let sign = bin()
+        .args([
+            "bundle",
+            "sign",
+            policy_path.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+            "--expires-in",
+            "3600",
+            "-o",
+            bundle_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sign.status.success(),
+        "bundle sign failed: {}",
+        String::from_utf8_lossy(&sign.stderr)
+    );
+
+    // 3. `limes bundle verify` succeeds with right key and fails closed with wrong key:
+    let ok_ver = bin()
+        .args([
+            "bundle",
+            "verify",
+            bundle_path.to_str().unwrap(),
+            "--org-pubkey",
+            &pubkey,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_ver.status.success(),
+        "bundle verify failed: {}",
+        String::from_utf8_lossy(&ok_ver.stderr)
+    );
+
+    let bad_ver = bin()
+        .args([
+            "bundle",
+            "verify",
+            bundle_path.to_str().unwrap(),
+            "--org-pubkey",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_ver.status.success(), "wrong pubkey must fail closed");
+
+    // 4. `limes guard --bundle ... --org-pubkey ...` enforces the signed bundle:
+    let guard_ok = bin()
+        .args([
+            "guard",
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+            "--org-pubkey",
+            &pubkey,
+            "--tool",
+            "git::status",
+            "--json",
+            "{}",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        guard_ok.status.success(),
+        "guard with valid bundle failed: {}",
+        String::from_utf8_lossy(&guard_ok.stderr)
+    );
+
+    // Tamper 1 byte in bundle -> guard fails closed!
+    let tampered_raw = fs::read_to_string(&bundle_path)
+        .unwrap()
+        .replace("default deny", "default allow");
+    let tampered_bundle = dir.join("tampered.limesb");
+    fs::write(&tampered_bundle, tampered_raw).unwrap();
+    let guard_tampered = bin()
+        .args([
+            "guard",
+            "--bundle",
+            tampered_bundle.to_str().unwrap(),
+            "--org-pubkey",
+            &pubkey,
+            "--tool",
+            "git::status",
+            "--json",
+            "{}",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !guard_tampered.status.success(),
+        "tampered bundle must fail closed"
+    );
+
+    // 5. `limes test policies/tests/` executes all 5 declarative suites and exits 0:
+    let suites_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../policies/tests");
+    let test_run = bin()
+        .args(["test", suites_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        test_run.status.success(),
+        "limes test failed:\n{}\n{}",
+        String::from_utf8_lossy(&test_run.stdout),
+        String::from_utf8_lossy(&test_run.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -888,7 +888,10 @@ fn lower_in_list(operand: &Expr, list: &[Literal], span: Span) -> Result<HirExpr
 
 fn lower_bool_builtin(func: BuiltinFn, args: &[Expr], span: Span) -> Result<HirExpr, HirError> {
     match func {
-        BuiltinFn::PathWithin | BuiltinFn::StartsWith | BuiltinFn::EndsWith => {
+        BuiltinFn::PathWithin
+        | BuiltinFn::WindowsPathWithin
+        | BuiltinFn::StartsWith
+        | BuiltinFn::EndsWith => {
             let (Some(a0), Some(a1)) = (args.first(), args.get(1)) else {
                 return Err(HirError::TypeMismatch {
                     message: format!("'{}' expects exactly 2 string arguments", func.as_str()),
@@ -920,9 +923,23 @@ fn lower_bool_builtin(func: BuiltinFn, args: &[Expr], span: Span) -> Result<HirE
                     span: a1.span(),
                 })?;
             }
+            if func == BuiltinFn::WindowsPathWithin
+                && let HirScalar::Const(HirConst::Str(ref root_str)) = s1
+            {
+                let _ = limes_extractors::canonical_windows_path(root_str).map_err(|e| {
+                    HirError::TypeMismatch {
+                        message: format!("invalid Windows sandbox root in 'windows_path_within': {e}"),
+                        span: a1.span(),
+                    }
+                })?;
+            }
 
             Ok(match func {
                 BuiltinFn::PathWithin => HirExpr::PathWithin {
+                    candidate: s0,
+                    sandbox_root: s1,
+                },
+                BuiltinFn::WindowsPathWithin => HirExpr::WindowsPathWithin {
                     candidate: s0,
                     sandbox_root: s1,
                 },
@@ -971,7 +988,12 @@ fn lower_bool_builtin(func: BuiltinFn, args: &[Expr], span: Span) -> Result<HirE
         }
         BuiltinFn::ShellNoSubshell
         | BuiltinFn::ShellNoNetwork
-        | BuiltinFn::ShellNoSecretExposure => {
+        | BuiltinFn::ShellNoSecretExposure
+        | BuiltinFn::PathIsSecret
+        | BuiltinFn::PathIsControlPlane
+        | BuiltinFn::SqlIsReadOnly
+        | BuiltinFn::UrlIsPublicHost
+        | BuiltinFn::PowershellSafe => {
             let Some(a0) = args.first() else {
                 return Err(HirError::TypeMismatch {
                     message: format!("'{}' expects exactly 1 string argument", func.as_str()),
@@ -984,7 +1006,7 @@ fn lower_bool_builtin(func: BuiltinFn, args: &[Expr], span: Span) -> Result<HirE
                     span,
                 });
             }
-            let (cmd, sort0) = lower_scalar(a0)?;
+            let (arg, sort0) = lower_scalar(a0)?;
             if !matches!(sort0, ScalarSort::Dynamic | ScalarSort::Str) {
                 return Err(HirError::TypeMismatch {
                     message: format!("'{}' argument must be a string or field", func.as_str()),
@@ -992,9 +1014,14 @@ fn lower_bool_builtin(func: BuiltinFn, args: &[Expr], span: Span) -> Result<HirE
                 });
             }
             Ok(match func {
-                BuiltinFn::ShellNoSubshell => HirExpr::ShellNoSubshell(cmd),
-                BuiltinFn::ShellNoNetwork => HirExpr::ShellNoNetwork(cmd),
-                _ => HirExpr::ShellNoSecretExposure(cmd),
+                BuiltinFn::ShellNoSubshell => HirExpr::ShellNoSubshell(arg),
+                BuiltinFn::ShellNoNetwork => HirExpr::ShellNoNetwork(arg),
+                BuiltinFn::ShellNoSecretExposure => HirExpr::ShellNoSecretExposure(arg),
+                BuiltinFn::PathIsSecret => HirExpr::PathIsSecret(arg),
+                BuiltinFn::PathIsControlPlane => HirExpr::PathIsControlPlane(arg),
+                BuiltinFn::SqlIsReadOnly => HirExpr::SqlIsReadOnly(arg),
+                BuiltinFn::UrlIsPublicHost => HirExpr::UrlIsPublicHost(arg),
+                _ => HirExpr::PowershellSafe(arg),
             })
         }
         BuiltinFn::InTrustedText | BuiltinFn::ArgPresent => {

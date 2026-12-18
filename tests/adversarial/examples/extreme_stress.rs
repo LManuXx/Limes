@@ -162,7 +162,6 @@ fn main() {
             payload,
             is_error: false,
             trusted_text: String::new(),
-            host_grant: false,
         };
 
         let t0 = Instant::now();
@@ -194,7 +193,6 @@ fn main() {
                     }),
                     is_error: false,
                     trusted_text: String::new(),
-                    host_grant: false,
                 };
                 let _ = engine.evaluate_response(resp, out.receipt);
                 session_pii[s_idx] = true;
@@ -326,7 +324,6 @@ fn main() {
                     payload: json!({"cmd": cmd}),
                     is_error: false,
                     trusted_text: String::new(),
-                    host_grant: false,
                 };
                 let req = serde_json::to_string(&env).unwrap();
                 let res: Value = serde_json::from_str(&reg_c.evaluate_call(handle, &req)).unwrap();

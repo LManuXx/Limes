@@ -43,8 +43,8 @@ policy GitHubMcpGuard version "1.0" {
 
   rule DenySensitiveRepoFiles {
     deny tool github::get_file_contents(path)
-      when matches(path, "(^|/)(\\.env($|\\.)|\\.ssh/|id_rsa|id_ed25519|.*\\.pem$|.*\\.key$|secrets?\\.(json|ya?ml)$)")
-      message "LIMES: Reading secrets, private keys, or .env files via GitHub MCP is forbidden."
+      when path_is_secret(path) or path_is_control_plane(path)
+      message "LIMES: Reading secrets, private keys, .env, or control-plane/workflow files via GitHub MCP is forbidden."
   }
 
   tool github::create_issue {
@@ -69,7 +69,7 @@ policy GitHubMcpGuard version "1.0" {
 
   rule BlockProtectedBranchPush {
     deny tool github::push_files(branch)
-      when matches(branch, "^(refs/heads/)?(main|master|production|release/.*)$")
+      when matches(branch, "(?i)^(refs/heads/)?(main|master|production|release(/.*)?)$")
       message "LIMES: Direct pushes to protected branches (main/master/production/release) are denied."
   }
 

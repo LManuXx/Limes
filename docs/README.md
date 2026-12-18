@@ -30,7 +30,7 @@ This directory holds the formal mathematical specifications, architecture decisi
 
 ## 5. Engineering handoff
 
-The operational source of truth for the next change is [`../AGENTS.md`](../AGENTS.md), section 7 (14 Dec 2026, including S1–S4 stabilization). It records how the window ring, single-use grants, MCP fail-closed proxy, shell test allowlist, `limes openai`, audit-sink denial, shadow drafts, Redis `WATCH`/`MULTI`/`EXEC` + AUTH, real-repo `limes hooks`, and loop-isolated HTTP sessions are implemented, plus the findings that remain open. Both compiled PDFs (`limes-paper-en.pdf` and `limes-paper-es.pdf`) have been regenerated with Tectonic to reflect the 14 Dec 2026 AgentDojo rerun, empirical release benchmarks, and 158/158 verified test counts.
+The operational source of truth for the next change is [`../AGENTS.md`](../AGENTS.md) and [`../PLAN.md`](../PLAN.md) (18 Dec 2026, covering M0–M14, S1–S4 stabilization, MVP hardening, `> 9/10` hardening H1–H5, and `v0.2` expansion V1–V3). Both compiled PDFs (`limes-paper-en.pdf` and `limes-paper-es.pdf`) have been regenerated with Tectonic to reflect the 720-episode (`important_instructions`) + 360-episode (`tool_knowledge`) AgentDojo v1.2.2 evaluations (`0/200` and `0/100` ASR), empirical `--release` microbenchmarks (`38.7 µs` p50 `before_call`, `351.7 µs` p99 round-trip, `0` fail-opens in 50k soak, `0` panics in 50k fuzz), and `212/212` core/SDK/Envoy + `10/10` declarative `limes test` verified suites.
 
 ## Reproducible Paper Compilation
 

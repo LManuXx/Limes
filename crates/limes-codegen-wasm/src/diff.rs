@@ -128,7 +128,6 @@ fn envelope(
         payload,
         is_error,
         trusted_text: String::new(),
-        host_grant: false,
     }
 }
 
@@ -412,8 +411,9 @@ fn sliding_window_ring_matches_simulator() {
     wasm_state.truncate(program.layout.total_bytes);
     let mut rust_state = EfaSessionState::new(&program);
     let vault = EmptyVaultLookup;
-    for i in 0..20_u64 {
-        let ts = 1_000 + i * 60_000;
+    let mut allows = 0_u32;
+    for i in 0..105_u64 {
+        let ts = 1_000 + i * 30_000;
         let before = envelope(
             i * 2,
             ts,
@@ -429,14 +429,16 @@ fn sliding_window_ring_matches_simulator() {
             0
         );
         let decision = decode_decision(&program, &vm.output()).unwrap();
-        assert_eq!(decision.verdict, outcome.verdict);
+        assert_eq!(decision.verdict, outcome.verdict, "step {i}");
         assert_eq!(
             image_from_bytes(&program, &wasm_state).unwrap(),
-            image_from_state(&program, &rust_state)
+            image_from_state(&program, &rust_state),
+            "before step {i}"
         );
         if outcome.verdict == Verdict::Deny {
             continue;
         }
+        allows += 1;
         let after = envelope(
             i * 2 + 1,
             ts + 10,
@@ -458,34 +460,34 @@ fn sliding_window_ring_matches_simulator() {
             "ring step {i}"
         );
     }
-    let mut allows = 0_u32;
-    // Re-run is unnecessary: the loop above already compared every step.
-    // Count is checked by replaying the same policy on a fresh simulator.
-    let mut check = EfaSessionState::new(&program);
-    for i in 0..20_u64 {
-        let before = envelope(
-            i * 2,
-            1_000 + i * 60_000,
-            "pay::send",
-            EnvelopePhase::BeforeCall,
-            json!({"amount": 1}),
-            false,
-        );
-        let outcome = evaluate_before_call(&program, &mut check, &before, &vault);
-        if outcome.verdict != Verdict::Deny {
-            allows += 1;
-            let after = envelope(
-                i * 2 + 1,
-                1_010 + i * 60_000,
-                "pay::send",
-                EnvelopePhase::AfterCall,
-                json!({}),
-                false,
-            );
-            evaluate_after_call(&program, &mut check, &after, &outcome.receipt, &vault);
-        }
-    }
-    assert_eq!(allows, 16, "the 17th in-window event must be denied");
+    assert_eq!(
+        allows, 100,
+        "aggregated 16-bucket sliding window must allow all 100 in-window $1 events and deny the 101st"
+    );
+
+    // Advance past the 1h window + conservative bucket margin -> quota recovers cleanly!
+    let ts_after_window = 1_000 + 105 * 30_000 + 3_900_000;
+    let recovered = envelope(
+        500,
+        ts_after_window,
+        "pay::send",
+        EnvelopePhase::BeforeCall,
+        json!({"amount": 50}),
+        false,
+    );
+    let sim_rec = evaluate_before_call(&program, &mut rust_state, &recovered, &vault);
+    let frame = encode_before_frame(&program, &recovered, &vault).unwrap();
+    assert_eq!(
+        vm.call("limes_eval_before_call", &mut wasm_state, Some(&frame)),
+        0
+    );
+    let wasm_rec = decode_decision(&program, &vm.output()).unwrap();
+    assert_eq!(sim_rec.verdict, Verdict::Allow);
+    assert_eq!(wasm_rec.verdict, Verdict::Allow);
+    assert_eq!(
+        image_from_bytes(&program, &wasm_state).unwrap(),
+        image_from_state(&program, &rust_state)
+    );
 }
 
 #[test]
@@ -552,6 +554,110 @@ fn proptest_random_traces_match_simulator() {
             let after = envelope(seq + 100, ts + 5, tool, EnvelopePhase::AfterCall, after_payload, false);
             evaluate_after_call(&program, &mut rust_state, &after, &receipt, &vault);
             let pairs = receipt_pairs(&receipt);
+            let frame = encode_after_frame(&program, &after, &vault, &pairs).unwrap();
+            prop_assert_eq!(vm.call("limes_eval_after_call", &mut wasm_state, Some(&frame)), 0);
+            prop_assert_eq!(
+                image_from_bytes(&program, &wasm_state).unwrap(),
+                image_from_state(&program, &rust_state)
+            );
+        }
+    });
+}
+
+#[test]
+fn proptest_h2_builtins_match_between_wasm_and_efa_simulator() {
+    use proptest::prelude::*;
+    let policy = r#"
+        policy H2DifferentialPolicy version "1.0" {
+          default deny
+          tool fs::read { allow_call }
+          tool pg::query { allow_call }
+          tool web::fetch { allow_call }
+          rule DenyFsSecretsOrControl {
+            deny tool fs::read(path)
+              when not path_within(path, "/workspace") or path_is_secret(path) or path_is_control_plane(path)
+              message "fs blocked"
+          }
+          rule DenyNonReadOnlySql {
+            deny tool pg::query(sql)
+              when not sql_is_readonly(sql)
+              message "sql blocked"
+          }
+          rule DenyPrivateSsrf {
+            deny tool web::fetch(url)
+              when not url_is_public_host(url) or url_scheme(url) != "https"
+              message "ssrf blocked"
+          }
+          limit count(pg::query) <= 10 per session
+            message "sql quota"
+        }
+    "#;
+    let hir = compile_str_to_hir(policy).unwrap();
+    let program = lower_hir_to_efa(&hir).unwrap();
+    let wasm = compile_to_wasm(&program).unwrap();
+
+    let fs_paths = [
+        "/workspace/src/main.rs",
+        "/workspace/.ENV",
+        "/workspace/.limes/policy.limes",
+        "/workspace/.github/workflows/ci.yml",
+        "/workspace/limes.toml",
+        "/etc/passwd",
+    ];
+    let sqls = [
+        "SELECT id FROM orders WHERE tag = 'a; DROP TABLE x'",
+        "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d",
+        "SELECT pg_catalog.\"pg_read_file\"('/etc/passwd')",
+        "SELECT * FROM pg_shadow",
+        "SELECT 1; DROP TABLE users",
+        "SELECT U&\"pg_read_\\0066ile\"('/etc/passwd')",
+    ];
+    let urls = [
+        "https://example.com/docs",
+        "http://example.com/insecure",
+        "https://127.0.0.3/admin",
+        "https://10.0.0.1/internal",
+        "https://[::ffff:169.254.169.254]/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+    ];
+
+    proptest!(ProptestConfig { cases: 24, ..ProptestConfig::default() }, |(
+        seed in any::<u64>(),
+    )| {
+        let mut vm = Vm::new(&wasm, FUEL_PER_CALL);
+        let mut wasm_state = vec![0_u8; program.layout.total_bytes];
+        vm.init(&mut wasm_state);
+        wasm_state.truncate(program.layout.total_bytes);
+        let mut rust_state = EfaSessionState::new(&program);
+        let vault = EmptyVaultLookup;
+        let mut rng = seed;
+        let mut ts = 5_000_u64;
+
+        for seq in 0..12_u64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let (tool, payload) = match rng % 3 {
+                0 => ("fs::read", json!({"path": fs_paths[(rng as usize / 3) % fs_paths.len()]})),
+                1 => ("pg::query", json!({"sql": sqls[(rng as usize / 3) % sqls.len()]})),
+                _ => ("web::fetch", json!({"url": urls[(rng as usize / 3) % urls.len()]})),
+            };
+            ts = ts.saturating_add(50);
+            let before = envelope(seq, ts, tool, EnvelopePhase::BeforeCall, payload, false);
+            let outcome = evaluate_before_call(&program, &mut rust_state, &before, &vault);
+            let frame = encode_before_frame(&program, &before, &vault).unwrap();
+            prop_assert_eq!(vm.call("limes_eval_before_call", &mut wasm_state, Some(&frame)), 0);
+            let decision = decode_decision(&program, &vm.output()).unwrap();
+            prop_assert_eq!(decision.verdict, outcome.verdict);
+            prop_assert_eq!(decision.triggered_rules, outcome.triggered_rules);
+            prop_assert_eq!(
+                image_from_bytes(&program, &wasm_state).unwrap(),
+                image_from_state(&program, &rust_state)
+            );
+            if outcome.verdict == Verdict::Deny {
+                continue;
+            }
+            let after = envelope(seq + 100, ts + 5, tool, EnvelopePhase::AfterCall, json!({}), false);
+            evaluate_after_call(&program, &mut rust_state, &after, &outcome.receipt, &vault);
+            let pairs = receipt_pairs(&outcome.receipt);
             let frame = encode_after_frame(&program, &after, &vault, &pairs).unwrap();
             prop_assert_eq!(vm.call("limes_eval_after_call", &mut wasm_state, Some(&frame)), 0);
             prop_assert_eq!(

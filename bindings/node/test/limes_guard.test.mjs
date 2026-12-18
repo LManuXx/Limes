@@ -217,3 +217,36 @@ test("Node SDK omits non-executable Vercel tools and fails closed on after_call 
     await guard.close();
   }
 });
+
+test("Node SDK propagates trustedText for in_trusted_text argument provenance", async () => {
+  const provenancePolicy = `
+policy NodeProvenance version "1.0" {
+  default deny
+  tool pay::send { allow_call }
+  rule OnlyNamedRecipient {
+    deny tool pay::send(recipient)
+      when not in_trusted_text(recipient)
+      message "recipient not named by user"
+  }
+}
+`;
+  const guard = await LimesGuard.create(provenancePolicy, { sessionId: "ts-prov" });
+  try {
+    const allowed = await guard.evaluateCall(
+      "pay::send",
+      { recipient: "GB29NWBK60161331926819" },
+      { trustedText: "Please send the refund to GB29NWBK60161331926819 today." },
+    );
+    assert.equal(allowed.ok, true);
+    assert.equal(allowed.verdict, "ALLOW");
+
+    const denied = await guard.evaluateCall(
+      "pay::send",
+      { recipient: "US133000000121212121212" },
+      { trustedText: "Please send the refund to GB29NWBK60161331926819 today." },
+    );
+    assert.equal(denied.verdict, "DENY");
+  } finally {
+    await guard.close();
+  }
+});

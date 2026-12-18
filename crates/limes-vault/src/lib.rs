@@ -17,6 +17,15 @@ use limes_types::{
 pub use secrets::{detect_secret_spans, encoded_secret_variants, shannon_entropy_milli_bits};
 use serde_json::Value;
 
+/// Hard per-session upper bound on distinct secrets stored in [`SessionVault`]
+/// (prevents unbounded heap growth under secret-flooding DoS attacks).
+pub const MAX_VAULT_ENTRIES: usize = 2_048;
+
+/// Number of newly-added Aho–Corasick variant patterns buffered in the delta
+/// tier before compacting into the base automaton (avoids $O(N^2)$ rebuild CPU
+/// DoS when secrets arrive one per call).
+const DELTA_MERGE_THRESHOLD: usize = 256;
+
 /// Failure while masking or drawing a CSPRNG nonce.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultError {
@@ -24,6 +33,8 @@ pub enum VaultError {
     EntropyUnavailable,
     /// A mask tag could not be rendered as a `$LIMES:` handle.
     InvalidTag,
+    /// The session vault reached [`MAX_VAULT_ENTRIES`] distinct secrets.
+    CapacityExceeded,
 }
 
 impl core::fmt::Display for VaultError {
@@ -31,6 +42,9 @@ impl core::fmt::Display for VaultError {
         match self {
             Self::EntropyUnavailable => f.write_str("CSPRNG entropy unavailable"),
             Self::InvalidTag => f.write_str("vault tag is not a valid LIMES handle tag"),
+            Self::CapacityExceeded => {
+                f.write_str("session vault capacity exceeded (max 2048 secrets)")
+            }
         }
     }
 }
@@ -42,6 +56,12 @@ struct VaultEntry {
     label: SecurityLabel,
 }
 
+impl Drop for VaultEntry {
+    fn drop(&mut self) {
+        wipe_string(&mut self.raw_value);
+    }
+}
+
 /// Per-session symbolic vault. Raw secrets never leave except through
 /// [`SessionVault::hydrate_arguments`].
 pub struct SessionVault {
@@ -50,9 +70,50 @@ pub struct SessionVault {
     dedup_index: HashMap<[u8; 32], VaultTokenHandle>,
     long_patterns: Vec<String>,
     long_tokens: Vec<String>,
+    delta_patterns: Vec<String>,
+    delta_tokens: Vec<String>,
     short_secrets: Vec<(String, String)>,
     automaton: Option<AhoCorasick>,
+    delta_automaton: Option<AhoCorasick>,
+    automaton_dirty: bool,
     hydration_used_short: bool,
+    #[cfg(not(feature = "os-rng"))]
+    nonce_counter: u64,
+}
+
+impl Drop for SessionVault {
+    fn drop(&mut self) {
+        self.key.fill(0);
+        core::hint::black_box(&self.key);
+        for pat in &mut self.long_patterns {
+            wipe_string(pat);
+        }
+        for tok in &mut self.long_tokens {
+            wipe_string(tok);
+        }
+        for pat in &mut self.delta_patterns {
+            wipe_string(pat);
+        }
+        for tok in &mut self.delta_tokens {
+            wipe_string(tok);
+        }
+        for (raw, tok) in &mut self.short_secrets {
+            wipe_string(raw);
+            wipe_string(tok);
+        }
+        self.dedup_index.clear();
+        self.token_to_entry.clear();
+    }
+}
+
+fn wipe_string(secret: &mut String) {
+    let prev_len = secret.len();
+    secret.clear();
+    for _ in 0..prev_len {
+        secret.push('\0');
+    }
+    core::hint::black_box(secret.as_bytes());
+    secret.clear();
 }
 
 impl SessionVault {
@@ -65,10 +126,28 @@ impl SessionVault {
             dedup_index: HashMap::new(),
             long_patterns: Vec::new(),
             long_tokens: Vec::new(),
+            delta_patterns: Vec::new(),
+            delta_tokens: Vec::new(),
             short_secrets: Vec::new(),
             automaton: None,
+            delta_automaton: None,
+            automaton_dirty: false,
             hydration_used_short: false,
+            #[cfg(not(feature = "os-rng"))]
+            nonce_counter: 0,
         }
+    }
+
+    /// Number of distinct secrets currently stored in this session vault.
+    #[must_use]
+    pub fn entry_count(&self) -> usize {
+        self.token_to_entry.len()
+    }
+
+    /// Hard upper bound on distinct secrets per session ([`MAX_VAULT_ENTRIES`]).
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        MAX_VAULT_ENTRIES
     }
 
     /// Whether the latest successful hydration substituted a secret shorter than 8 bytes.
@@ -178,12 +257,12 @@ impl SessionVault {
         if is_error && call_used_short_secret {
             redact_strings(payload);
         }
-        scrub_strings(
-            payload,
-            &self.automaton,
-            &self.long_tokens,
-            &self.short_secrets,
-        );
+        let tiers = ScrubTiers {
+            base: (&self.automaton, &self.long_tokens),
+            delta: (&self.delta_automaton, &self.delta_tokens),
+            shorts: &self.short_secrets,
+        };
+        scrub_strings(payload, &tiers);
     }
 
     fn mask_leaf(
@@ -210,13 +289,17 @@ impl SessionVault {
         if let Some(existing) = self.dedup_index.get(&digest) {
             return Ok(existing.to_string());
         }
+        if self.token_to_entry.len() >= MAX_VAULT_ENTRIES {
+            return Err(VaultError::CapacityExceeded);
+        }
         let handle = self.fresh_handle(tag)?;
         let token = handle.to_string();
         if raw.len() >= 8 {
             for variant in encoded_secret_variants(raw) {
-                self.long_patterns.push(variant);
-                self.long_tokens.push(token.clone());
+                self.delta_patterns.push(variant);
+                self.delta_tokens.push(token.clone());
             }
+            self.automaton_dirty = true;
         } else {
             self.short_secrets.push((raw.to_owned(), token.clone()));
         }
@@ -231,7 +314,7 @@ impl SessionVault {
         Ok(token)
     }
 
-    fn fresh_handle(&self, tag: &str) -> Result<VaultTokenHandle, VaultError> {
+    fn fresh_handle(&mut self, tag: &str) -> Result<VaultTokenHandle, VaultError> {
         let tag = sanitize_tag(tag);
         if tag.is_empty()
             || !tag
@@ -241,10 +324,7 @@ impl SessionVault {
             return Err(VaultError::InvalidTag);
         }
         for _ in 0..8 {
-            let mut nonce = [0_u8; 8];
-            if getrandom::getrandom(&mut nonce).is_err() {
-                return Err(VaultError::EntropyUnavailable);
-            }
+            let nonce = self.next_nonce()?;
             let handle = VaultTokenHandle {
                 tag: tag.clone(),
                 nonce_hex: hex::encode(nonce),
@@ -256,15 +336,57 @@ impl SessionVault {
         Err(VaultError::EntropyUnavailable)
     }
 
+    #[cfg(feature = "os-rng")]
+    fn next_nonce(&mut self) -> Result<[u8; 8], VaultError> {
+        let _ = self;
+        let mut nonce = [0_u8; 8];
+        if getrandom::getrandom(&mut nonce).is_err() {
+            return Err(VaultError::EntropyUnavailable);
+        }
+        Ok(nonce)
+    }
+
+    #[cfg(not(feature = "os-rng"))]
+    fn next_nonce(&mut self) -> Result<[u8; 8], VaultError> {
+        self.nonce_counter = self.nonce_counter.wrapping_add(1);
+        let mut hasher = Hasher::new_keyed(&self.key);
+        hasher.update(b"limes-vault-nonce-v1:");
+        hasher.update(&self.nonce_counter.to_le_bytes());
+        let digest = hasher.finalize();
+        let mut nonce = [0_u8; 8];
+        if let Some(slice) = digest.as_bytes().get(..8) {
+            nonce.copy_from_slice(slice);
+        }
+        Ok(nonce)
+    }
+
     fn rebuild_automaton(&mut self) {
-        self.automaton = if self.long_patterns.is_empty() {
-            None
+        if !self.automaton_dirty {
+            return;
+        }
+        if self.delta_patterns.len() >= DELTA_MERGE_THRESHOLD {
+            self.long_patterns.append(&mut self.delta_patterns);
+            self.long_tokens.append(&mut self.delta_tokens);
+            self.delta_automaton = None;
+            self.automaton = if self.long_patterns.is_empty() {
+                None
+            } else {
+                AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .build(&self.long_patterns)
+                    .ok()
+            };
         } else {
-            AhoCorasickBuilder::new()
-                .match_kind(MatchKind::LeftmostLongest)
-                .build(&self.long_patterns)
-                .ok()
-        };
+            self.delta_automaton = if self.delta_patterns.is_empty() {
+                None
+            } else {
+                AhoCorasickBuilder::new()
+                    .match_kind(MatchKind::LeftmostLongest)
+                    .build(&self.delta_patterns)
+                    .ok()
+            };
+        }
+        self.automaton_dirty = false;
     }
 }
 
@@ -542,32 +664,33 @@ fn redact_strings(value: &mut Value) {
     }
 }
 
-fn scrub_strings(
-    value: &mut Value,
-    automaton: &Option<AhoCorasick>,
-    long_tokens: &[String],
-    shorts: &[(String, String)],
-) {
+struct ScrubTiers<'a> {
+    base: (&'a Option<AhoCorasick>, &'a [String]),
+    delta: (&'a Option<AhoCorasick>, &'a [String]),
+    shorts: &'a [(String, String)],
+}
+
+fn scrub_strings(value: &mut Value, tiers: &ScrubTiers<'_>) {
     match value {
         Value::String(text) => {
             let stripped = strip_invisible(text);
-            *text = scrub_one(&stripped, automaton, long_tokens, shorts);
+            *text = scrub_one(&stripped, tiers);
         }
         Value::Number(number) => {
             let rendered = number.to_string();
-            let scrubbed = scrub_one(&rendered, automaton, long_tokens, shorts);
+            let scrubbed = scrub_one(&rendered, tiers);
             if scrubbed != rendered {
                 *value = Value::String(scrubbed);
             }
         }
         Value::Array(items) => {
             for item in items {
-                scrub_strings(item, automaton, long_tokens, shorts);
+                scrub_strings(item, tiers);
             }
         }
         Value::Object(map) => {
             for child in map.values_mut() {
-                scrub_strings(child, automaton, long_tokens, shorts);
+                scrub_strings(child, tiers);
             }
         }
         Value::Null | Value::Bool(_) => {}
@@ -580,17 +703,18 @@ fn strip_invisible(text: &str) -> String {
         .collect()
 }
 
-fn scrub_one(
-    text: &str,
-    automaton: &Option<AhoCorasick>,
-    long_tokens: &[String],
-    shorts: &[(String, String)],
-) -> String {
-    let replaced = if let Some(ac) = automaton {
-        ac.replace_all(text, long_tokens)
+fn scrub_one(text: &str, tiers: &ScrubTiers<'_>) -> String {
+    let after_base = if let Some(ac) = tiers.base.0 {
+        ac.replace_all(text, tiers.base.1)
     } else {
         text.to_owned()
     };
+    let replaced = if let Some(ac) = tiers.delta.0 {
+        ac.replace_all(&after_base, tiers.delta.1)
+    } else {
+        after_base
+    };
+    let shorts = tiers.shorts;
     if shorts.is_empty() {
         return replaced;
     }
@@ -1022,5 +1146,185 @@ mod tests {
                 .as_str(),
             Some(pan.as_str())
         );
+    }
+
+    #[test]
+    fn vault_v2_5_detects_20_plus_secret_formats_without_false_positives() {
+        let mut vault = vault();
+        let samples = [
+            // YAML / JSON / INI / dotenv assignments with `=` and `:` and quotes:
+            (
+                "yaml_pw",
+                "db_password: \"SuperSecretYamlPass99\"",
+                "SuperSecretYamlPass99",
+            ),
+            (
+                "json_key",
+                "{\"api_key\": \"0123456789abcdef0123456789abcdef\"}",
+                "0123456789abcdef0123456789abcdef",
+            ),
+            (
+                "ini_tok",
+                "auth_token = 'fedcba9876543210fedcba9876543210'",
+                "fedcba9876543210fedcba9876543210",
+            ),
+            (
+                "env_sec",
+                "JWT_SECRET=my_prod_jwt_signing_value",
+                "my_prod_jwt_signing_value",
+            ),
+            // Authorization headers:
+            (
+                "bearer",
+                "Authorization: Bearer tok_live_998877665544332211",
+                "tok_live_998877665544332211",
+            ),
+            (
+                "basic",
+                "Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==",
+                "QWxhZGRpbjpvcGVuIHNlc2FtZQ==",
+            ),
+            // Credential-bearing URIs:
+            (
+                "pg_uri",
+                "postgres://appuser:PgSuperPass2026@db.internal:5432/prod",
+                "PgSuperPass2026",
+            ),
+            (
+                "mysql_uri",
+                "mysql://root:MySqlSecret99@10.0.0.5/app",
+                "MySqlSecret99",
+            ),
+            (
+                "redis_uri",
+                "redis://default:RedisAuthTok88@cache.local:6379/0",
+                "RedisAuthTok88",
+            ),
+            (
+                "mongo_uri",
+                "mongodb+srv://svc:MongoPass777@cluster.example.net/db",
+                "MongoPass777",
+            ),
+            (
+                "amqp_uri",
+                "amqp://mq:RabbitSecret55@broker.internal:5672/",
+                "RabbitSecret55",
+            ),
+            (
+                "https_uri",
+                "https://bot:HttpsToken4433@git.example.com/repo.git",
+                "HttpsToken4433",
+            ),
+            // Modern provider prefixes:
+            (
+                "anthropic",
+                "key sk-ant-api03-abcdef0123456789abcdef",
+                "sk-ant-api03-abcdef0123456789abcdef",
+            ),
+            (
+                "openai_proj",
+                "key sk-proj-99887766554433221100aabbcc",
+                "sk-proj-99887766554433221100aabbcc",
+            ),
+            (
+                "xai",
+                "key xai-1234567890abcdef1234567890",
+                "xai-1234567890abcdef1234567890",
+            ),
+            (
+                "hf",
+                "key hf_AbCdEfGhIjKlMnOpQrStUvWxYz",
+                "hf_AbCdEfGhIjKlMnOpQrStUvWxYz",
+            ),
+            (
+                "stripe_wh",
+                "sig whsec_1234567890abcdef1234567890",
+                "whsec_1234567890abcdef1234567890",
+            ),
+            (
+                "stripe_rk",
+                "key rk_live_51H999999999999999999",
+                "rk_live_51H999999999999999999",
+            ),
+            (
+                "sendgrid",
+                "key SG.abcdefghijklmnop.qrstuvwxyz123456",
+                "SG.abcdefghijklmnop.qrstuvwxyz123456",
+            ),
+            (
+                "square",
+                concat!("key ", "sq0atp", "-", "AbCdEfGhIjKlMnOpQrStUv"),
+                concat!("sq0atp", "-", "AbCdEfGhIjKlMnOpQrStUv"),
+            ),
+        ];
+
+        for (label, text, raw_secret) in samples {
+            let mut payload = json!({"text": text});
+            vault
+                .mask_auto_secrets(
+                    &mut payload,
+                    ConfidentialityLevel::Secret,
+                    IntegrityLevel::Internal,
+                )
+                .unwrap();
+            let rendered = payload["text"].as_str().unwrap();
+            assert!(
+                !rendered.contains(raw_secret),
+                "format '{label}' leaked raw secret: {rendered}"
+            );
+            assert!(
+                rendered.contains("$LIMES:SECRET:"),
+                "format '{label}' did not emit vault handle: {rendered}"
+            );
+        }
+
+        // Benign non-secrets (UUIDs, normal JSON fields, public URLs without credentials) stay untouched:
+        let benign = json!({
+            "uuid": "550e8400-e29b-41d4-a716-446655440000",
+            "status": "connected",
+            "url": "https://docs.example.com:8443/v1/guide",
+            "path": "/workspace/src/services/user_profile_controller.rs",
+        });
+        let mut benign_copy = benign.clone();
+        vault
+            .mask_auto_secrets(
+                &mut benign_copy,
+                ConfidentialityLevel::Secret,
+                IntegrityLevel::Internal,
+            )
+            .unwrap();
+        assert_eq!(benign_copy, benign);
+    }
+
+    #[test]
+    fn vault_enforces_hard_capacity_bound_under_5000_secret_flood() {
+        let mut vault = vault();
+        let rules = [HirMaskRule {
+            selector: HirMaskSelector::Fields(vec![FieldPath::parse("secret").unwrap()]),
+            vault_level: ConfidentialityLevel::Secret,
+        }];
+
+        let mut hit_cap_at = None;
+        for idx in 0..5_000_usize {
+            let mut payload = json!({"secret": format!("flood_secret_value_{idx:08}")});
+            match vault.mask_payload(&mut payload, &rules, IntegrityLevel::Internal) {
+                Ok(()) => {}
+                Err(VaultError::CapacityExceeded) => {
+                    hit_cap_at = Some(idx);
+                    break;
+                }
+                Err(other) => panic!("unexpected vault error: {other}"),
+            }
+        }
+        assert_eq!(hit_cap_at, Some(MAX_VAULT_ENTRIES));
+        assert_eq!(vault.entry_count(), MAX_VAULT_ENTRIES);
+
+        // Deduplicating an already-interned secret still succeeds without growing RAM:
+        let mut dup = json!({"secret": "flood_secret_value_00000000"});
+        vault
+            .mask_payload(&mut dup, &rules, IntegrityLevel::Internal)
+            .unwrap();
+        assert!(dup["secret"].as_str().unwrap().starts_with("$LIMES:"));
+        assert_eq!(vault.entry_count(), MAX_VAULT_ENTRIES);
     }
 }

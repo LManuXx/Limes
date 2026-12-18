@@ -16,6 +16,7 @@ limes-mcp = { path = "../adapters/limes-mcp" }
 limes-syntax = { path = "../crates/limes-syntax" }
 limes-types = { path = "../crates/limes-types" }
 limes-vault = { path = "../crates/limes-vault" }
+serde_json = "1.0"
 
 [[bin]]
 name = "fuzz_parser"
@@ -35,4 +36,24 @@ doc = false
 [[bin]]
 name = "fuzz_http"
 path = "fuzz_targets/fuzz_http.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_sql_ast"
+path = "fuzz_targets/fuzz_sql_ast.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_vault_secrets"
+path = "fuzz_targets/fuzz_vault_secrets.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_envoy_http"
+path = "fuzz_targets/fuzz_envoy_http.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_powershell_windows"
+path = "fuzz_targets/fuzz_powershell_windows.rs"
 doc = false

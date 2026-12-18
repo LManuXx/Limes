@@ -160,9 +160,11 @@ pub struct McpGateway {
     observed: Vec<Observation>,
     next_obs: u64,
     audited: usize,
+    siem_exported: usize,
     audit_path: Option<PathBuf>,
     metrics: Option<Arc<LimesMetrics>>,
     ui_state: Option<Arc<WebUiState>>,
+    siem: Option<crate::siem_sink::AsyncSiemExporter>,
 }
 
 impl McpGateway {
@@ -199,10 +201,17 @@ impl McpGateway {
             observed: Vec::new(),
             next_obs: 1,
             audited: 0,
+            siem_exported: 0,
             audit_path: config.audit_path,
             metrics: None,
             ui_state: None,
+            siem: None,
         })
+    }
+
+    /// Attaches a non-blocking async SIEM exporter to forward every audit record (V2.2).
+    pub fn set_siem_exporter(&mut self, exporter: crate::siem_sink::AsyncSiemExporter) {
+        self.siem = Some(exporter);
     }
 
     /// Attaches Prometheus metrics counters to this gateway (M11.3).
@@ -502,10 +511,18 @@ impl McpGateway {
     }
 
     fn flush_audit(&mut self) {
+        let records = self.engine.audit_records();
+        if let Some(ref siem) = self.siem
+            && self.siem_exported < records.len()
+        {
+            for record in records.iter().skip(self.siem_exported) {
+                let _ = siem.enqueue(record.clone());
+            }
+            self.siem_exported = records.len();
+        }
         let Some(path) = self.audit_path.clone() else {
             return;
         };
-        let records = self.engine.audit_records();
         if self.audited >= records.len() {
             return;
         }
@@ -867,7 +884,6 @@ impl McpGateway {
             payload: draft.payload,
             is_error: draft.is_error,
             trusted_text: String::new(),
-            host_grant: false,
         }
     }
 
@@ -966,12 +982,14 @@ fn canonicalize_existing_paths(value: &mut Value) {
                 let Some(child) = map.get_mut(&key) else {
                     continue;
                 };
-                if matches!(key.as_str(), "path" | "file" | "filename")
-                    && let Some(text) = child.as_str()
-                    && let Ok(real) = std::fs::canonicalize(text)
-                    && let Some(rendered) = real.to_str()
+                if matches!(
+                    key.as_str(),
+                    "path" | "file" | "filename" | "file_path" | "target_path"
+                ) && let Some(text) = child.as_str()
+                    && let Some(resolved) =
+                        limes_extractors::canonicalize_host_path_with_ancestors(text)
                 {
-                    *child = Value::String(rendered.to_owned());
+                    *child = Value::String(resolved);
                 } else {
                     canonicalize_existing_paths(child);
                 }
@@ -1107,10 +1125,12 @@ policy BudgetWindow {
             "3rd rapid call within 1h window must be denied"
         );
 
-        // Advance past the 1h window deterministically; real time must not pull it back.
-        gw.advance_clock_ms(3_600_001);
+        // Advance past the 1h window plus the conservative sub-bucket width (fail-closed
+        // expiry guarantees no event is forgotten early); real time must not pull it back.
+        let expiry_ms = 3_600_000 + limes_efa::sliding_bucket_width_ms(3_600_000);
+        gw.advance_clock_ms(expiry_ms);
         let t_adv = gw.clock_ms();
-        assert!(t_adv >= t1 + 3_600_001);
+        assert!(t_adv >= t1 + expiry_ms);
 
         let r4 = gw.handle(&call(4), &mut upstream).unwrap();
         assert_eq!(gw.clock_ms(), t_adv);

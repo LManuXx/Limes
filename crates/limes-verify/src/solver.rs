@@ -458,7 +458,13 @@ fn apply_theory_atom(atom: &HirExpr, polarity: bool, env: &mut SymbolicEnv) -> b
                     dom.exact = Some(if polarity {
                         "ls /workspace".to_owned()
                     } else {
-                        "cat .env".to_owned()
+                        let base_cmd = dom
+                            .exact
+                            .as_deref()
+                            .and_then(|s| s.split_whitespace().next())
+                            .filter(|c| !c.is_empty())
+                            .unwrap_or("cat");
+                        format!("{base_cmd} .env")
                     });
                 }
             }
@@ -486,6 +492,124 @@ fn apply_theory_atom(atom: &HirExpr, polarity: bool, env: &mut SymbolicEnv) -> b
                 }
             }
             true
+        }
+        HirExpr::PathIsSecret(path) => {
+            if let Some(key) = extract_string_field_key(path) {
+                if !ensure_string_sort(&key, env) {
+                    return false;
+                }
+                let dom = env.strings.entry(key).or_default();
+                if let Some(prev) = dom.path_is_secret
+                    && prev != polarity
+                {
+                    return false;
+                }
+                dom.path_is_secret = Some(polarity);
+                true
+            } else {
+                eval_ground_str(path)
+                    .and_then(|s| limes_extractors::path_is_secret(&s).ok())
+                    .is_some_and(|actual| actual == polarity)
+            }
+        }
+        HirExpr::PathIsControlPlane(path) => {
+            if let Some(key) = extract_string_field_key(path) {
+                if !ensure_string_sort(&key, env) {
+                    return false;
+                }
+                let dom = env.strings.entry(key).or_default();
+                if let Some(prev) = dom.path_is_control_plane
+                    && prev != polarity
+                {
+                    return false;
+                }
+                dom.path_is_control_plane = Some(polarity);
+                true
+            } else {
+                eval_ground_str(path)
+                    .and_then(|s| limes_extractors::path_is_control_plane(&s).ok())
+                    .is_some_and(|actual| actual == polarity)
+            }
+        }
+        HirExpr::SqlIsReadOnly(sql) => {
+            if let Some(key) = extract_string_field_key(sql) {
+                if !ensure_string_sort(&key, env) {
+                    return false;
+                }
+                let dom = env.strings.entry(key).or_default();
+                if let Some(prev) = dom.sql_is_readonly
+                    && prev != polarity
+                {
+                    return false;
+                }
+                dom.sql_is_readonly = Some(polarity);
+                true
+            } else {
+                eval_ground_str(sql)
+                    .and_then(|s| limes_extractors::sql_is_readonly(&s).ok())
+                    .is_some_and(|actual| actual == polarity)
+            }
+        }
+        HirExpr::UrlIsPublicHost(url) => {
+            if let Some(key) = extract_string_field_key(url) {
+                if !ensure_string_sort(&key, env) {
+                    return false;
+                }
+                let dom = env.strings.entry(key).or_default();
+                if let Some(prev) = dom.url_is_public_host
+                    && prev != polarity
+                {
+                    return false;
+                }
+                dom.url_is_public_host = Some(polarity);
+                true
+            } else {
+                eval_ground_str(url)
+                    .and_then(|s| limes_extractors::url_is_public_host(&s).ok())
+                    .is_some_and(|actual| actual == polarity)
+            }
+        }
+        HirExpr::WindowsPathWithin {
+            candidate,
+            sandbox_root,
+        } => {
+            let HirScalar::Const(HirConst::Str(root_str)) = sandbox_root else {
+                return true;
+            };
+            let Some(key) = extract_string_field_key(candidate) else {
+                return eval_ground_str(candidate)
+                    .and_then(|s| limes_extractors::windows_path_within(&s, root_str).ok())
+                    .is_some_and(|actual| actual == polarity);
+            };
+            if !ensure_string_sort(&key, env) {
+                return false;
+            }
+            let dom = env.strings.entry(key).or_default();
+            if polarity {
+                dom.pos_windows_path_roots.push(root_str.clone());
+            } else {
+                dom.neg_windows_path_roots.push(root_str.clone());
+            }
+            true
+        }
+        HirExpr::PowershellSafe(cmd) => {
+            if let Some(key) = extract_string_field_key(cmd) {
+                if !ensure_string_sort(&key, env) {
+                    return false;
+                }
+                let dom = env.strings.entry(key).or_default();
+                if let Some(prev) = dom.powershell_safe
+                    && prev != polarity
+                {
+                    return false;
+                }
+                dom.powershell_safe = Some(polarity);
+                true
+            } else {
+                eval_ground_str(cmd)
+                    .and_then(|s| limes_extractors::powershell_safe(&s).ok())
+                    .is_some_and(|actual| actual == polarity)
+            }
         }
         _ => true,
     }

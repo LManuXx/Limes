@@ -25,6 +25,38 @@ pub const MAX_HISTORY_BITS: usize = 256;
 /// Ring-buffer entry capacity per sliding-window limit (`16` entries * `16` bytes = `256` bytes).
 pub const WINDOW_RING_CAPACITY: usize = 16;
 
+/// Number of aggregated sub-buckets spanning one full sliding window so that,
+/// even with conservative upper-bound expiry, at most [`WINDOW_RING_CAPACITY`]
+/// (`16`) buckets are active simultaneously.
+pub const SLIDING_WINDOW_SUBBUCKETS: u64 = (WINDOW_RING_CAPACITY as u64) - 1;
+
+/// Width in milliseconds of each aggregated sub-bucket for a sliding window of
+/// `window_ms` milliseconds (`ceil(window_ms / 15)`, minimum `1`).
+#[must_use]
+pub const fn sliding_bucket_width_ms(window_ms: u64) -> u64 {
+    if window_ms <= 1 {
+        1
+    } else {
+        let width = window_ms.div_ceil(SLIDING_WINDOW_SUBBUCKETS);
+        if width == 0 { 1 } else { width }
+    }
+}
+
+/// Conservative inclusive upper-bound timestamp of the sub-bucket containing
+/// `timestamp_ms` for a sliding window of `window_ms` milliseconds.
+///
+/// Storing the upper bound guarantees fail-closed expiry: an aggregated bucket
+/// is evicted only once *every* event inside it is at least `window_ms` old.
+#[must_use]
+pub const fn sliding_bucket_end_ms(timestamp_ms: u64, window_ms: u64) -> u64 {
+    let width = sliding_bucket_width_ms(window_ms);
+    if width <= 1 {
+        return timestamp_ms;
+    }
+    let bucket_start = (timestamp_ms / width).saturating_mul(width);
+    bucket_start.saturating_add(width - 1)
+}
+
 /// Strongly-typed bit index (`0..256`) inside `history_bitmap: [u64; 4]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HistoryBitId(pub u16);

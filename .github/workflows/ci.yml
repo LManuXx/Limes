@@ -39,16 +39,44 @@ jobs:
           cargo test --manifest-path adapters/limes-envoy-wasm/Cargo.toml
           cargo build --release --target wasm32-unknown-unknown --manifest-path adapters/limes-envoy-wasm/Cargo.toml
 
-      - name: Verify All Production Packs, Presets, Installer & 30s Demo
+      - name: Verify All Production Packs, Presets, Policy Tests, Installer & 30s Demo
         run: |
           set -euo pipefail
           cargo build --release -p limes-cli -p limes-cabi
           for f in policies/packs/*.limes policies/presets/*.limes policies/std/*.limes policies/examples/*.limes; do
             ./target/release/limes verify "$f"
           done
+          ./target/release/limes test policies/tests/
           sh scripts/install.sh --local-dir target/release --prefix /tmp/limes-ci-install
           /tmp/limes-ci-install/bin/limes --version
           bash demos/coding-shield/run.sh
+
+  cross-platform:
+    name: Cross-Platform Matrix (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build CLI and run policy test suites
+        run: |
+          cargo build --release -p limes-cli
+          cargo run --release -p limes-cli -- test policies/tests/
+
+      - name: Test Windows PowerShell installer (local dry-run & local install)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./scripts/install.ps1 -LocalDir target/release -Prefix "$env:TEMP\limes-ci-install"
+          & "$env:TEMP\limes-ci-install\bin\limes.exe" --version
 
   sdk-python:
     name: Python SDK (ctypes -> liblimes_cabi)

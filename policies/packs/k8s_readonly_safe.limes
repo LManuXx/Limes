@@ -1,0 +1,54 @@
+// ============================================================================
+// LIMES Production Policy Pack: Kubernetes Read-Only Safe Guard (v1.0)
+// Allows safe cluster observability (pods, logs, describe, namespaces) while
+// blocking Secret/ServiceAccount reads, kube-system credential scraping, and
+// all mutating/exec operations via `default deny`.
+// ============================================================================
+
+policy K8sReadOnlySafe version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool k8s::list_namespaces {
+    allow_call
+  }
+
+  tool k8s::get_pods {
+    allow_call
+    on_result {
+      taint confidentiality = INTERNAL, integrity = INTERNAL
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool k8s::describe_resource {
+    allow_call
+    on_result {
+      taint confidentiality = INTERNAL, integrity = INTERNAL
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool k8s::get_logs {
+    allow_call
+    on_result {
+      taint confidentiality = INTERNAL, integrity = UNTRUSTED, compartment = "k8s_logs"
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  rule BlockSecretResources {
+    deny tool k8s::describe_resource(kind, namespace)
+      when matches(kind, "(?i)^(secret|secrets|serviceaccount|serviceaccounts|token|clusterrole|clusterrolebinding)$") or matches(namespace, "(?i)^(kube-system|kube-public|kube-node-lease)$")
+      message "LIMES: Inspecting Kubernetes Secrets, ServiceAccounts, RBAC, or kube-system resources is forbidden."
+  }
+
+  rule BlockSystemPodLogs {
+    deny tool k8s::get_logs(namespace, pod)
+      when matches(namespace, "(?i)^(kube-system|kube-public|kube-node-lease)$")
+      message "LIMES: Reading pod logs from kube-system namespaces is forbidden."
+  }
+
+  limit count(k8s::get_logs) <= 50 per 1h scope session
+    message "LIMES: Hourly Kubernetes log-read quota exceeded for this session."
+}

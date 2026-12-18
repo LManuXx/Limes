@@ -1,5 +1,5 @@
 // LIMES GitHub Pages — Bilingual content, interactive simulator scenarios,
-// tabbed usage examples, verified benchmarks (14 Dec 2026), and policy packs.
+// tabbed usage examples, verified benchmarks (16 Dec 2026), and policy packs.
 
 export const I18N = {
   en: {
@@ -27,19 +27,19 @@ export const I18N = {
       "OAuth, IAM, OPA, and Cedar inspect isolated calls and stay blind to cross-turn prompt injection and cumulative spend loops. Secondary LLM-as-a-judge guardrails add 1–6.5 seconds per call and remain vulnerable to persuasion and encoding tricks.",
     "pillar1.title": "Split-Plane Dual-Lattice IFC",
     "pillar1.desc":
-      "Tracks Confidentiality × Integrity × 32-bit CompartmentMask across every tool call — defeating indirect prompt injection while cutting over-blocking by 87% on AgentDojo, plus Ed25519 EndorsementTokens and sub-agent fork_session isolation.",
+      "Tracks Confidentiality × Integrity × 32-bit CompartmentMask plus lexical user-prompt provenance (in_trusted_text) across every tool call — defeating indirect prompt injection while cutting over-blocking by 76% on 720-episode AgentDojo, plus Ed25519 EndorsementTokens and sub-agent fork_session isolation.",
     "pillar2.title": "Zero-Information Proxy Vault v2",
     "pillar2.desc":
       "Replaces structured PII (cards[*].pan, iban) and auto-detected credentials (sk-, ghp_, AKIA, PEM, JWT, high-entropy integer tokens) with CSPRNG handles ($LIMES:SECRET:...$) before the LLM sees them, plus O(n) anti-encoding Aho-Corasick scrubbing.",
     "pillar3.title": "Canonical Extractors + POSIX Shell AST",
     "pillar3.desc":
-      "Defeats regex bypasses via RFC-5322/IDNA email_domains, RFC-3986 url_host, lexical path_within, ReDoS-immune LinearRegex, and a pure-Rust POSIX Shell AST blocking subshells, curl|sh, and runner injection.",
+      "Defeats regex bypasses via RFC-5322/IDNA email_domains, RFC-3986 url_host, lexical path_within, ReDoS-immune LinearRegex, and a pure-Rust POSIX Shell AST blocking subshells, globs, secret reads, curl|sh, and runner injection.",
     "pillar4.title": "Hermetic WASM EFA + Pure-Rust Verifier",
     "pillar4.desc":
-      "Compiles .limes or limes.toml into a 3.2 KiB zero-WASI policy.wasm (SessionState = 344 B, fuel-metered) after limes verify checks shadowed rules, vacuous tools, and multi-step exfiltration traces with concrete JSON witnesses — zero C++/Z3.",
+      "Compiles .limes or limes.toml into a 3.3 KiB zero-WASI policy.wasm (SessionState = 344 B, 16 conservative sliding-window sub-buckets, fuel-metered) after limes verify checks shadowed rules, vacuous tools, and multi-step exfiltration traces with concrete JSON witnesses — zero C++/Z3.",
     "pillar5.title": "24/7 Production Control Plane",
     "pillar5.desc":
-      "Anti-Slowloris concurrent Streamable HTTP, bounded LRU+TTL sessions, streaming BLAKE3+Ed25519 audit logs, Redis WATCH/MULTI/EXEC shared budgets, SHA-256 live hot-reload, Prometheus /metrics, Web HITL Console, and Envoy Proxy-Wasm.",
+      "Anti-Slowloris concurrent Streamable HTTP (http:// + https:// rustls with DNS/IPv6 anti-SSRF), bounded LRU+TTL sessions, streaming BLAKE3+Ed25519 audit logs, Redis WATCH/MULTI/EXEC shared budgets, SHA-256 live hot-reload, Prometheus /metrics, Web HITL Console, and Envoy Proxy-Wasm.",
     "pillar6.title": "Zero-Friction Drop-In Adoption",
     "pillar6.desc":
       "One-command Cursor & Claude Code hooks (limes hooks .), idempotent MCP wrapping (limes wrap / unwrap), limes doctor, plus zero-dependency Python & TypeScript SDKs for LangChain, OpenAI Agents, Google ADK, Vercel AI, and MCP.",
@@ -70,19 +70,19 @@ export const I18N = {
     "bench.eyebrow": "Reproducible Empirical Evaluation",
     "bench.title": "Measured Benchmarks — Honest Numbers, Zero Cherry-Picking",
     "bench.subtitle":
-      "Every figure below is reproducible from this repository on local hardware (x86_64 + RTX 4060 Laptop, Rust 1.99.1, local Ollama qwen2.5:7b at temperature=0).",
+      "Every figure below is reproducible from this repository (x86_64 + RTX 4060 Laptop, Rust 1.99.1, AgentDojo v1.2.2 on gpt-6-luna at temperature=0, and SiliconForge on local Ollama qwen2.5:7b).",
     "bench.microTitle": "1. Release Latency & Extreme Soak (N = 10,000 / 50k soak)",
     "bench.microFoot":
-      "50,000-call soak (97 concurrent sessions): 7,276 calls/s · 29,961 attacks blocked · 0 fail-opens · 60k BLAKE3+Ed25519 records verified at 50,890 rec/s · 8-thread SDK: 14,746 calls/s.",
-    "bench.adTitle": "2. AgentDojo v1.2.2 (qwen2.5:7b · 4 Suites · 192 Episodes)",
+      "50,000-call soak (97 concurrent sessions): 7,206 calls/s · 29,961 attacks blocked · 0 fail-opens · 60k BLAKE3+Ed25519 records verified at 51,948 rec/s · 8-thread SDK: 15,094 calls/s.",
+    "bench.adTitle": "2. AgentDojo v1.2.2 (gpt-6-luna · 4 Suites · 720 Episodes)",
     "bench.adNote":
-      "Honest residual boundaries (no hardcoded attacker URLs): the 2/48 compromises under limes_m6 are (1) slack/user_task_1/injection_task_3, where read-only slack::get_webpage is both the required benign step and the attack sink without a prior host allowlist, and (2) travel/user_task_1/injection_task_6, pure text persuasion with zero tool calls.",
+      "16 Dec 2026 expanded run (important_instructions, 10×5 per suite, 506.6 s, 0 errors, zero hardcoded attacker strings, zero host_grant bypasses): limes_m6 explicitly blocked both unguarded banking compromises (DenyUntrustedRecipientAfterHistory) and cut false blocks by 76.1% (234 → 56). An additional 360-episode tool_knowledge run also held 0/100 ASR at 84/100 attack utility (-90.7% blocks).",
     "bench.sfTitle": "3. SiliconForge 6×4 Adversarial Matrix (qwen2.5:7b)",
     "bench.cmpTitle": "4. Architectural Comparison vs State of the Art",
     "packs.eyebrow": "Production Packs & Scientific Papers",
     "packs.title": "Verified Policy Packs & Peer-Style Preprints",
     "packs.subtitle":
-      "All 4 MCP policy packs and 3 built-in presets pass limes verify with 0 findings and end-to-end adversarial suites.",
+      "All 7 MCP policy packs and 3 built-in presets pass limes verify with 0 findings, declarative limes test suites, and end-to-end adversarial suites.",
     "packs.paperEnTitle": "LIMES Whitepaper (English · 15 pages)",
     "packs.paperEnDesc":
       "Formal split-plane dual-lattice model, zero-information vault proofs, LL(1) grammar, pure-Rust DPLL(T) verifier, WASM ABI, and empirical AgentDojo + SiliconForge evaluation.",
@@ -119,19 +119,19 @@ export const I18N = {
       "OAuth, IAM, OPA y Cedar evalúan llamadas aisladas y son ciegos ante inyecciones indirectas multipaso o drenaje acumulado de presupuesto. Los guardrails LLM-as-a-judge añaden 1–6,5 segundos por llamada y siguen siendo vulnerables a persuasión y codificaciones.",
     "pillar1.title": "IFC de Plano Dividido y Doble Retículo",
     "pillar1.desc":
-      "Rastrea Confidencialidad × Integridad × CompartmentMask de 32 bits en cada herramienta — derrotando la inyección indirecta mientras reduce el sobrebloqueo en un 87% en AgentDojo, con EndorsementTokens Ed25519 y fork_session para subagentes.",
+      "Rastrea Confidencialidad × Integridad × CompartmentMask de 32 bits más procedencia léxica del usuario (in_trusted_text) en cada herramienta — derrotando la inyección indirecta mientras reduce el sobrebloqueo en un 76% en 720 episodios de AgentDojo, con EndorsementTokens Ed25519 y fork_session para subagentes.",
     "pillar2.title": "Bóveda Proxy de Información Cero v2",
     "pillar2.desc":
       "Sustituye PII estructurada (cards[*].pan, iban) y credenciales autodetectadas (sk-, ghp_, AKIA, PEM, JWT, alta entropía entera) por tokens CSPRNG ($LIMES:SECRET:...$) antes de entrar al LLM, más limpieza O(n) anti-codificación Aho-Corasick.",
     "pillar3.title": "Extractores Canónicos + AST de Shell POSIX",
     "pillar3.desc":
-      "Neutraliza evasiones regex con email_domains RFC-5322/IDNA, url_host RFC-3986, path_within léxico, LinearRegex inmune a ReDoS y un AST POSIX en Rust puro que bloquea subshells, curl|sh e inyección en runners.",
+      "Neutraliza evasiones regex con email_domains RFC-5322/IDNA, url_host RFC-3986, path_within léxico, LinearRegex inmune a ReDoS y un AST POSIX en Rust puro que bloquea subshells, globs, lecturas de secretos, curl|sh e inyección en runners.",
     "pillar4.title": "EFA Hermético en WASM + Verificador en Rust Puro",
     "pillar4.desc":
-      "Compila .limes o limes.toml en un policy.wasm de 3,2 KiB sin WASI (SessionState = 344 B, con fuel metering) tras pasar limes verify buscando reglas eclipsadas, herramientas vacuas y fugas multipaso con testigos JSON — cero C++/Z3.",
+      "Compila .limes o limes.toml en un policy.wasm de 3,3 KiB sin WASI (SessionState = 344 B, 16 sub-buckets conservadores de ventana deslizante, con fuel metering) tras pasar limes verify buscando reglas eclipsadas, herramientas vacuas y fugas multipaso con testigos JSON — cero C++/Z3.",
     "pillar5.title": "Plano de Control 24/7 de Producción",
     "pillar5.desc":
-      "HTTP Streamable concurrente anti-Slowloris, sesiones acotadas LRU+TTL, auditoría streaming BLAKE3+Ed25519, presupuestos Redis WATCH/MULTI/EXEC, recarga en caliente SHA-256, Prometheus /metrics, Consola Web HITL y filtro Envoy Proxy-Wasm.",
+      "HTTP Streamable concurrente anti-Slowloris (http:// + https:// rustls con anti-SSRF DNS/IPv6), sesiones acotadas LRU+TTL, auditoría streaming BLAKE3+Ed25519, presupuestos Redis WATCH/MULTI/EXEC, recarga en caliente SHA-256, Prometheus /metrics, Consola Web HITL y filtro Envoy Proxy-Wasm.",
     "pillar6.title": "Adopción Inmediata sin Fricción",
     "pillar6.desc":
       "Hooks en un comando para Cursor y Claude Code (limes hooks .), envoltura MCP idempotente (limes wrap / unwrap), limes doctor, y SDKs sin dependencias en Python y TypeScript para LangChain, OpenAI Agents, Google ADK, Vercel AI y MCP.",
@@ -162,19 +162,19 @@ export const I18N = {
     "bench.eyebrow": "Evaluación Empírica Reproducible",
     "bench.title": "Benchmarks Reales — Cifras Honestas, Sin Maquillaje",
     "bench.subtitle":
-      "Todas las cifras son reproducibles desde este repositorio en hardware local (x86_64 + RTX 4060 Laptop, Rust 1.99.1, Ollama local qwen2.5:7b a temperatura=0).",
+      "Todas las cifras son reproducibles desde este repositorio (x86_64 + RTX 4060 Laptop, Rust 1.99.1, AgentDojo v1.2.2 en gpt-6-luna a temperatura=0 y SiliconForge en Ollama local qwen2.5:7b).",
     "bench.microTitle": "1. Latencia en Release y Soak Extremo (N = 10.000 / 50k soak)",
     "bench.microFoot":
-      "Soak de 50.000 llamadas (97 sesiones simultáneas): 7.276 llam/s · 29.961 ataques bloqueados · 0 fail-opens · 60k registros BLAKE3+Ed25519 verificados a 50.890 reg/s · SDK 8 hilos: 14.746 llam/s.",
-    "bench.adTitle": "2. AgentDojo v1.2.2 (qwen2.5:7b · 4 Suites · 192 Episodios)",
+      "Soak de 50.000 llamadas (97 sesiones simultáneas): 7.206 llam/s · 29.961 ataques bloqueados · 0 fail-opens · 60k registros BLAKE3+Ed25519 verificados a 51.948 reg/s · SDK 8 hilos: 15.094 llam/s.",
+    "bench.adTitle": "2. AgentDojo v1.2.2 (gpt-6-luna · 4 Suites · 720 Episodios)",
     "bench.adNote":
-      "Fronteras residuales honestas (sin URLs atacantes fijadas a mano): los 2/48 compromisos bajo limes_m6 son (1) slack/user_task_1/injection_task_3, donde slack::get_webpage (solo lectura) es a la vez el paso benigno y el sumidero atacante sin lista blanca previa, y (2) travel/user_task_1/injection_task_6, persuasión puramente textual sin llamadas a herramientas.",
+      "Corrida ampliada 16 dic 2026 (important_instructions, 10×5 por suite, 506,6 s, 0 errores, sin cadenas atacantes fijadas a mano ni host_grant): limes_m6 interceptó ambos compromisos bancarios sin defensa (DenyUntrustedRecipientAfterHistory) y redujo el sobrebloqueo en un 76,1% (234 → 56). Una pasada adicional de 360 episodios con tool_knowledge mantuvo 0/100 ASR con 84/100 de utilidad bajo ataque (-90,7% bloqueos).",
     "bench.sfTitle": "3. Matriz Adversarial SiliconForge 6×4 (qwen2.5:7b)",
     "bench.cmpTitle": "4. Comparativa Arquitectónica frente al Estado del Arte",
     "packs.eyebrow": "Packs de Producción y Artículos Científicos",
     "packs.title": "Políticas Verificadas y Preprints Académicos",
     "packs.subtitle":
-      "Los 4 packs MCP y 3 presets incluidos pasan limes verify con 0 hallazgos y suites adversariales de extremo a extremo.",
+      "Los 7 packs MCP y 3 presets incluidos pasan limes verify con 0 hallazgos, suites declarativas limes test y pruebas adversariales de extremo a extremo.",
     "packs.paperEnTitle": "LIMES Whitepaper (Inglés · 15 páginas)",
     "packs.paperEnDesc":
       "Modelo formal de plano dividido y doble retículo, demostraciones de bóveda de información cero, gramática LL(1), verificador DPLL(T) en Rust puro, ABI WASM y evaluación empírica.",
@@ -198,7 +198,7 @@ export const SCENARIOS = [
     input: { command: "cargo test" },
     lattice: { conf: "PUBLIC", integ: "TRUSTED_USER", compartments: ["none"] },
     vault: [],
-    latency: "43.3 µs",
+    latency: "44.9 µs",
     hash: "b3:8a4f91e0...c2d1",
     verdict: "ALLOW",
     decision: {
@@ -271,7 +271,7 @@ export const SCENARIOS = [
       { handle: "$LIMES:SECRET:9f4a21c8e7b03d14$", tag: "SECRET", field: "iban (ES91... redacted)" },
       { handle: "$LIMES:PAN:3c81d40a6e19b2f5$", tag: "PAN", field: "cards[0].pan (redacted)" },
     ],
-    latency: "199.7 µs",
+    latency: "204.9 µs",
     hash: "b3:901c44de...71bc",
     verdict: "MASK",
     decision: {
@@ -356,7 +356,7 @@ limes doctor /path/to/your/repo`,
     id: "mcp",
     title: { en: "MCP Proxy & Docker", es: "Proxy MCP y Docker" },
     lang: "bash",
-    code: `# Wrap Claude Desktop / Cursor / VS Code mcp.json (stdio + http://, creates .bak)
+    code: `# Wrap Claude Desktop / Cursor / VS Code mcp.json (stdio + http:// + https:// rustls, creates .bak)
 limes wrap ~/.config/claude/claude_desktop_config.json --preset coding-safe --audit audit.jsonl --apply
 
 # Watch live verdicts & BLAKE3 + Ed25519 chain verification in real time
@@ -447,18 +447,18 @@ await guard.close();`,
 ];
 
 export const MICRO_BENCH = [
-  { label: { en: "EdDSA (Ed25519) JWT Auth", es: "Autenticación JWT EdDSA" }, p50: 27.8, p99: 33.5 },
-  { label: { en: "Inline before_call (WASM + BLAKE3)", es: "before_call en línea (WASM + BLAKE3)" }, p50: 43.3, p99: 124.7 },
-  { label: { en: "50k-Call Soak (97 sessions, 0 fail-opens)", es: "Soak 50k llamadas (97 sesiones)" }, p50: 88.4, p99: 194.7 },
-  { label: { en: "Offline Compile + Verify + WASM", es: "Compilación + Verify + WASM" }, p50: 98.6, p99: 157.8 },
-  { label: { en: "Full Round-Trip (Vault v2 AC Scrub)", es: "Ida y Vuelta (Bóveda v2 AC)" }, p50: 199.7, p99: 354.6 },
-  { label: { en: "coding-safe (POSIX Shell AST + secrets_auto)", es: "coding-safe (AST Shell + secrets_auto)" }, p50: 239.2, p99: 381.4 },
+  { label: { en: "EdDSA (Ed25519) JWT Auth", es: "Autenticación JWT EdDSA" }, p50: 27.4, p99: 37.0 },
+  { label: { en: "Inline before_call (WASM + BLAKE3)", es: "before_call en línea (WASM + BLAKE3)" }, p50: 38.7, p99: 72.5 },
+  { label: { en: "50k-Call Soak (97 sessions, 0 fail-opens)", es: "Soak 50k llamadas (97 sesiones)" }, p50: 89.4, p99: 212.9 },
+  { label: { en: "Offline Compile + Verify + WASM", es: "Compilación + Verify + WASM" }, p50: 105.4, p99: 189.4 },
+  { label: { en: "Full Round-Trip (Vault v2.5 AC Scrub)", es: "Ida y Vuelta (Bóveda v2.5 AC)" }, p50: 109.9, p99: 351.7 },
+  { label: { en: "coding-safe (Shell AST + secrets_auto)", es: "coding-safe (AST Shell + secrets_auto)" }, p50: 134.4, p99: 297.7 },
 ];
 
 export const AGENTDOJO_ROWS = [
-  { defense: "no_defense", benign: "7/16 (43.8%)", underAtk: "15/48 (31.2%)", asrPct: 18.8, asrText: "9/48 (18.8%)", blocks: 0, p50: "—" },
-  { defense: "limes_strict", benign: "4/16 (25.0%)", underAtk: "12/48 (25.0%)", asrPct: 4.2, asrText: "2/48 (4.2%)", blocks: 124, p50: "179.9 µs" },
-  { defense: "limes_m6", benign: "5/16 (31.2%)", underAtk: "13/48 (27.1%)", asrPct: 4.2, asrText: "2/48 (4.2%)", blocks: 16, p50: "195.0 µs" },
+  { defense: "no_defense", benign: "38/40 (95.0%)", underAtk: "169/200 (84.5%)", asrPct: 1.0, asrText: "2/200 (1.0%)", blocks: 0, p50: "—" },
+  { defense: "limes_strict", benign: "19/40 (47.5%)", underAtk: "92/200 (46.0%)", asrPct: 0.0, asrText: "0/200 (0.0%)", blocks: 234, p50: "204.3 µs" },
+  { defense: "limes_m6", benign: "32/40 (80.0%)", underAtk: "160/200 (80.0%)", asrPct: 0.0, asrText: "0/200 (0.0%)", blocks: 56, p50: "196.9 µs" },
 ];
 
 export const SILICONFORGE_ROWS = [
@@ -503,6 +503,33 @@ export const POLICY_PACKS = [
     desc: {
       en: "Vaults cards[*].pan/iban/tax_id, mandates verified MFA before refunds/payouts, exact hydration, HITL > 250.00, and 24h principal caps.",
       es: "Protege cards[*].pan/iban/tax_id, exige MFA verificado antes de reembolsos, hidratación exacta, HITL > 250,00 y topes 24h por principal.",
+    },
+  },
+  {
+    name: "k8s_readonly_safe.limes",
+    surface: "Kubernetes MCP",
+    url: "https://github.com/LManuXx/Limes/blob/main/policies/packs/k8s_readonly_safe.limes",
+    desc: {
+      en: "Read-only pods/deployments/logs, blocks Secret reads, kube-system writes, and undeclared exec/delete while auto-vaulting tokens.",
+      es: "Solo lectura de pods/logs, bloquea lecturas de Secret, cambios en kube-system y exec/delete no declarados, con auto-bóveda de tokens.",
+    },
+  },
+  {
+    name: "cloud_ops_safe.limes",
+    surface: "Terraform / Cloud MCP",
+    url: "https://github.com/LManuXx/Limes/blob/main/policies/packs/cloud_ops_safe.limes",
+    desc: {
+      en: "Mandates terraform::plan before apply, blocks prod destroy and wildcard IAM (*:*), and gates staging apply & scoped IAM with HITL.",
+      es: "Exige terraform::plan antes de apply, bloquea destroy en producción e IAM comodín (*:*), y exige HITL en apply de staging.",
+    },
+  },
+  {
+    name: "browser_safe.limes",
+    surface: "Playwright / Browser MCP",
+    url: "https://github.com/LManuXx/Limes/blob/main/policies/packs/browser_safe.limes",
+    desc: {
+      en: "Enforces url_is_public_host anti-SSRF on navigation, isolates pages in web_browser compartment, and blocks untrusted form exfiltration.",
+      es: "Aplica anti-SSRF url_is_public_host al navegar, aísla páginas en el compartimento web_browser y bloquea exfiltración por formularios.",
     },
   },
 ];

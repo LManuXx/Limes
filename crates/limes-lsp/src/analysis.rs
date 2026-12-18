@@ -282,6 +282,36 @@ pub fn completion_items() -> Vec<Value> {
             "True when the tool argument is one scalar; missing is false",
         ),
         (
+            "path_is_secret",
+            3,
+            "Canonical case-insensitive secret/key path classifier (.env, .ssh, .aws, *.pem, ...)",
+        ),
+        (
+            "path_is_control_plane",
+            3,
+            "True when path targets .limes/, .cursor/, .claude/, .git/hooks/, or .github/workflows/",
+        ),
+        (
+            "sql_is_readonly",
+            3,
+            "Pure-Rust SQL lexer/AST read-only query verifier defeating CTE/locking/catalog bypasses",
+        ),
+        (
+            "url_is_public_host",
+            3,
+            "Canonical anti-SSRF host/CIDR verifier blocking loopback, RFC-1918, CGNAT, ULA, NAT64, and metadata",
+        ),
+        (
+            "windows_path_within",
+            3,
+            "Canonical Windows drive-path containment check blocking UNC shares, Win32 device prefixes, ADS, and reserved DOS names",
+        ),
+        (
+            "powershell_safe",
+            3,
+            "Pure-Rust PowerShell & cmd.exe AST verifier blocking -EncodedCommand, backticks, iex, network cmdlets, and secret/registry access",
+        ),
+        (
             "matches",
             3,
             "ReDoS-immune Thompson NFA/DFA regular expression match",
@@ -396,6 +426,24 @@ pub fn hover_at(source: &str, line: u32, character: u32) -> Option<String> {
         }
         "arg_present" => {
             "**`arg_present(field)`** — True when `field` is one scalar argument. A missing field is false, not an error."
+        }
+        "path_is_secret" => {
+            "**`path_is_secret(path)`** — Canonical case-insensitive secret/key file classifier shared across `fs::*`, `github::*`, and `shell::*` (`.env*`, `.ssh/`, `.aws/credentials`, `.npmrc`, `*.pem`, `*.key`, `*.p12`, etc.)."
+        }
+        "path_is_control_plane" => {
+            "**`path_is_control_plane(path)`** — Returns `true` iff `path` targets LIMES/agent control-plane files (`.limes/`, `.cursor/`, `.claude/`, `.git/hooks/`, `.github/workflows/`)."
+        }
+        "sql_is_readonly" => {
+            "**`sql_is_readonly(sql)`** — Pure-Rust PostgreSQL/ANSI SQL tokenizer and read-only structural verifier blocking stacked statements, DDL/DML, mutating CTEs, `FOR UPDATE`, `INTO`, privileged functions, and system catalogs."
+        }
+        "url_is_public_host" => {
+            "**`url_is_public_host(url)`** — Canonical anti-SSRF host/CIDR verifier blocking loopback, RFC-1918 private, link-local/metadata, CGNAT, IPv6 ULA/NAT64/mapped-IPv4, `*.localhost`, `*.internal`, and single-label intranet hosts."
+        }
+        "windows_path_within" => {
+            "**`windows_path_within(path, \"C:\\\\workspace\")`** — Pure-Rust Windows path containment check rejecting UNC shares (`\\\\server\\share`), Win32 device prefixes (`\\\\?\\`), Alternate Data Streams (`:stream`), reserved DOS names (`CON`, `NUL`, `COM1`), and trailing dots/spaces."
+        }
+        "powershell_safe" => {
+            "**`powershell_safe(cmd)`** — Pure-Rust PowerShell & `cmd.exe` command analyzer blocking `-EncodedCommand`/`-enc`, backtick/caret obfuscation, `iex`/`Invoke-Expression`, subexpressions `$(...)`, network cmdlets (`iwr`, `irm`, `curl`, `certutil`), `$env:`, registry hives, and secret/control-plane paths."
         }
         "PUBLIC" | "INTERNAL" | "CONFIDENTIAL" | "PII" | "SECRET" => {
             "Confidentiality lattice coordinate (`PUBLIC < INTERNAL < CONFIDENTIAL < PII < SECRET`)."

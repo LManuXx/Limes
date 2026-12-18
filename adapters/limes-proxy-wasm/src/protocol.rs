@@ -317,7 +317,6 @@ pub fn build_before_envelope(
         payload: parsed.payload.clone(),
         is_error: false,
         trusted_text: String::new(),
-        host_grant: false,
     }
 }
 
@@ -340,7 +339,6 @@ pub fn build_after_envelope(
         payload,
         is_error,
         trusted_text: String::new(),
-        host_grant: false,
     }
 }
 

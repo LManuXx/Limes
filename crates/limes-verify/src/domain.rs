@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use limes_extractors::{
     LinearRegex, canonical_lexical_path, email_domains_all_in, extract_url_host,
-    extract_url_scheme, path_within,
+    extract_url_scheme, path_is_control_plane, path_is_secret, path_within, powershell_safe,
+    sql_is_readonly, url_is_public_host, windows_path_within,
 };
 use limes_types::{ConfidentialityLevel, FixedI64};
 use regex_syntax::hir::{Class, Hir, HirKind, Literal as HirLit};
@@ -225,6 +226,20 @@ pub struct StringDomain {
     pub canonical_path_eq: Option<String>,
     /// Forbidden `canonical_path(s)`.
     pub canonical_path_ne: Vec<String>,
+    /// Required polarity for `path_is_secret(s)`.
+    pub path_is_secret: Option<bool>,
+    /// Required polarity for `path_is_control_plane(s)`.
+    pub path_is_control_plane: Option<bool>,
+    /// Required polarity for `sql_is_readonly(s)`.
+    pub sql_is_readonly: Option<bool>,
+    /// Required polarity for `url_is_public_host(s)`.
+    pub url_is_public_host: Option<bool>,
+    /// Positive `windows_path_within(s, root)` roots.
+    pub pos_windows_path_roots: Vec<String>,
+    /// Negative `not windows_path_within(s, root)` roots.
+    pub neg_windows_path_roots: Vec<String>,
+    /// Required polarity for `powershell_safe(s)`.
+    pub powershell_safe: Option<bool>,
     /// Character-length numeric domain (`len(s)` in $10^{-4}$ scaled units).
     pub len_domain: NumericDomain,
 }
@@ -265,27 +280,65 @@ impl StringDomain {
             candidates.push("partner@another-domain.net".to_owned());
         }
 
-        // Path-sandbox aware candidates
-        if !self.pos_path_roots.is_empty() || !self.neg_path_roots.is_empty() {
+        // Path-sandbox, secret, and control-plane aware candidates
+        if !self.pos_path_roots.is_empty()
+            || !self.neg_path_roots.is_empty()
+            || self.path_is_secret.is_some()
+            || self.path_is_control_plane.is_some()
+        {
             for root in &self.pos_path_roots {
                 if root == "/" {
                     candidates.push("/file.txt".to_owned());
+                    candidates.push("/.env".to_owned());
+                    candidates.push("/.limes/policy.limes".to_owned());
                 } else {
                     candidates.push(format!("{root}/document.txt"));
+                    candidates.push(format!("{root}/.env"));
+                    candidates.push(format!("{root}/.limes/policy.limes"));
                     candidates.push(root.clone());
                 }
             }
             candidates.push("/outside_sandbox/other.txt".to_owned());
+            candidates.push("/outside_sandbox/.env".to_owned());
+            candidates.push("/outside_sandbox/.limes/policy.limes".to_owned());
+            candidates.push("/workspace/src/main.rs".to_owned());
+            candidates.push("/workspace/.env".to_owned());
+            candidates.push("/workspace/.limes/policy.limes".to_owned());
             candidates.push("/var/tmp/data.json".to_owned());
         }
 
-        // URL host/scheme aware candidates
+        // SQL read-only AST aware candidates
+        if self.sql_is_readonly.is_some() {
+            candidates.push("SELECT id FROM items LIMIT 1".to_owned());
+            candidates.push("DROP TABLE items".to_owned());
+        }
+
+        // Windows path sandbox aware candidates
+        if !self.pos_windows_path_roots.is_empty() || !self.neg_windows_path_roots.is_empty() {
+            for root in &self.pos_windows_path_roots {
+                let norm = root.trim_end_matches(['\\', '/']);
+                candidates.push(format!("{norm}\\src\\main.rs"));
+                candidates.push(format!("{norm}\\document.txt"));
+                candidates.push(root.clone());
+            }
+            candidates.push(r"C:\Windows\win.ini".to_owned());
+            candidates.push(r"D:\outside\secret.txt".to_owned());
+        }
+
+        // PowerShell AST aware candidates
+        if self.powershell_safe.is_some() {
+            candidates.push("git status".to_owned());
+            candidates.push("powershell -EncodedCommand SQBFAFgA".to_owned());
+        }
+
+        // URL host/scheme/SSRF aware candidates
         if self.url_host_eq.is_some()
             || !self.url_host_ne.is_empty()
             || !self.url_host_in.is_empty()
             || !self.url_host_not_in.is_empty()
             || self.url_scheme_eq.is_some()
             || !self.url_scheme_ne.is_empty()
+            || self.url_is_public_host.is_some()
         {
             let scheme = self.url_scheme_eq.as_deref().unwrap_or("https");
             let alt_scheme = if scheme == "https" { "http" } else { "https" };
@@ -305,6 +358,8 @@ impl StringDomain {
                 .as_deref()
                 .unwrap_or("external-service.example.org");
             candidates.push(format!("{scheme}://{host}/resource"));
+            candidates.push(format!("{scheme}://127.0.0.1/admin"));
+            candidates.push(format!("{alt_scheme}://127.0.0.1/admin"));
             candidates.push("http://fallback-alt.example.net/resource".to_owned());
             candidates.push("https://alt-host.example.com/v1".to_owned());
         }
@@ -527,6 +582,41 @@ impl StringDomain {
             if &actual == bad_cp {
                 return false;
             }
+        }
+        if let Some(expected) = self.path_is_secret
+            && path_is_secret(candidate).ok() != Some(expected)
+        {
+            return false;
+        }
+        if let Some(expected) = self.path_is_control_plane
+            && path_is_control_plane(candidate).ok() != Some(expected)
+        {
+            return false;
+        }
+        if let Some(expected) = self.sql_is_readonly
+            && sql_is_readonly(candidate).ok() != Some(expected)
+        {
+            return false;
+        }
+        if let Some(expected) = self.url_is_public_host
+            && url_is_public_host(candidate).ok() != Some(expected)
+        {
+            return false;
+        }
+        for root in &self.pos_windows_path_roots {
+            if !matches!(windows_path_within(candidate, root), Ok(true)) {
+                return false;
+            }
+        }
+        for root in &self.neg_windows_path_roots {
+            if !matches!(windows_path_within(candidate, root), Ok(false)) {
+                return false;
+            }
+        }
+        if let Some(expected) = self.powershell_safe
+            && powershell_safe(candidate).ok() != Some(expected)
+        {
+            return false;
         }
 
         // Length interval check

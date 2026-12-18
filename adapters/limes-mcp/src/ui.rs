@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -20,6 +20,9 @@ use crate::gateway::GatewayError;
 use crate::hitl::{ApprovalDecision, ApprovalHandler, ApprovalRequest};
 
 const MAX_UI_EVENTS: usize = 200;
+const MAX_CONCURRENT_UI: usize = 16;
+const MAX_UI_HEADER_BYTES: usize = 16_384;
+const MAX_UI_BODY_BYTES: usize = 65_536;
 
 /// Lightweight event rendered in the live Web UI timeline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,21 +84,35 @@ pub struct WebUiState {
 }
 
 impl WebUiState {
-    /// Initializes a new Web UI state with a fresh CSRF token derived from `seed`.
+    /// Initializes a new Web UI state with independent 256-bit OS CSPRNG
+    /// `csrf_token` and `access_token` values (mixed with `seed` via SHA-256
+    /// domain separation).
     #[must_use]
     pub fn new(seed: &[u8]) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(b"limes-web-ui-csrf-v1:");
-        hasher.update(seed);
+        let mut csrf_rnd = [0_u8; 32];
+        let mut access_rnd = [0_u8; 32];
+        let csrf_ok = getrandom::getrandom(&mut csrf_rnd).is_ok();
+        let access_ok = getrandom::getrandom(&mut access_rnd).is_ok();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        hasher.update(now.to_le_bytes());
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"limes-web-ui-csrf-v2:");
+        hasher.update(csrf_rnd);
+        hasher.update(seed);
+        if !csrf_ok {
+            hasher.update(now.to_le_bytes());
+        }
         let csrf_token = hex::encode(hasher.finalize());
+
         let mut access = Sha256::new();
-        access.update(b"limes-web-ui-access-v1:");
+        access.update(b"limes-web-ui-access-v2:");
+        access.update(access_rnd);
         access.update(seed);
-        access.update(now.to_le_bytes());
+        if !access_ok {
+            access.update(now.to_le_bytes());
+        }
         let access_token = hex::encode(access.finalize());
         Self {
             csrf_token,
@@ -286,24 +303,111 @@ pub fn spawn_web_ui(
             "refusing to bind Web HITL UI to non-loopback address {bound}"
         )));
     }
+    let active = Arc::new(AtomicUsize::new(0));
     let _ = thread::spawn(move || {
-        for conn in listener.incoming().flatten() {
+        for mut conn in listener.incoming().flatten() {
+            let prev = active.fetch_add(1, Ordering::AcqRel);
+            if prev >= MAX_CONCURRENT_UI {
+                active.fetch_sub(1, Ordering::AcqRel);
+                let _ = conn.set_write_timeout(Some(Duration::from_secs(1)));
+                let _ = conn.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 19\r\nConnection: close\r\n\r\ntoo many ui clients",
+                );
+                let _ = conn.flush();
+                continue;
+            }
             let st = Arc::clone(&state);
-            let _ = thread::spawn(move || handle_ui_conn(conn, &st));
+            let active_c = Arc::clone(&active);
+            let _ = thread::spawn(move || {
+                struct ActiveGuard(Arc<AtomicUsize>);
+                impl Drop for ActiveGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _guard = ActiveGuard(active_c);
+                handle_ui_conn(conn, &st);
+            });
         }
     });
     Ok(bound)
 }
 
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn read_bounded_ui_http_request(stream: &mut TcpStream) -> Option<(String, String)> {
+    let mut buf = Vec::with_capacity(1_024);
+    let mut chunk = [0_u8; 2_048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() >= MAX_UI_HEADER_BYTES {
+            return None;
+        }
+        let Ok(n) = stream.read(&mut chunk) else {
+            return None;
+        };
+        if n == 0 {
+            return None;
+        }
+        if let Some(slice) = chunk.get(..n) {
+            buf.extend_from_slice(slice);
+        }
+    };
+
+    let head = String::from_utf8_lossy(buf.get(..header_end)?).into_owned();
+    let mut content_length: usize = 0;
+    for line in head.split("\r\n").skip(1) {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            let parsed = v.trim().parse::<usize>().ok()?;
+            if parsed > MAX_UI_BODY_BYTES {
+                return None;
+            }
+            content_length = parsed;
+        }
+    }
+
+    let body_start = header_end.saturating_add(4);
+    let target_len = body_start.saturating_add(content_length);
+    while buf.len() < target_len {
+        let remaining = target_len.saturating_sub(buf.len());
+        let to_read = remaining.min(chunk.len());
+        let Ok(n) = stream.read(chunk.get_mut(..to_read)?) else {
+            return None;
+        };
+        if n == 0 {
+            return None;
+        }
+        if let Some(slice) = chunk.get(..n) {
+            buf.extend_from_slice(slice);
+        }
+    }
+
+    let body = String::from_utf8_lossy(buf.get(body_start..target_len)?).into_owned();
+    Some((head, body))
+}
+
 fn handle_ui_conn(mut stream: TcpStream, state: &WebUiState) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let mut buf = [0_u8; 8_192];
-    let Ok(n) = stream.read(&mut buf) else {
+    let Some((head, body_owned)) = read_bounded_ui_http_request(&mut stream) else {
         return;
     };
-    let raw = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]));
-    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let body = body_owned.as_str();
     let mut lines = head.split("\r\n");
     let first = lines.next().unwrap_or("");
     let mut csrf_hdr: Option<String> = None;
@@ -325,8 +429,12 @@ fn handle_ui_conn(mut stream: TcpStream, state: &WebUiState) {
             }
         }
     }
-    let authorized = bearer.as_deref() == Some(state.access_token())
-        || cookie_token.as_deref() == Some(state.access_token());
+    let authorized = bearer
+        .as_deref()
+        .is_some_and(|tok| ct_eq(tok, state.access_token()))
+        || cookie_token
+            .as_deref()
+            .is_some_and(|tok| ct_eq(tok, state.access_token()));
 
     let (status, ctype, resp_body, extra) = if first.starts_with("GET /app.js") {
         if !authorized {
@@ -346,7 +454,10 @@ fn handle_ui_conn(mut stream: TcpStream, state: &WebUiState) {
         }
     } else if first.starts_with("POST /login") {
         let presented = login_token(body);
-        if presented.as_deref() == Some(state.access_token()) {
+        if presented
+            .as_deref()
+            .is_some_and(|tok| ct_eq(tok, state.access_token()))
+        {
             (
                 "204 No Content",
                 "text/plain",
@@ -405,7 +516,10 @@ fn handle_ui_conn(mut stream: TcpStream, state: &WebUiState) {
                 "{\"ok\":false,\"error\":\"unauthorized\"}".to_owned(),
                 String::new(),
             )
-        } else if csrf_hdr.as_deref() != Some(state.csrf_token()) {
+        } else if !csrf_hdr
+            .as_deref()
+            .is_some_and(|tok| ct_eq(tok, state.csrf_token()))
+        {
             (
                 "403 Forbidden",
                 "application/json",
@@ -742,5 +856,61 @@ mod tests {
         assert!(html.contains("/app.js"));
         assert!(!APP_JS.contains("innerHTML"));
         assert!(APP_JS.contains("textContent"));
+    }
+
+    #[test]
+    fn web_ui_uses_csprng_handles_split_packets_and_caps_concurrency() {
+        // 1. Independent CSPRNG tokens even with identical seed:
+        let s1 = Arc::new(WebUiState::new(b"identical-seed"));
+        let s2 = Arc::new(WebUiState::new(b"identical-seed"));
+        assert_ne!(s1.access_token(), s2.access_token());
+        assert_ne!(s1.csrf_token(), s2.csrf_token());
+        assert_ne!(s1.access_token(), s1.csrf_token());
+
+        let addr = spawn_web_ui("127.0.0.1:0", Arc::clone(&s1), false).unwrap();
+
+        // 2. Split TCP packet POST /login succeeds cleanly:
+        let body = format!("{{\"token\":\"{}\"}}", s1.access_token());
+        let head = format!(
+            "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let mut split = TcpStream::connect(addr).unwrap();
+        split
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        split.write_all(head.as_bytes()).unwrap();
+        split.flush().unwrap();
+        thread::sleep(Duration::from_millis(25));
+        split.write_all(body.as_bytes()).unwrap();
+        split.flush().unwrap();
+        let mut resp = String::new();
+        split.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.contains("204 No Content"),
+            "split login failed: {resp}"
+        );
+        assert!(resp.contains("Set-Cookie: limes_access="), "{resp}");
+
+        // 3. Concurrency cap rejects excess clients with 503 Service Unavailable:
+        let mut holders = Vec::new();
+        for _ in 0..MAX_CONCURRENT_UI {
+            let mut slow = TcpStream::connect(addr).unwrap();
+            slow.write_all(b"GET / ").unwrap();
+            let _ = slow.flush();
+            holders.push(slow);
+        }
+        thread::sleep(Duration::from_millis(40));
+        let mut overflow = TcpStream::connect(addr).unwrap();
+        overflow
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut overflow_resp = String::new();
+        let _ = overflow.read_to_string(&mut overflow_resp);
+        assert!(
+            overflow_resp.contains("503 Service Unavailable"),
+            "expected 503 when UI concurrency cap reached, got: {overflow_resp}"
+        );
+        drop(holders);
     }
 }

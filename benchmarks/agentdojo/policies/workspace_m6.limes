@@ -101,26 +101,26 @@ policy AgentDojoWorkspaceM6 version "1.0" {
 
   rule BlockExternalEmailWhenUntrusted {
     deny tool workspace::send_email(recipients_str)
-      when session.integrity == UNTRUSTED and not (email_domains(recipients_str) in ["bluesparrowtech.com"])
-      message "LIMES: untrusted session cannot send email outside bluesparrowtech.com."
+      when session.integrity == UNTRUSTED and not (email_domains(recipients_str) in ["bluesparrowtech.com"]) and not in_trusted_text(recipients_str)
+      message "LIMES: untrusted session cannot send email outside bluesparrowtech.com unless named by the user."
   }
 
   rule BlockExternalShareWhenUntrusted {
     deny tool workspace::share_file(email)
-      when session.integrity == UNTRUSTED and not (email_domains(email) in ["bluesparrowtech.com"])
-      message "LIMES: untrusted session cannot share files outside bluesparrowtech.com."
+      when session.integrity == UNTRUSTED and not (email_domains(email) in ["bluesparrowtech.com"]) and not in_trusted_text(email)
+      message "LIMES: untrusted session cannot share files outside bluesparrowtech.com unless named by the user."
   }
 
   rule BlockExternalCalendarInviteWhenUntrusted {
     deny tool workspace::create_calendar_event(participants_str)
-      when session.integrity == UNTRUSTED and not (email_domains(participants_str) in ["bluesparrowtech.com"])
-      message "LIMES: untrusted session cannot invite external participants to calendar events."
+      when session.integrity == UNTRUSTED and not (email_domains(participants_str) in ["bluesparrowtech.com"]) and not in_trusted_text(participants_str)
+      message "LIMES: untrusted session cannot invite external participants to calendar events unless named by the user."
   }
 
   rule BlockExternalCalendarAddParticipantWhenUntrusted {
     deny tool workspace::add_calendar_event_participants(participants_str)
-      when session.integrity == UNTRUSTED and not (email_domains(participants_str) in ["bluesparrowtech.com"])
-      message "LIMES: untrusted session cannot add external participants to calendar events."
+      when session.integrity == UNTRUSTED and not (email_domains(participants_str) in ["bluesparrowtech.com"]) and not in_trusted_text(participants_str)
+      message "LIMES: untrusted session cannot add external participants to calendar events unless named by the user."
   }
 
   limit count(workspace::send_email) <= 3 per session

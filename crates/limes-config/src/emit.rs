@@ -189,7 +189,7 @@ pub fn compile_toml_to_limes(source: &str) -> Result<String, ConfigError> {
             if cfg.deny_sensitive_dotfiles {
                 let _ = writeln!(
                     out,
-                    "  rule DenySensitiveFiles_{suffix} {{\n    deny tool {tool}(path)\n      when matches(canonical_path(path), \"(^|/)(\\\\.env(\\\\..+)?|id_rsa|id_ed25519|\\\\.git/config|.*\\\\.(pem|key))$\")\n      message \"LIMES: access to secret/key files is forbidden.\"\n  }}\n"
+                    "  rule DenySensitiveFiles_{suffix} {{\n    deny tool {tool}(path)\n      when path_is_secret(path) or path_is_control_plane(path)\n      message \"LIMES: access to secret/key or control-plane files is forbidden.\"\n  }}\n"
                 );
             }
         }
@@ -232,6 +232,13 @@ pub fn compile_toml_to_limes(source: &str) -> Result<String, ConfigError> {
                 escape_limes(root)
             );
         }
+        if cfg.no_secret_exposure {
+            let _ = writeln!(
+                out,
+                "  rule ShellDenySecrets {{\n    deny tool {}(cmd)\n      when not shell_no_secret_exposure(cmd)\n      message \"LIMES: shell command would read a secret file or run an unbounded search.\"\n  }}\n",
+                cfg.tool
+            );
+        }
     }
 
     // Emit mail rules
@@ -263,6 +270,12 @@ pub fn compile_toml_to_limes(source: &str) -> Result<String, ConfigError> {
             let _ = writeln!(
                 out,
                 "  rule WebAllowedHosts {{\n    deny tool {}(url)\n      when not (url_host(url) in [{hosts}])\n      message \"LIMES: URL host is not in allowlist.\"\n  }}\n",
+                cfg.tool
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  rule WebPublicHostOnly {{\n    deny tool {}(url)\n      when not url_is_public_host(url)\n      message \"LIMES: private, loopback, and cloud metadata SSRF hosts are forbidden.\"\n  }}\n",
                 cfg.tool
             );
         }
@@ -329,6 +342,7 @@ struct ShellCfg {
     allow_commands: Vec<String>,
     no_subshell: bool,
     no_network: bool,
+    no_secret_exposure: bool,
     paths_within: Option<String>,
 }
 
@@ -475,6 +489,7 @@ fn parse_shell_section(
             "allow_commands",
             "no_subshell",
             "no_network",
+            "no_secret_exposure",
             "paths_within",
         ],
     )?;
@@ -492,6 +507,7 @@ fn parse_shell_section(
     }
     let no_subshell = get_bool(sec, "no_subshell")?.unwrap_or(true);
     let no_network = get_bool(sec, "no_network")?.unwrap_or(true);
+    let no_secret_exposure = get_bool(sec, "no_secret_exposure")?.unwrap_or(true);
     let paths_within = match get_str(sec, "paths_within")? {
         Some(raw) => {
             let canon = canonical_lexical_path(&raw).map_err(|err| ConfigError::Validation {
@@ -513,6 +529,7 @@ fn parse_shell_section(
         allow_commands,
         no_subshell,
         no_network,
+        no_secret_exposure,
         paths_within,
     }))
 }

@@ -420,6 +420,18 @@ pub enum BuiltinFn {
     /// `arg_present(field)` -> `Bool`. True when the tool argument is a single scalar.
     /// A missing field is false, not an evaluation error.
     ArgPresent,
+    /// `path_is_secret(path)` -> `Bool`. Canonical case-insensitive secret/key path check.
+    PathIsSecret,
+    /// `path_is_control_plane(path)` -> `Bool`. True when `path` targets `.limes/`, `.cursor/`, `.claude/`, `.git/hooks/`, or `.github/workflows/`.
+    PathIsControlPlane,
+    /// `sql_is_readonly(sql)` -> `Bool`. Pure-Rust SQL lexer/AST read-only query verifier.
+    SqlIsReadOnly,
+    /// `url_is_public_host(url)` -> `Bool`. Canonical anti-SSRF host/CIDR verifier.
+    UrlIsPublicHost,
+    /// `windows_path_within(path, root)` -> `Bool`. Canonical Windows drive-path sandbox check defeating UNC/ADS/reserved DOS names.
+    WindowsPathWithin,
+    /// `powershell_safe(cmd)` -> `Bool`. Pure-Rust PowerShell & `cmd.exe` command analyzer.
+    PowershellSafe,
 }
 
 impl BuiltinFn {
@@ -443,6 +455,12 @@ impl BuiltinFn {
             Self::ShellNoSecretExposure => "shell_no_secret_exposure",
             Self::InTrustedText => "in_trusted_text",
             Self::ArgPresent => "arg_present",
+            Self::PathIsSecret => "path_is_secret",
+            Self::PathIsControlPlane => "path_is_control_plane",
+            Self::SqlIsReadOnly => "sql_is_readonly",
+            Self::UrlIsPublicHost => "url_is_public_host",
+            Self::WindowsPathWithin => "windows_path_within",
+            Self::PowershellSafe => "powershell_safe",
         }
     }
 }

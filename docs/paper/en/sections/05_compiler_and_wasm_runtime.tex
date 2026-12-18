@@ -28,7 +28,7 @@ Inside each compiled \texttt{policy.wasm} module, a session's complete mutable s
   \item \texttt{history\_bitmap: u64}: 1-bit flags tracking up to $64$ distinct \texttt{called\_before(ns::tool)} prerequisites (extensible to \texttt{[u64; 4]}).
   \item \texttt{committed\_counts: [u32; P]} and \texttt{inflight\_counts: [u32; P]}: Session-scoped invocation counters.
   \item \texttt{committed\_sums: [i64; Q]} and \texttt{inflight\_sums: [i64; Q]}: Fixed-point scaled accumulators ($10^{-4}$ decimal scaling to eliminate IEEE-754 floating-point rounding drift across architectures!).
-  \item \texttt{ring\_buffers: [WindowRing; W]}: Bounded circular buffers storing \texttt{(timestamp\_ms: u64, delta: i64)} entries for sliding temporal windows (\texttt{per 1h}), deterministically evicted using the host-supplied monotonic timestamp.
+  \item \texttt{ring\_buffers: [WindowRing; W]}: Fixed-size 16-bucket sliding-window rings storing conservative aggregated \texttt{(bucket\_end\_ms: u64, delta: i64)} sub-buckets of width $\lceil W_{\text{ms}} / 15 \rceil$ for temporal windows (\texttt{per 1h}), coalescing high-frequency quotas ($>16$ calls per window) inside $256\,\text{B}$ without ever expiring spend early.
 \end{itemize}
 
 Because $\Session_s$ is POD (Plain Old Data) of under $4\,\text{KB}$, a single proxy node with $1\,\text{GB}$ of RAM can hold over $250{,}000$ concurrent active agent sessions in memory with zero garbage collection pauses.

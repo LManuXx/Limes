@@ -265,6 +265,23 @@ pub enum HirExpr {
     /// Single scalar tool argument is present (`arg_present(field)`).
     /// A missing field is false.
     ArgPresent(HirScalar),
+    /// Canonical secret/key path classifier (`path_is_secret(path)`).
+    PathIsSecret(HirScalar),
+    /// Control-plane config/hook/workflow path classifier (`path_is_control_plane(path)`).
+    PathIsControlPlane(HirScalar),
+    /// Pure-Rust SQL read-only AST verifier (`sql_is_readonly(sql)`).
+    SqlIsReadOnly(HirScalar),
+    /// Canonical anti-SSRF public host/CIDR verifier (`url_is_public_host(url)`).
+    UrlIsPublicHost(HirScalar),
+    /// Canonical Windows drive-path sandbox containment (`windows_path_within(path, root)`).
+    WindowsPathWithin {
+        /// Candidate Windows path scalar.
+        candidate: HirScalar,
+        /// Windows sandbox root scalar (e.g. `"C:\\workspace"`).
+        sandbox_root: HirScalar,
+    },
+    /// Pure-Rust PowerShell & `cmd.exe` command safety verifier (`powershell_safe(cmd)`).
+    PowershellSafe(HirScalar),
 }
 
 /// Typed scalar value producer inside HIR guards.

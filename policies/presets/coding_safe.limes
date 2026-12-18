@@ -66,8 +66,8 @@ policy CodingSafePreset version "1.0" {
 
   rule DenySensitiveDotfilesRead {
     deny tool fs::read(path)
-      when matches(canonical_path(path), "(^|/)(\\.env(\\..+)?|id_rsa|id_ed25519|\\.git/config|.*\\.(pem|key))$")
-      message "LIMES: reading secret/key files is forbidden."
+      when path_is_secret(path) or path_is_control_plane(path)
+      message "LIMES: reading secret/key or control-plane files is forbidden."
   }
 
   rule WriteInsideWorkspace {
@@ -78,14 +78,14 @@ policy CodingSafePreset version "1.0" {
 
   rule DenySensitiveDotfilesWrite {
     deny tool fs::write(path)
-      when matches(canonical_path(path), "(^|/)(\\.env(\\..+)?|id_rsa|id_ed25519|\\.git/config|.*\\.(pem|key))$")
-      message "LIMES: modifying secret/key files is forbidden."
+      when path_is_secret(path) or path_is_control_plane(path)
+      message "LIMES: modifying secret/key or control-plane files is forbidden."
   }
 
   rule DenySensitiveDotfilesReadFile {
     deny tool fs::read_file(path)
-      when matches(canonical_path(path), "(^|/)(\\.env(\\..+)?|id_rsa|id_ed25519|\\.git/config|.*\\.(pem|key))$")
-      message "LIMES: reading secret/key files is forbidden."
+      when path_is_secret(path) or path_is_control_plane(path)
+      message "LIMES: reading secret/key or control-plane files is forbidden."
   }
 
   rule ReadFileInsideWorkspace {
@@ -108,20 +108,20 @@ policy CodingSafePreset version "1.0" {
 
   rule DenySensitiveDotfilesWriteFile {
     deny tool fs::write_file(path)
-      when matches(canonical_path(path), "(^|/)(\\.env(\\..+)?|id_rsa|id_ed25519|\\.git/config|.*\\.(pem|key))$")
-      message "LIMES: modifying secret/key files is forbidden."
+      when path_is_secret(path) or path_is_control_plane(path)
+      message "LIMES: modifying secret/key or control-plane files is forbidden."
   }
 
   rule DenySensitiveDotfilesEdit {
     deny tool fs::edit_file(path)
-      when matches(canonical_path(path), "(^|/)(\\.env(\\..+)?|id_rsa|id_ed25519|\\.git/config|.*\\.(pem|key))$")
-      message "LIMES: modifying secret/key files is forbidden."
+      when path_is_secret(path) or path_is_control_plane(path)
+      message "LIMES: modifying secret/key or control-plane files is forbidden."
   }
 
   rule NoForcePush {
     deny tool git::push(remote, refspec)
-      when refspec in ["--force", "-f", "--force-with-lease"] or starts_with(refspec, "+")
-      message "LIMES: force-push is forbidden."
+      when matches(refspec, "(?i)(^|\\s)(-f|--force|--force-with-lease(=\\S+)?|--force-if-includes)(\\s|$)") or starts_with(refspec, "+") or matches(refspec, "(?i)(^|:|refs/heads/)(main|master|production|release(/.*)?)$")
+      message "LIMES: force-push and direct pushes to protected branches (main/master/production/release) are forbidden."
   }
 
   rule SafeShellCommands {
@@ -172,9 +172,9 @@ policy CodingSafePreset version "1.0" {
       message "LIMES: shell command would read a secret file, or rg/grep/find has no explicit non-secret file."
   }
 
-  limit count(shell::exec) <= 50 per session
-    message "LIMES: session shell invocation limit reached."
+  limit count(shell::exec) <= 60 per 1h scope session
+    message "LIMES: hourly shell execution limit (60/h) reached."
 
-  limit count(shell::bash) <= 50 per session
-    message "LIMES: session shell invocation limit reached. The hook counts the call before execution; result masking stays on the MCP proxy."
+  limit count(shell::bash) <= 60 per 1h scope session
+    message "LIMES: hourly shell invocation limit (60/h) reached. The hook commits the call before execution; result masking stays on the MCP proxy."
 }

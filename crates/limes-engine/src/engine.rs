@@ -530,21 +530,6 @@ impl LimesEngine {
         self.audit.anchor()
     }
 
-    fn submit_host_grant(&mut self, envelope: &ActionEnvelope) -> bool {
-        let envelope_hash = envelope_grant_hash(envelope);
-        let signature = self.audit.sign_message(&grant_message_parts(
-            &envelope.session_id,
-            envelope.sequence_no,
-            &envelope_hash,
-        ));
-        self.submit_grant(GrantToken {
-            session_id: envelope.session_id.clone(),
-            sequence_no: envelope.sequence_no,
-            envelope_hash,
-            signature: signature.to_bytes(),
-        })
-    }
-
     /// Stores a grant until a matching `evaluate_call` consumes it.
     ///
     /// Returns `false` when this exact signature was already submitted or consumed.
@@ -792,9 +777,6 @@ impl LimesEngine {
     pub fn evaluate_call(&mut self, mut envelope: ActionEnvelope) -> EngineOutcome {
         cap_trusted_text(&mut envelope.trusted_text);
         self.ensure_session(&envelope.session_id);
-        if envelope.host_grant {
-            let _accepted = self.submit_host_grant(&envelope);
-        }
         if let Some(session) = self.sessions.get_mut(&envelope.session_id) {
             session.last_activity_ms = envelope.timestamp_ms;
             session.last_principal_id = envelope.principal_id.clone();
@@ -1243,14 +1225,7 @@ impl LimesEngine {
                 let target_committed = slot.committed;
                 let target_inflight = slot.inflight;
                 let target_entries = slot.entries.clone();
-                let new_entries: Vec<(u64, i64)> = if target_entries.len() > loaded.entries.len() {
-                    target_entries
-                        .get(loaded.entries.len()..)
-                        .unwrap_or(&[])
-                        .to_vec()
-                } else {
-                    Vec::new()
-                };
+                let window = spec.window;
                 let _ = self
                     .wal
                     .update_atomic(&scope_key, spec.slot_id.0, |current| {
@@ -1261,7 +1236,18 @@ impl LimesEngine {
                             (target_committed, target_inflight, target_entries.clone())
                         } else {
                             let mut merged_entries = current.entries;
-                            merged_entries.extend_from_slice(&new_entries);
+                            if delta_committed > 0
+                                && let limes_types::WindowSpec::SlidingMs(win_ms) = window
+                            {
+                                let bucket_end = limes_efa::sliding_bucket_end_ms(now_ms, win_ms);
+                                if let Some((last_ts, last_delta)) = merged_entries.last_mut()
+                                    && *last_ts == bucket_end
+                                {
+                                    *last_delta = last_delta.saturating_add(delta_committed);
+                                } else if merged_entries.len() < limes_efa::WINDOW_RING_CAPACITY {
+                                    merged_entries.push((bucket_end, delta_committed));
+                                }
+                            }
                             (
                                 current.committed.saturating_add(delta_committed).max(0),
                                 current.inflight.saturating_add(delta_inflight).max(0),
@@ -1762,7 +1748,6 @@ mod tests {
             payload,
             is_error: false,
             trusted_text: String::new(),
-            host_grant: false,
         }
     }
 
@@ -2300,7 +2285,6 @@ policy ReloadV2 version "1.0" {
             payload: json!({"amount": 80.0}),
             is_error: false,
             trusted_text: String::new(),
-            host_grant: false,
         });
         assert_eq!(c1.verdict, Verdict::Allow);
         let _ = engine.evaluate_response(
@@ -2315,7 +2299,6 @@ policy ReloadV2 version "1.0" {
                 payload: json!({}),
                 is_error: false,
                 trusted_text: String::new(),
-                host_grant: false,
             },
             c1.receipt,
         );
@@ -2330,7 +2313,6 @@ policy ReloadV2 version "1.0" {
             payload: json!({}),
             is_error: false,
             trusted_text: String::new(),
-            host_grant: false,
         });
         let _ = engine.evaluate_response(
             ActionEnvelope {
@@ -2344,7 +2326,6 @@ policy ReloadV2 version "1.0" {
                 payload: json!({}),
                 is_error: false,
                 trusted_text: String::new(),
-                host_grant: false,
             },
             c2.receipt,
         );
@@ -2364,7 +2345,6 @@ policy ReloadV2 version "1.0" {
             payload: json!({"amount": 15.0}),
             is_error: false,
             trusted_text: String::new(),
-            host_grant: false,
         });
         assert_eq!(
             ok.verdict,
@@ -2383,7 +2363,6 @@ policy ReloadV2 version "1.0" {
                 payload: json!({}),
                 is_error: false,
                 trusted_text: String::new(),
-                host_grant: false,
             },
             ok.receipt,
         );
@@ -2400,7 +2379,6 @@ policy ReloadV2 version "1.0" {
             payload: json!({"amount": 10.0}),
             is_error: false,
             trusted_text: String::new(),
-            host_grant: false,
         });
         assert_eq!(over.verdict, Verdict::Deny, "budget slot shifted wrongly!");
     }
@@ -2433,7 +2411,6 @@ policy TtlAndCap version "1.0" {
             payload: json!({"amount": 90.0}),
             is_error: false,
             trusted_text: String::new(),
-            host_grant: false,
         });
         assert_eq!(c1.verdict, Verdict::Allow);
 
@@ -2449,7 +2426,6 @@ policy TtlAndCap version "1.0" {
             payload: json!({"amount": 20.0}),
             is_error: false,
             trusted_text: String::new(),
-            host_grant: false,
         });
         assert_eq!(c2.verdict, Verdict::Deny);
 
@@ -2465,7 +2441,6 @@ policy TtlAndCap version "1.0" {
             payload: json!({"amount": 20.0}),
             is_error: false,
             trusted_text: String::new(),
-            host_grant: false,
         });
         assert_eq!(c3.verdict, Verdict::Allow);
 
@@ -2482,7 +2457,6 @@ policy TtlAndCap version "1.0" {
                 payload: json!({"amount": 1.0}),
                 is_error: false,
                 trusted_text: String::new(),
-                host_grant: false,
             };
             let grant = sign_grant(&key, &env);
             assert!(engine.submit_grant(grant));
@@ -2491,9 +2465,9 @@ policy TtlAndCap version "1.0" {
     }
 
     #[test]
-    fn host_grant_promotes_require_approval_and_leaves_deny_closed() {
+    fn require_approval_cannot_be_bypassed_without_signed_grant_token() {
         let src = r#"
-policy HostGrant version "1.0" {
+policy SignedGrantOnly version "1.0" {
   default deny
   tool pay::send {
     allow_call
@@ -2517,24 +2491,179 @@ policy HostGrant version "1.0" {
 "#;
         let key = SigningKey::from_bytes(&[3_u8; 32]);
         let hir = compile_str_to_hir(src).unwrap();
-        let mut engine = LimesEngine::from_hir(&hir, key, PrincipalBudgetStore::memory()).unwrap();
-        let mut ask = env(
-            1,
-            "pay::send",
-            EnvelopePhase::BeforeCall,
-            json!({"amount": 1}),
-            "user",
+        let mut engine =
+            LimesEngine::from_hir(&hir, key.clone(), PrincipalBudgetStore::memory()).unwrap();
+        let ask_json = json!({
+            "session_id": "s1",
+            "principal_id": "user",
+            "sequence_no": 1,
+            "timestamp_ms": 1_000,
+            "kind": "tool",
+            "target": { "namespace": "pay", "name": { "Exact": "send" } },
+            "phase": "before_call",
+            "payload": { "amount": 1 },
+            "is_error": false,
+            "host_grant": true
+        });
+        let ask: ActionEnvelope = serde_json::from_value(ask_json).unwrap();
+        assert_eq!(
+            engine.evaluate_call(ask.clone()).verdict,
+            Verdict::RequireApproval
         );
-        ask.host_grant = true;
+
+        let grant = sign_grant(&key, &ask);
+        assert!(engine.submit_grant(grant));
         assert_eq!(engine.evaluate_call(ask).verdict, Verdict::Allow);
-        let mut blocked = env(
+
+        let blocked = env(
             2,
             "pay::nope",
             EnvelopePhase::BeforeCall,
             json!({"amount": 1}),
             "user",
         );
-        blocked.host_grant = true;
+        let deny_grant = sign_grant(&key, &blocked);
+        assert!(engine.submit_grant(deny_grant));
         assert_eq!(engine.evaluate_call(blocked).verdict, Verdict::Deny);
+    }
+
+    #[test]
+    fn wasm_and_interpreter_match_across_reload_and_fork_session() {
+        let v1 = r#"
+policy DiffV1 version "1.0" {
+  default deny
+  tool crm::read {
+    allow_call
+    on_result { taint confidentiality = PII, integrity = INTERNAL, compartment = "crm" }
+  }
+  tool mail::send {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+  rule BlockExternalPii {
+    deny tool mail::send(to)
+      when session.confidentiality >= PII and not (email_domains(to) in ["corp.example"])
+      message "blocked"
+  }
+  limit count(crm::read) <= 3 per session
+    message "crm quota"
+}
+"#;
+        let v2 = r#"
+policy DiffV2 version "2.0" {
+  default deny
+  tool crm::read {
+    allow_call
+    on_result { taint confidentiality = PII, integrity = INTERNAL, compartment = "crm" }
+  }
+  tool mail::send {
+    allow_call
+    clearance confidentiality = PII, integrity = UNTRUSTED
+  }
+  tool pg::query { allow_call }
+  rule BlockExternalPiiV2 {
+    deny tool mail::send(to)
+      when session.confidentiality >= PII and not (email_domains(to) in ["corp.example"])
+      message "blocked v2"
+  }
+  rule SqlGuard {
+    deny tool pg::query(sql)
+      when not sql_is_readonly(sql)
+      message "sql blocked"
+  }
+  limit count(crm::read) <= 3 per session
+    message "crm quota"
+}
+"#;
+        let key = SigningKey::from_bytes(&[9_u8; 32]);
+        let hir1 = compile_str_to_hir(v1).unwrap();
+        let prog1 = lower_hir_to_efa(&hir1).unwrap();
+        let hir2 = compile_str_to_hir(v2).unwrap();
+        let prog2 = lower_hir_to_efa(&hir2).unwrap();
+
+        let mut wasm_eng =
+            LimesEngine::from_program(prog1.clone(), key.clone(), PrincipalBudgetStore::memory())
+                .unwrap();
+        let mut interp_eng =
+            LimesEngine::from_program_interpreted(prog1, key, PrincipalBudgetStore::memory())
+                .unwrap();
+
+        let mk = |sid: &str, seq: u64, target: &str, phase: EnvelopePhase, payload: Value| {
+            ActionEnvelope {
+                session_id: sid.to_owned(),
+                principal_id: "alice".to_owned(),
+                sequence_no: seq,
+                timestamp_ms: 10_000 + seq * 100,
+                kind: CapabilityKind::Tool,
+                target: QualifiedIdent::parse(target).unwrap(),
+                phase,
+                payload,
+                is_error: false,
+                trusted_text: String::new(),
+            }
+        };
+
+        // 1. Call + commit crm::read on s1 -> raises PII taint & counts 1/3:
+        let c1 = mk("s1", 1, "crm::read", EnvelopePhase::BeforeCall, json!({}));
+        let w1 = wasm_eng.evaluate_call(c1.clone());
+        let i1 = interp_eng.evaluate_call(c1);
+        assert_eq!(w1.verdict, i1.verdict);
+        let r1 = mk(
+            "s1",
+            2,
+            "crm::read",
+            EnvelopePhase::AfterCall,
+            json!({"ok": true}),
+        );
+        assert_eq!(
+            wasm_eng.evaluate_response(r1.clone(), w1.receipt).verdict,
+            interp_eng.evaluate_response(r1, i1.receipt).verdict
+        );
+
+        // 2. Fork s1 -> s2 (child inherits PII taint and budget count):
+        wasm_eng.fork_session("s1", "s2").unwrap();
+        interp_eng.fork_session("s1", "s2").unwrap();
+
+        // 3. Hot-reload both engines to v2:
+        wasm_eng.reload_program(prog2.clone()).unwrap();
+        interp_eng.reload_program(prog2).unwrap();
+
+        // 4. Both s1 and forked s2 must match across mail::send, pg::query, and crm::read quota:
+        let checks = [
+            mk(
+                "s2",
+                3,
+                "mail::send",
+                EnvelopePhase::BeforeCall,
+                json!({"to": "spy@evil.org"}),
+            ),
+            mk(
+                "s2",
+                4,
+                "mail::send",
+                EnvelopePhase::BeforeCall,
+                json!({"to": "ops@corp.example"}),
+            ),
+            mk(
+                "s2",
+                5,
+                "pg::query",
+                EnvelopePhase::BeforeCall,
+                json!({"sql": "WITH d AS (DELETE FROM x RETURNING *) SELECT * FROM d"}),
+            ),
+            mk(
+                "s2",
+                6,
+                "pg::query",
+                EnvelopePhase::BeforeCall,
+                json!({"sql": "SELECT 1"}),
+            ),
+        ];
+        for env in checks {
+            let wo = wasm_eng.evaluate_call(env.clone());
+            let io = interp_eng.evaluate_call(env);
+            assert_eq!(wo.verdict, io.verdict);
+            assert_eq!(wo.triggered_rules, io.triggered_rules);
+        }
     }
 }

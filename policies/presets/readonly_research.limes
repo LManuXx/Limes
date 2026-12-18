@@ -32,8 +32,8 @@ policy ReadonlyResearchPreset version "1.0" {
 
   rule DenySensitiveFiles {
     deny tool fs::read(path)
-      when matches(canonical_path(path), "(^|/)(\\.env(\\..+)?|id_rsa|id_ed25519|.*\\.(pem|key))$")
-      message "LIMES: reading secret/key files is forbidden."
+      when path_is_secret(path) or path_is_control_plane(path)
+      message "LIMES: reading secret/key or control-plane files is forbidden."
   }
 
   rule RequireHttpsWebFetch {
@@ -44,8 +44,8 @@ policy ReadonlyResearchPreset version "1.0" {
 
   rule BlockLocalSsrfHosts {
     deny tool web::fetch(url)
-      when url_host(url) in ["localhost", "127.0.0.1", "127.0.0.2", "127.0.0.0", "0.0.0.0", "169.254.169.254", "[::1]"]
-      message "LIMES: loopback and metadata SSRF hosts are forbidden."
+      when not url_is_public_host(url)
+      message "LIMES: loopback, RFC-1918 private, CGNAT, link-local, ULA, NAT64, and cloud metadata SSRF hosts are forbidden."
   }
 
   limit count(web::fetch) <= 25 per session

@@ -274,6 +274,170 @@ impl ApprovalHandler for HttpWebhookApprover {
     }
 }
 
+/// Target enterprise chat platform for [`SlackTeamsWebhookApprover`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatPlatform {
+    /// Slack Block Kit interactive approval card.
+    Slack,
+    /// Microsoft Teams Adaptive Card approval request.
+    Teams,
+}
+
+/// Interactive Slack / Microsoft Teams HITL approval webhook client (V2.3).
+///
+/// Delivers a structured Block Kit (Slack) or Adaptive Card (Teams) payload
+/// over `https://` (`rustls` + DNS anti-SSRF) or loopback `http://`, signing
+/// outbound requests with HMAC-SHA256 (`X-Limes-Signature-256`) and requiring
+/// a matching HMAC-SHA256 `mac` over `envelope_hash_hex` in the JSON response
+/// (strictly fail-closed to `Deny` on timeout, network error, or bad MAC).
+pub struct SlackTeamsWebhookApprover {
+    platform: ChatPlatform,
+    endpoint_url: String,
+    secret: String,
+    timeout: Duration,
+}
+
+impl SlackTeamsWebhookApprover {
+    /// Creates an approver for Slack or Teams with a fail-closed HMAC secret.
+    ///
+    /// # Errors
+    /// Returns an error if `secret` is empty or `endpoint_url` is malformed.
+    pub fn new(
+        platform: ChatPlatform,
+        endpoint_url: impl Into<String>,
+        secret: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let endpoint_url = endpoint_url.into();
+        let secret = secret.into();
+        if secret.len() < 16 {
+            return Err("Slack/Teams HITL webhook secret must be at least 16 bytes".to_owned());
+        }
+        let _ = limes_extractors::parse_canonical_url(&endpoint_url)
+            .map_err(|err| format!("invalid Slack/Teams HITL URL: {err}"))?;
+        Ok(Self {
+            platform,
+            endpoint_url,
+            secret,
+            timeout,
+        })
+    }
+
+    /// Formats the platform-native approval card payload (never leaking raw
+    /// secrets because arguments arrive already tokenized by the vault).
+    #[must_use]
+    pub fn format_card(&self, request: &ApprovalRequest) -> Value {
+        let summary = format!(
+            "LIMES Approval Required: `{}` (session `{}`, principal `{}`) — {}",
+            request.target, request.session_id, request.principal_id, request.policy_message
+        );
+        match self.platform {
+            ChatPlatform::Slack => serde_json::json!({
+                "text": summary,
+                "limes_approval": {
+                    "envelope_hash_hex": request.envelope_hash_hex,
+                    "session_id": request.session_id,
+                    "principal_id": request.principal_id,
+                    "target": request.target,
+                    "arguments": request.arguments,
+                },
+                "blocks": [
+                    {
+                        "type": "header",
+                        "text": {"type": "plain_text", "text": "LIMES Human-in-the-Loop Approval"}
+                    },
+                    {
+                        "type": "section",
+                        "text": {"type": "mrkdwn", "text": summary}
+                    }
+                ]
+            }),
+            ChatPlatform::Teams => serde_json::json!({
+                "type": "message",
+                "limes_approval": {
+                    "envelope_hash_hex": request.envelope_hash_hex,
+                    "session_id": request.session_id,
+                    "principal_id": request.principal_id,
+                    "target": request.target,
+                    "arguments": request.arguments,
+                },
+                "attachments": [{
+                    "contentType": "application/vnd.microsoft.card.adaptive",
+                    "content": {
+                        "type": "AdaptiveCard",
+                        "version": "1.4",
+                        "body": [
+                            {"type": "TextBlock", "size": "Medium", "weight": "Bolder", "text": "LIMES Human-in-the-Loop Approval"},
+                            {"type": "TextBlock", "wrap": true, "text": summary}
+                        ]
+                    }
+                }]
+            }),
+        }
+    }
+}
+
+impl ApprovalHandler for SlackTeamsWebhookApprover {
+    fn request_approval(&mut self, request: &ApprovalRequest) -> ApprovalDecision {
+        let body = self.format_card(request).to_string();
+        let outbound_mac = format!("sha256={}", webhook_mac_hex(&self.secret, body.as_bytes()));
+        let resp = match crate::http::post_http_json_checked(
+            &self.endpoint_url,
+            &body,
+            &[("X-Limes-Signature-256", &outbound_mac)],
+            self.timeout,
+        ) {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                return ApprovalDecision::Deny {
+                    reason: format!("Slack/Teams HITL transport failed closed: {err}"),
+                };
+            }
+        };
+        if !(200..300).contains(&resp.0) {
+            return ApprovalDecision::Deny {
+                reason: format!("Slack/Teams HITL webhook returned HTTP {}", resp.0),
+            };
+        }
+        let Ok(parsed) = serde_json::from_slice::<Value>(&resp.2) else {
+            return ApprovalDecision::Deny {
+                reason: "invalid JSON response from Slack/Teams HITL webhook".to_owned(),
+            };
+        };
+        if parsed.get("approved").and_then(Value::as_bool) != Some(true) {
+            let reason = parsed
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("Slack/Teams operator denied approval")
+                .to_owned();
+            return ApprovalDecision::Deny { reason };
+        }
+        let expected = webhook_mac_hex(&self.secret, request.envelope_hash_hex.as_bytes());
+        let presented = parsed.get("mac").and_then(Value::as_str).unwrap_or("");
+        if !mac_eq(&expected, presented) {
+            return ApprovalDecision::Deny {
+                reason: "Slack/Teams HITL approval MAC mismatch".to_owned(),
+            };
+        }
+        let external_signature = match parsed.get("grant_signature_hex").and_then(Value::as_str) {
+            Some(sig_hex) => match hex::decode(sig_hex) {
+                Ok(bytes) if bytes.len() == 64 => {
+                    let mut arr = [0_u8; 64];
+                    arr.copy_from_slice(&bytes);
+                    Some(arr)
+                }
+                _ => {
+                    return ApprovalDecision::Deny {
+                        reason: "malformed grant_signature_hex from Slack/Teams webhook".to_owned(),
+                    };
+                }
+            },
+            None => None,
+        };
+        ApprovalDecision::Approve { external_signature }
+    }
+}
+
 /// Hex HMAC-SHA256 of `message` under `secret`.
 #[must_use]
 pub fn webhook_mac_hex(secret: &str, message: &[u8]) -> String {

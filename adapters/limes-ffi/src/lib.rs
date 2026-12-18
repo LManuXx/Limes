@@ -6,17 +6,15 @@ pub mod dto;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ed25519_dalek::SigningKey;
 use limes_audit::PrincipalBudgetStore;
 use limes_efa::lower_hir_to_efa;
-use limes_engine::{EndorsementToken, LimesEngine, envelope_grant_hash};
+use limes_engine::{EndorsementToken, LimesEngine};
 use limes_hir::compile_str_to_hir;
-use limes_types::{ActionEnvelope, CapabilityKind, CompartmentMask, EnvelopePhase, QualifiedIdent};
+use limes_types::{ActionEnvelope, CompartmentMask, EnvelopePhase};
 use serde::Serialize;
-use serde_json::json;
 
 pub use dto::{
     AuditExportResponse, CreateEngineConfig, CreateEngineResponse, EndorseSessionRequest,
@@ -36,7 +34,12 @@ static GLOBAL_REGISTRY: OnceLock<SdkEngineRegistry> = OnceLock::new();
 /// responses without panicking or using `unsafe`.
 pub struct SdkEngineRegistry {
     next_handle: AtomicU64,
-    engines: Mutex<BTreeMap<u64, LimesEngine>>,
+    engines: Mutex<BTreeMap<u64, Arc<Mutex<LimesEngine>>>>,
+}
+
+enum LookupError {
+    RegistryPoisoned,
+    InvalidHandle,
 }
 
 impl Default for SdkEngineRegistry {
@@ -53,6 +56,16 @@ impl SdkEngineRegistry {
             next_handle: AtomicU64::new(1),
             engines: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn get_engine(&self, handle: u64) -> Result<Arc<Mutex<LimesEngine>>, LookupError> {
+        let Ok(guard) = self.engines.lock() else {
+            return Err(LookupError::RegistryPoisoned);
+        };
+        guard
+            .get(&handle)
+            .cloned()
+            .ok_or(LookupError::InvalidHandle)
     }
 
     /// Compiles a `.limes` policy from `config_json`, initializes a [`LimesEngine`],
@@ -98,7 +111,10 @@ impl SdkEngineRegistry {
                 Ok(key) => key,
                 Err(err) => return serialize_json(&CreateEngineResponse::failure(err)),
             },
-            None => derive_ephemeral_signing_key(handle, &cfg.policy_source),
+            None => match generate_ephemeral_signing_key() {
+                Ok(key) => key,
+                Err(err) => return serialize_json(&CreateEngineResponse::failure(err)),
+            },
         };
 
         let wal = match cfg.wal_path.as_deref() {
@@ -123,12 +139,14 @@ impl SdkEngineRegistry {
         };
 
         let verifying_key = engine.verifying_key();
+        let engine_arc = Arc::new(Mutex::new(engine));
         let Ok(mut guard) = self.engines.lock() else {
             return serialize_json(&CreateEngineResponse::failure(
                 "engine registry mutex poisoned",
             ));
         };
-        guard.insert(handle, engine);
+        guard.insert(handle, engine_arc);
+        drop(guard);
 
         serialize_json(&CreateEngineResponse::success(handle, &verifying_key))
     }
@@ -154,17 +172,26 @@ impl SdkEngineRegistry {
             ));
         }
 
-        let Ok(mut guard) = self.engines.lock() else {
-            return serialize_json(&EvaluationOutcomeResponse::fail_closed(
-                "RegistryPoisoned",
-                "engine registry mutex poisoned",
-            ));
+        let engine_arc = match self.get_engine(handle) {
+            Ok(arc) => arc,
+            Err(LookupError::RegistryPoisoned) => {
+                return serialize_json(&EvaluationOutcomeResponse::fail_closed(
+                    "RegistryPoisoned",
+                    "engine registry mutex poisoned",
+                ));
+            }
+            Err(LookupError::InvalidHandle) => {
+                return serialize_json(&EvaluationOutcomeResponse::fail_closed(
+                    "InvalidHandle",
+                    format!("unknown engine handle {handle}"),
+                ));
+            }
         };
 
-        let Some(engine) = guard.get_mut(&handle) else {
+        let Ok(mut engine) = engine_arc.lock() else {
             return serialize_json(&EvaluationOutcomeResponse::fail_closed(
-                "InvalidHandle",
-                format!("unknown engine handle {handle}"),
+                "EnginePoisoned",
+                format!("engine mutex poisoned for handle {handle}"),
             ));
         };
 
@@ -203,17 +230,26 @@ impl SdkEngineRegistry {
             }
         };
 
-        let Ok(mut guard) = self.engines.lock() else {
-            return serialize_json(&EvaluationOutcomeResponse::fail_closed(
-                "RegistryPoisoned",
-                "engine registry mutex poisoned",
-            ));
+        let engine_arc = match self.get_engine(handle) {
+            Ok(arc) => arc,
+            Err(LookupError::RegistryPoisoned) => {
+                return serialize_json(&EvaluationOutcomeResponse::fail_closed(
+                    "RegistryPoisoned",
+                    "engine registry mutex poisoned",
+                ));
+            }
+            Err(LookupError::InvalidHandle) => {
+                return serialize_json(&EvaluationOutcomeResponse::fail_closed(
+                    "InvalidHandle",
+                    format!("unknown engine handle {handle}"),
+                ));
+            }
         };
 
-        let Some(engine) = guard.get_mut(&handle) else {
+        let Ok(mut engine) = engine_arc.lock() else {
             return serialize_json(&EvaluationOutcomeResponse::fail_closed(
-                "InvalidHandle",
-                format!("unknown engine handle {handle}"),
+                "EnginePoisoned",
+                format!("engine mutex poisoned for handle {handle}"),
             ));
         };
 
@@ -254,17 +290,26 @@ impl SdkEngineRegistry {
             }
         };
 
-        let Ok(mut guard) = self.engines.lock() else {
-            return serialize_json(&EvaluationOutcomeResponse::fail_closed(
-                "RegistryPoisoned",
-                "engine registry mutex poisoned",
-            ));
+        let engine_arc = match self.get_engine(handle) {
+            Ok(arc) => arc,
+            Err(LookupError::RegistryPoisoned) => {
+                return serialize_json(&EvaluationOutcomeResponse::fail_closed(
+                    "RegistryPoisoned",
+                    "engine registry mutex poisoned",
+                ));
+            }
+            Err(LookupError::InvalidHandle) => {
+                return serialize_json(&EvaluationOutcomeResponse::fail_closed(
+                    "InvalidHandle",
+                    format!("unknown engine handle {handle}"),
+                ));
+            }
         };
 
-        let Some(engine) = guard.get_mut(&handle) else {
+        let Ok(mut engine) = engine_arc.lock() else {
             return serialize_json(&EvaluationOutcomeResponse::fail_closed(
-                "InvalidHandle",
-                format!("unknown engine handle {handle}"),
+                "EnginePoisoned",
+                format!("engine mutex poisoned for handle {handle}"),
             ));
         };
 
@@ -275,15 +320,23 @@ impl SdkEngineRegistry {
     /// Exports the `BLAKE3` + `Ed25519` audit chain and current anchor for `handle`.
     #[must_use]
     pub fn export_audit_records(&self, handle: u64) -> String {
-        let Ok(guard) = self.engines.lock() else {
-            return serialize_json(&AuditExportResponse::failure(
-                "engine registry mutex poisoned",
-            ));
+        let engine_arc = match self.get_engine(handle) {
+            Ok(arc) => arc,
+            Err(LookupError::RegistryPoisoned) => {
+                return serialize_json(&AuditExportResponse::failure(
+                    "engine registry mutex poisoned",
+                ));
+            }
+            Err(LookupError::InvalidHandle) => {
+                return serialize_json(&AuditExportResponse::failure(format!(
+                    "unknown engine handle {handle}"
+                )));
+            }
         };
 
-        let Some(engine) = guard.get(&handle) else {
+        let Ok(engine) = engine_arc.lock() else {
             return serialize_json(&AuditExportResponse::failure(format!(
-                "unknown engine handle {handle}"
+                "engine mutex poisoned for handle {handle}"
             )));
         };
 
@@ -324,14 +377,22 @@ impl SdkEngineRegistry {
             reason: req.reason,
             signature: sig_bytes,
         };
-        let Ok(mut guard) = self.engines.lock() else {
-            return serialize_json(&SessionLabelResponse::failure(
-                "engine registry mutex poisoned",
-            ));
+        let engine_arc = match self.get_engine(handle) {
+            Ok(arc) => arc,
+            Err(LookupError::RegistryPoisoned) => {
+                return serialize_json(&SessionLabelResponse::failure(
+                    "engine registry mutex poisoned",
+                ));
+            }
+            Err(LookupError::InvalidHandle) => {
+                return serialize_json(&SessionLabelResponse::failure(format!(
+                    "unknown engine handle {handle}"
+                )));
+            }
         };
-        let Some(engine) = guard.get_mut(&handle) else {
+        let Ok(mut engine) = engine_arc.lock() else {
             return serialize_json(&SessionLabelResponse::failure(format!(
-                "unknown engine handle {handle}"
+                "engine mutex poisoned for handle {handle}"
             )));
         };
         match engine.endorse_session(&token, &req.principal_id, req.timestamp_ms) {
@@ -351,14 +412,22 @@ impl SdkEngineRegistry {
                 )));
             }
         };
-        let Ok(mut guard) = self.engines.lock() else {
-            return serialize_json(&SessionLabelResponse::failure(
-                "engine registry mutex poisoned",
-            ));
+        let engine_arc = match self.get_engine(handle) {
+            Ok(arc) => arc,
+            Err(LookupError::RegistryPoisoned) => {
+                return serialize_json(&SessionLabelResponse::failure(
+                    "engine registry mutex poisoned",
+                ));
+            }
+            Err(LookupError::InvalidHandle) => {
+                return serialize_json(&SessionLabelResponse::failure(format!(
+                    "unknown engine handle {handle}"
+                )));
+            }
         };
-        let Some(engine) = guard.get_mut(&handle) else {
+        let Ok(mut engine) = engine_arc.lock() else {
             return serialize_json(&SessionLabelResponse::failure(format!(
-                "unknown engine handle {handle}"
+                "engine mutex poisoned for handle {handle}"
             )));
         };
         match engine.fork_session(&req.parent_session_id, &req.child_session_id) {
@@ -368,13 +437,19 @@ impl SdkEngineRegistry {
     }
 
     /// Destroys the engine instance identified by `handle`, returning `true` if
-    /// it existed.
+    /// it existed. The underlying WASM runtime is dropped outside the registry
+    /// lock so teardown never stalls concurrent handles.
     #[must_use]
     pub fn destroy_engine(&self, handle: u64) -> bool {
-        let Ok(mut guard) = self.engines.lock() else {
-            return false;
+        let removed = {
+            let Ok(mut guard) = self.engines.lock() else {
+                return false;
+            };
+            guard.remove(&handle)
         };
-        guard.remove(&handle).is_some()
+        let existed = removed.is_some();
+        drop(removed);
+        existed
     }
 }
 
@@ -438,28 +513,11 @@ fn serialize_json<T: Serialize>(value: &T) -> String {
     })
 }
 
-fn derive_ephemeral_signing_key(handle: u64, policy_source: &str) -> SigningKey {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0_u128, |d| d.as_nanos());
-    let synthetic = ActionEnvelope {
-        session_id: format!("ffi-init-{handle}-{nanos}"),
-        principal_id: "ffi-bootstrap".to_owned(),
-        sequence_no: handle,
-        timestamp_ms: u64::try_from(nanos & u128::from(u64::MAX)).unwrap_or(handle),
-        kind: CapabilityKind::Tool,
-        target: QualifiedIdent {
-            namespace: Some("limes".to_owned()),
-            name: limes_types::TargetName::Exact("init".to_owned()),
-        },
-        phase: EnvelopePhase::BeforeCall,
-        payload: json!({ "policy_source": policy_source }),
-        is_error: false,
-        trusted_text: String::new(),
-        host_grant: false,
-    };
-    let bytes = envelope_grant_hash(&synthetic);
-    SigningKey::from_bytes(&bytes)
+fn generate_ephemeral_signing_key() -> Result<SigningKey, String> {
+    let mut seed = [0_u8; 32];
+    getrandom::getrandom(&mut seed)
+        .map_err(|err| format!("OS CSPRNG entropy unavailable for ephemeral signing key: {err}"))?;
+    Ok(SigningKey::from_bytes(&seed))
 }
 
 #[cfg(test)]
@@ -473,7 +531,7 @@ mod tests {
     use super::*;
     use limes_audit::verify_audit_log;
     use limes_engine::sign_grant;
-    use limes_types::Verdict;
+    use limes_types::{CapabilityKind, QualifiedIdent, Verdict};
     use serde_json::{Value, json};
 
     const TEST_POLICY: &str = r#"
@@ -547,7 +605,6 @@ mod tests {
             payload,
             is_error: false,
             trusted_text: String::new(),
-            host_grant: false,
         }
     }
 
@@ -563,7 +620,6 @@ mod tests {
             payload,
             is_error,
             trusted_text: String::new(),
-            host_grant: false,
         }
     }
 
@@ -902,5 +958,67 @@ mod tests {
                 .unwrap();
         assert_eq!(denied.verdict, Verdict::RequireApproval);
         assert!(reg.destroy_engine(h3));
+    }
+
+    #[test]
+    fn concurrent_multi_handle_isolation_and_teardown() {
+        let reg = Arc::new(SdkEngineRegistry::new());
+        let mut threads = Vec::new();
+        for tid in 0_u64..6 {
+            let reg_c = Arc::clone(&reg);
+            threads.push(std::thread::spawn(move || {
+                let (h, _) = create_test_engine(&reg_c);
+                for seq in 1_u64..=10 {
+                    let call = call_envelope(seq, "crm::get_customer", json!({"id": tid}));
+                    let out: EvaluationOutcomeResponse = serde_json::from_str(
+                        &reg_c.evaluate_call(h, &serde_json::to_string(&call).unwrap()),
+                    )
+                    .unwrap();
+                    assert_eq!(out.verdict, Verdict::Allow);
+                    let res = response_envelope(
+                        seq,
+                        "crm::get_customer",
+                        json!({"iban": format!("ES91210004184502000513{tid:02}"), "pin": "4829"}),
+                        false,
+                    );
+                    let after: EvaluationOutcomeResponse =
+                        serde_json::from_str(&reg_c.evaluate_response(
+                            h,
+                            &json!({"envelope": res, "receipt": out.receipt}).to_string(),
+                        ))
+                        .unwrap();
+                    assert_eq!(after.verdict, Verdict::Allow);
+                    let payload_str = after.payload.to_string();
+                    assert!(
+                        payload_str.contains("$LIMES:IBAN:"),
+                        "expected vaulted IBAN handle in {payload_str}"
+                    );
+                    assert!(
+                        !payload_str.contains("ES912100"),
+                        "raw IBAN must never leak into response payload"
+                    );
+                }
+                assert!(reg_c.destroy_engine(h));
+                assert!(!reg_c.destroy_engine(h));
+            }));
+        }
+        for handle in threads {
+            handle.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn ephemeral_signing_keys_use_independent_csprng_entropy() {
+        let reg = SdkEngineRegistry::new();
+        let cfg = json!({ "policy_source": TEST_POLICY }).to_string();
+        let c1: CreateEngineResponse = serde_json::from_str(&reg.create_engine(&cfg)).unwrap();
+        let c2: CreateEngineResponse = serde_json::from_str(&reg.create_engine(&cfg)).unwrap();
+        assert!(c1.ok && c2.ok);
+        assert_ne!(
+            c1.verifying_key_hex, c2.verifying_key_hex,
+            "ephemeral Ed25519 keys must be independently drawn from OS CSPRNG"
+        );
+        assert!(reg.destroy_engine(c1.handle.unwrap()));
+        assert!(reg.destroy_engine(c2.handle.unwrap()));
     }
 }

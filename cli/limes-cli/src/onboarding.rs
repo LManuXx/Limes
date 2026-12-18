@@ -45,6 +45,7 @@ tool = "shell::exec"
 allow_commands = ["git", "cargo", "rg", "cat", "ls", "pytest", "npm"]
 no_subshell = true
 no_network = true
+no_secret_exposure = true
 paths_within = "/workspace"
 
 [secrets]
@@ -563,9 +564,12 @@ pub(crate) fn cmd_doctor(args: &[String]) -> ExitCode {
             .map_err(|err| err.to_string())
             .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|err| err.to_string()))
         {
-            Ok(val) if val.to_string().contains("check-tool.sh") => {
+            Ok(val)
+                if val.to_string().contains("check-tool.sh")
+                    || val.to_string().contains("check-tool.ps1") =>
+            {
                 println!(
-                    "[OK]   {label}: {} wired to .limes/check-tool.sh",
+                    "[OK]   {label}: {} wired to .limes/check-tool hook",
                     path.display()
                 );
                 if !val.to_string().contains("Read") {
@@ -655,7 +659,8 @@ pub(crate) fn cmd_hooks(args: &[String]) -> ExitCode {
         eprintln!("limes hooks: project directory path must be valid UTF-8");
         return ExitCode::from(1);
     };
-    let policy_source = scope_preset_to_root(preset.source, canonical_root_str);
+    let normalized_root = normalize_root_for_preset(canonical_root_str);
+    let policy_source = scope_preset_to_root(preset.source, &normalized_root);
     if let Err(err) = verify_generated_policy(&policy_source) {
         eprintln!("limes hooks: generated policy failed verification: {err}");
         return ExitCode::from(1);
@@ -697,6 +702,35 @@ exec "$LIMES_CMD" guard --policy "$SCRIPT_DIR/project.limes" --root "$PROJECT_RO
             return ExitCode::from(1);
         }
     }
+    let ps_script = r#"$ErrorActionPreference = "Stop"
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ProjectRoot = Split-Path -Parent $ScriptDir
+$LimesCmd = $env:LIMES_BIN
+if (-not $LimesCmd) {
+    $found = Get-Command limes -ErrorAction SilentlyContinue
+    if ($found) {
+        $LimesCmd = $found.Source
+    } elseif (Test-Path (Join-Path $HOME ".limes\bin\limes.exe")) {
+        $LimesCmd = Join-Path $HOME ".limes\bin\limes.exe"
+    } else {
+        Write-Output '{"error":"limes binary not found (install limes or set LIMES_BIN)"}'
+        exit 1
+    }
+}
+$inputText = [Console]::In.ReadToEnd()
+$inputText | & $LimesCmd guard --policy (Join-Path $ScriptDir "project.limes") --root $ProjectRoot --state-dir (Join-Path $ScriptDir "state") --stdin
+exit $LASTEXITCODE
+"#;
+    let ps_script_path = limes_dir.join("check-tool.ps1");
+    if let Err(err) = fs::write(&ps_script_path, ps_script) {
+        eprintln!("limes hooks: {err}");
+        return ExitCode::from(1);
+    }
+    let hook_cmd = if cfg!(windows) {
+        "powershell -NoProfile -ExecutionPolicy Bypass -File .limes/check-tool.ps1"
+    } else {
+        ".limes/check-tool.sh"
+    };
     let cursor_dir = root.join(".cursor");
     if let Err(err) = fs::create_dir_all(&cursor_dir) {
         eprintln!("limes hooks: {err}");
@@ -706,7 +740,9 @@ exec "$LIMES_CMD" guard --policy "$SCRIPT_DIR/project.limes" --root "$PROJECT_RO
     if hooks_path.exists() {
         println!("left existing {} unchanged", hooks_path.display());
     } else {
-        let hooks = "{\n  \"version\": 1,\n  \"hooks\": {\n    \"beforeShellExecution\": [\n      { \"command\": \".limes/check-tool.sh\", \"failClosed\": true }\n    ],\n    \"preToolUse\": [\n      { \"command\": \".limes/check-tool.sh\", \"matcher\": \"Read|Write|Edit|StrReplace\", \"failClosed\": true }\n    ]\n  }\n}\n";
+        let hooks = format!(
+            "{{\n  \"version\": 1,\n  \"hooks\": {{\n    \"beforeShellExecution\": [\n      {{ \"command\": \"{hook_cmd}\", \"failClosed\": true }}\n    ],\n    \"preToolUse\": [\n      {{ \"command\": \"{hook_cmd}\", \"matcher\": \"Read|Write|Edit|StrReplace\", \"failClosed\": true }}\n    ]\n  }}\n}}\n"
+        );
         if let Err(err) = fs::write(&hooks_path, hooks) {
             eprintln!("limes hooks: {err}");
             return ExitCode::from(1);
@@ -717,34 +753,47 @@ exec "$LIMES_CMD" guard --policy "$SCRIPT_DIR/project.limes" --root "$PROJECT_RO
         eprintln!("limes hooks: {err}");
         return ExitCode::from(1);
     }
-    let claude_snippet = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\n        \"matcher\": \"Bash\",\n        \"hooks\": [{ \"type\": \"command\", \"command\": \".limes/check-tool.sh\" }]\n      },\n      {\n        \"matcher\": \"Read|Write|Edit|MultiEdit\",\n        \"hooks\": [{ \"type\": \"command\", \"command\": \".limes/check-tool.sh\" }]\n      }\n    ]\n  }\n}\n";
+    let claude_snippet = format!(
+        "{{\n  \"hooks\": {{\n    \"PreToolUse\": [\n      {{\n        \"matcher\": \"Bash\",\n        \"hooks\": [{{ \"type\": \"command\", \"command\": \"{hook_cmd}\" }}]\n      }},\n      {{\n        \"matcher\": \"Read|Write|Edit|MultiEdit\",\n        \"hooks\": [{{ \"type\": \"command\", \"command\": \"{hook_cmd}\" }}]\n      }}\n    ]\n  }}\n}}\n"
+    );
     let claude_path = claude_dir.join("limes-hooks.json");
     if claude_path.exists() {
         println!("left existing {} unchanged", claude_path.display());
-    } else if let Err(err) = fs::write(&claude_path, claude_snippet) {
+    } else if let Err(err) = fs::write(&claude_path, &claude_snippet) {
         eprintln!("limes hooks: {err}");
         return ExitCode::from(1);
     }
     let claude_local_path = claude_dir.join("settings.local.json");
     if claude_local_path.exists() {
         println!("left existing {} unchanged", claude_local_path.display());
-    } else if let Err(err) = fs::write(&claude_local_path, claude_snippet) {
+    } else if let Err(err) = fs::write(&claude_local_path, &claude_snippet) {
         eprintln!("limes hooks: {err}");
         return ExitCode::from(1);
     }
     println!(
-        "wrote {} (scoped to {}) and {}",
+        "wrote {} (scoped to {}), {} and {}",
         policy_path.display(),
-        canonical_root_str,
-        script_path.display()
+        normalized_root,
+        script_path.display(),
+        ps_script_path.display()
     );
     println!(
         "native shell calls: limes guard --policy {} --root {} --state-dir {} --stdin",
         policy_path.display(),
-        canonical_root_str,
+        normalized_root,
         limes_dir.join("state").display()
     );
     ExitCode::SUCCESS
+}
+
+fn normalize_root_for_preset(raw: &str) -> String {
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let slash = stripped.replace('\\', "/");
+    if slash.starts_with('/') {
+        slash
+    } else {
+        format!("/{slash}")
+    }
 }
 
 fn scope_preset_to_root(source: &str, canonical_root: &str) -> String {

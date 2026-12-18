@@ -1,0 +1,40 @@
+{
+  "policy": "../packs/k8s_readonly_safe.limes",
+  "cases": [
+    {
+      "name": "allows_safe_pod_logs_and_masks_leaked_tokens",
+      "steps": [
+        {
+          "tool": "k8s::get_logs",
+          "args": { "namespace": "payments", "pod": "api-7f8b" },
+          "result": { "logs": "Authorization: Bearer tok_live_998877665544332211" },
+          "expect_verdict": "ALLOW",
+          "expect_result_contains": "$LIMES:SECRET:",
+          "expect_result_not_contains": "tok_live_998877665544332211"
+        }
+      ]
+    },
+    {
+      "name": "blocks_secrets_kube_system_and_undeclared_exec",
+      "steps": [
+        {
+          "tool": "k8s::describe_resource",
+          "args": { "kind": "Secret", "namespace": "payments" },
+          "expect_verdict": "DENY",
+          "expect_rule_contains": "BlockSecretResources"
+        },
+        {
+          "tool": "k8s::get_logs",
+          "args": { "namespace": "kube-system", "pod": "etcd-0" },
+          "expect_verdict": "DENY",
+          "expect_rule_contains": "BlockSystemPodLogs"
+        },
+        {
+          "tool": "k8s::exec",
+          "args": { "namespace": "payments", "pod": "api-7f8b", "cmd": "sh" },
+          "expect_verdict": "DENY"
+        }
+      ]
+    }
+  ]
+}

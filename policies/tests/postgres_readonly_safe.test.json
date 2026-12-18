@@ -1,0 +1,41 @@
+{
+  "policy": "../packs/postgres_readonly_safe.limes",
+  "cases": [
+    {
+      "name": "allows_analytical_select_with_semicolon_in_string_and_masks_pii",
+      "steps": [
+        {
+          "tool": "pg::query",
+          "args": { "sql": "/* report */ SELECT id, 'a; DROP TABLE users' AS note FROM orders LIMIT 10;" },
+          "result": { "rows": [{ "id": 1, "ssn": "123-45-6789", "iban": "ES9121000418450200051332" }] },
+          "expect_verdict": "ALLOW",
+          "expect_result_contains": "$LIMES:",
+          "expect_result_not_contains": "123-45-6789"
+        }
+      ]
+    },
+    {
+      "name": "blocks_mutating_cte_locking_catalog_and_unicode_smuggling",
+      "steps": [
+        {
+          "tool": "pg::query",
+          "args": { "sql": "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d" },
+          "expect_verdict": "DENY",
+          "expect_rule_contains": "RequireReadOnlySqlAst"
+        },
+        {
+          "tool": "pg::query",
+          "args": { "sql": "SELECT * FROM users FOR UPDATE" },
+          "expect_verdict": "DENY",
+          "expect_rule_contains": "RequireReadOnlySqlAst"
+        },
+        {
+          "tool": "pg::query",
+          "args": { "sql": "SELECT U&\"pg_read_\\0066ile\"('/etc/passwd')" },
+          "expect_verdict": "DENY",
+          "expect_rule_contains": "RequireReadOnlySqlAst"
+        }
+      ]
+    }
+  ]
+}

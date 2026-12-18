@@ -184,7 +184,6 @@ mod tests {
                 payload: step.call_args.clone(),
                 is_error: false,
                 trusted_text: String::new(),
-                host_grant: false,
             };
             let out = evaluate_before_call(&efa, &mut sim_state, &before_env, &EmptyVaultLookup);
             assert_eq!(out.verdict, Verdict::Allow);
@@ -233,5 +232,65 @@ mod tests {
             // `t::op` is usable iff `low <= high`!
             prop_assert_eq!(is_vacuous, low > high);
         }
+    }
+
+    #[test]
+    fn solver_synthesizes_positive_and_negative_witnesses_for_h1_h2_builtins() {
+        // 1. Clean policy combining all four new H1/H2 builtins verifies with 0 findings:
+        let clean = r#"
+            policy H12Clean version "1.0" {
+              default deny
+              tool fs::read { allow_call }
+              tool pg::query { allow_call }
+              tool web::fetch { allow_call }
+              rule FsGuard {
+                deny tool fs::read(path)
+                  when not path_within(path, "/workspace") or path_is_secret(path) or path_is_control_plane(path)
+                  message "blocked"
+              }
+              rule SqlGuard {
+                deny tool pg::query(sql)
+                  when not sql_is_readonly(sql)
+                  message "blocked"
+              }
+              rule WebGuard {
+                deny tool web::fetch(url)
+                  when url_scheme(url) != "https" or not url_is_public_host(url)
+                  message "blocked"
+              }
+            }
+        "#;
+        let hir = compile_str_to_hir(clean).unwrap();
+        let prog = lower_hir_to_efa(&hir).unwrap();
+        let rep = verify_efa_program(&prog, &[]);
+        assert!(
+            rep.findings.is_empty(),
+            "expected clean H1/H2 verification, got: {:?}",
+            rep.findings
+        );
+
+        // 2. Contradictory SQL/SSRF/secret rules are caught as VacuousCapability / ShadowedRule:
+        let vacuous_sql = r#"
+            policy VacuousSql version "1.0" {
+              default deny
+              tool pg::query { allow_call }
+              rule BlockReadOnly {
+                deny tool pg::query(sql) when sql_is_readonly(sql) message "a"
+              }
+              rule BlockNonReadOnly {
+                deny tool pg::query(sql) when not sql_is_readonly(sql) message "b"
+              }
+            }
+        "#;
+        let hir2 = compile_str_to_hir(vacuous_sql).unwrap();
+        let prog2 = lower_hir_to_efa(&hir2).unwrap();
+        let rep2 = verify_efa_program(&prog2, &[]);
+        assert!(
+            rep2.findings
+                .iter()
+                .any(|f| matches!(f.kind, FindingKind::VacuousCapability { .. })),
+            "expected VacuousCapability on contradictory sql_is_readonly rules: {:?}",
+            rep2.findings
+        );
     }
 }

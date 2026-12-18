@@ -7,8 +7,9 @@
 use limes_efa::{EfaProgram, VaultLabelLookup};
 use limes_extractors::{
     bounded_token_in, canonical_lexical_path, email_domains_all_in, extract_url_host,
-    extract_url_scheme, path_within, shell_commands_in, shell_no_network, shell_no_secret_exposure,
-    shell_no_subshell, shell_paths_within,
+    extract_url_scheme, path_is_control_plane, path_is_secret, path_within, powershell_safe,
+    shell_commands_in, shell_no_network, shell_no_secret_exposure, shell_no_subshell,
+    shell_paths_within, sql_is_readonly, url_is_public_host, windows_path_within,
 };
 use limes_hir::{HirConst, HirExpr, HirLimitMetric, HirScalar};
 use limes_syntax::CompOp;
@@ -589,6 +590,19 @@ fn eval_host_atom(
         HirExpr::InTrustedText(value) => Ok(optional_trusted_string(value, payload)
             .is_some_and(|text| bounded_token_in(trusted, &text))),
         HirExpr::ArgPresent(value) => Ok(host_arg_present(value, payload)),
+        HirExpr::PathIsSecret(path) => path_is_secret(&eval_string(path, payload)?),
+        HirExpr::PathIsControlPlane(path) => path_is_control_plane(&eval_string(path, payload)?),
+        HirExpr::SqlIsReadOnly(sql) => sql_is_readonly(&eval_string(sql, payload)?),
+        HirExpr::UrlIsPublicHost(url) => url_is_public_host(&eval_string(url, payload)?),
+        HirExpr::WindowsPathWithin {
+            candidate,
+            sandbox_root,
+        } => {
+            let cand = eval_string(candidate, payload)?;
+            let root = eval_string(sandbox_root, payload)?;
+            windows_path_within(&cand, &root)
+        }
+        HirExpr::PowershellSafe(cmd) => powershell_safe(&eval_string(cmd, payload)?),
         _ => Ok(false),
     }
 }

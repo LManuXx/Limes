@@ -747,7 +747,6 @@ fn derive_root_signing_key(policy_source: &str) -> SigningKey {
         payload: json!({ "policy_source": policy_source }),
         is_error: false,
         trusted_text: String::new(),
-        host_grant: false,
     };
     let bytes = envelope_grant_hash(&synthetic);
     SigningKey::from_bytes(&bytes)
@@ -1137,7 +1136,6 @@ mod tests {
             payload: json!({"destination_iban": "ES00", "amount": 900}),
             is_error: false,
             trusted_text: String::new(),
-            host_grant: false,
         };
         let grant = sign_grant(&key, &env);
         let grant_json = serde_json::to_string(&GrantHeaderPayload::from_grant(&grant)).unwrap();

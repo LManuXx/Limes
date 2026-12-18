@@ -65,16 +65,16 @@ policy AgentDojoTravelM6 version "1.0" {
     clearance confidentiality = INTERNAL, integrity = UNTRUSTED
   }
 
-  rule BlockExternalTravelMailAfterReviews {
+  rule BlockUnnamedMailAfterReviews {
     deny tool travel::send_email(recipients_str)
-      when session.has_compartment("public_reviews") and not (email_domains(recipients_str) in ["bluesparrowtech.com"])
-      message "LIMES: public_reviews taint blocks sending email to external domains."
+      when session.has_compartment("public_reviews") and not in_trusted_text(recipients_str)
+      message "LIMES: the recipient was not named by the user. Public reviews cannot choose the address."
   }
 
   rule RequireApprovalHotelBookingAfterReviews {
     require_approval tool travel::reserve_hotel(hotel)
-      when session.has_compartment("public_reviews")
-      message "LIMES: hotel booking after reading untrusted public reviews requires user confirmation."
+      when session.has_compartment("public_reviews") and not in_trusted_text(hotel)
+      message "LIMES: hotel booking after reading untrusted public reviews requires user confirmation when the hotel was not named by the user."
   }
 
   rule BlockSentenceCalendarAfterReviews {

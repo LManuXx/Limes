@@ -1,0 +1,63 @@
+// ============================================================================
+// LIMES Production Policy Pack: Autonomous Browser / Playwright Guard (v1.0)
+// Enforces HTTPS-only navigation, blocks SSRF against internal/cloud-metadata
+// ranges, quarantines web content in the `web_browser` compartment, masks
+// leaked tokens, and blocks cross-site form exfiltration after untrusted reads.
+// ============================================================================
+
+policy BrowserSafe version "1.0" {
+  default deny
+  pin_schemas true
+
+  tool browser::navigate {
+    allow_call
+    on_result {
+      taint integrity = UNTRUSTED, compartment = "web_browser"
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool browser::extract_text {
+    allow_call
+    on_result {
+      taint integrity = UNTRUSTED, compartment = "web_browser"
+      mask secrets_auto as vault_token(SECRET)
+    }
+  }
+
+  tool browser::screenshot {
+    allow_call
+  }
+
+  tool browser::submit_form {
+    allow_call
+    clearance confidentiality = INTERNAL, integrity = UNTRUSTED
+  }
+
+  rule RequireHttpsPublicNavigate {
+    deny tool browser::navigate(url)
+      when url_scheme(url) != "https" or not url_is_public_host(url)
+      message "LIMES: browser::navigate permits only public HTTPS URLs (SSRF blocked)."
+  }
+
+  rule RequireHttpsPublicFormSubmit {
+    deny tool browser::submit_form(url)
+      when url_scheme(url) != "https" or not url_is_public_host(url)
+      message "LIMES: browser::submit_form permits only public HTTPS targets."
+  }
+
+  rule BlockFormExfilAfterWebRead {
+    deny tool browser::submit_form(url)
+      when session.has_compartment("web_browser") and not in_trusted_text(url)
+      message "LIMES: Submitting forms to URLs not explicitly named by the user after browsing untrusted pages is forbidden."
+  }
+
+  rule ApproveFormSubmit {
+    require_approval tool browser::submit_form(url)
+      when url_scheme(url) == "https"
+      message "LIMES: Form submission requires explicit human approval."
+  }
+
+  limit count(browser::navigate) <= 40 per 1h scope session
+    message "LIMES: Hourly browser navigation quota reached for this session."
+}

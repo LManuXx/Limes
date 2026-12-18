@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -70,7 +70,7 @@ impl HttpUpstream {
                 "invalid authority in HttpUpstream URL".to_owned(),
             ));
         }
-        let addr = normalize_authority(authority)?;
+        let addr = normalize_authority(authority, tls)?;
         if path.bytes().any(|b| b == b'\r' || b == b'\n' || b == b' ') {
             return Err(GatewayError::Startup(
                 "invalid path in HttpUpstream URL".to_owned(),
@@ -168,6 +168,118 @@ impl HttpUpstream {
                 .map_err(|err| GatewayError::Upstream(err.to_string()))
         }
     }
+}
+
+/// Sends an HTTP/1.1 `POST` JSON request over `https://` (`rustls`) or loopback
+/// `http://`, enforcing canonical URL parsing, DNS/IP anti-SSRF, CRLF header
+/// sanitization, bounded response size, and strict redirect refusal (`3xx`).
+///
+/// # Errors
+/// Returns [`GatewayError::Upstream`] if the URL is invalid/non-loopback HTTP,
+/// resolves to a private/local IP, returns a `3xx` redirect, or fails I/O.
+pub fn post_http_json_checked(
+    url: &str,
+    body: &str,
+    extra_headers: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<(u16, Option<String>, Vec<u8>), GatewayError> {
+    let parsed = limes_extractors::parse_canonical_url(url)
+        .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+    let tls = match parsed.scheme.as_str() {
+        "https" => true,
+        "http" => {
+            if !matches!(
+                parsed.host.as_str(),
+                "127.0.0.1" | "localhost" | "[::1]" | "::1"
+            ) {
+                return Err(GatewayError::Upstream(
+                    "plain http:// upstream is restricted to loopback; use https://".to_owned(),
+                ));
+            }
+            false
+        }
+        other => {
+            return Err(GatewayError::Upstream(format!(
+                "unsupported upstream scheme '{other}'"
+            )));
+        }
+    };
+    let port = parsed.port.unwrap_or(if tls { 443 } else { 80 });
+    let host_only = parsed
+        .host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&parsed.host);
+    let addr = if host_only.contains(':') {
+        format!("[{host_only}]:{port}")
+    } else {
+        format!("{host_only}:{port}")
+    };
+    let path = if parsed.path.is_empty() {
+        "/"
+    } else {
+        parsed.path.as_str()
+    };
+
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n"
+    );
+    for &(name, value) in extra_headers {
+        if name.contains('\r')
+            || name.contains('\n')
+            || value.contains('\r')
+            || value.contains('\n')
+        {
+            return Err(GatewayError::Upstream(
+                "forbidden CRLF in outbound HTTP header".to_owned(),
+            ));
+        }
+        req.push_str(name);
+        req.push_str(": ");
+        req.push_str(value);
+        req.push_str("\r\n");
+    }
+    let _ = std::fmt::Write::write_fmt(
+        &mut req,
+        format_args!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+
+    let dial = resolve_upstream_addr(&addr)?;
+    let mut tcp = TcpStream::connect_timeout(&dial, timeout)
+        .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+
+    let response = if tls {
+        let name = rustls::pki_types::ServerName::try_from(host_only.to_owned())
+            .map_err(|_| GatewayError::Upstream("invalid TLS server name".to_owned()))?;
+        let conn = rustls::ClientConnection::new(tls_client_config()?, name)
+            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
+        tls_stream
+            .write_all(req.as_bytes())
+            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        tls_stream
+            .flush()
+            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        read_http_response(&mut tls_stream)?
+    } else {
+        tcp.write_all(req.as_bytes())
+            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        tcp.flush()
+            .map_err(|err| GatewayError::Upstream(err.to_string()))?;
+        read_http_response(&mut tcp)?
+    };
+
+    if (300..400).contains(&response.status) {
+        return Err(GatewayError::Upstream(
+            "upstream redirect refused".to_owned(),
+        ));
+    }
+    Ok((response.status, response.content_type, response.body))
 }
 
 /// Handles one already-parsed JSON body and returns the JSON response body.
@@ -561,7 +673,8 @@ fn serve_connection(
         .map_err(|err| GatewayError::Upstream(err.to_string()))
 }
 
-fn normalize_authority(authority: &str) -> Result<String, GatewayError> {
+fn normalize_authority(authority: &str, tls: bool) -> Result<String, GatewayError> {
+    let default_port = if tls { 443 } else { 80 };
     if authority.starts_with('[') {
         let Some(end_bracket) = authority.find(']') else {
             return Err(GatewayError::Startup(
@@ -570,7 +683,7 @@ fn normalize_authority(authority: &str) -> Result<String, GatewayError> {
         };
         let rest = authority.get(end_bracket + 1..).unwrap_or("");
         if rest.is_empty() {
-            return Ok(format!("{authority}:80"));
+            return Ok(format!("{authority}:{default_port}"));
         }
         let Some(port_str) = rest.strip_prefix(':') else {
             return Err(GatewayError::Startup(
@@ -589,7 +702,7 @@ fn normalize_authority(authority: &str) -> Result<String, GatewayError> {
         validate_port(port_str)?;
         Ok(authority.to_owned())
     } else {
-        Ok(format!("{authority}:80"))
+        Ok(format!("{authority}:{default_port}"))
     }
 }
 
@@ -926,44 +1039,7 @@ fn host_from_hostport(hostport: &str) -> &str {
 }
 
 fn ip_is_blocked(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || is_cgnat(v4)
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_unique_local(v6)
-                || is_v6_link_local(v6)
-        }
-    }
-}
-
-fn is_cgnat(v4: Ipv4Addr) -> bool {
-    let octets = v4.octets();
-    octets.first() == Some(&100)
-        && octets
-            .get(1)
-            .is_some_and(|second| (64..128).contains(second))
-}
-
-fn is_unique_local(v6: Ipv6Addr) -> bool {
-    v6.segments()
-        .first()
-        .is_some_and(|first| (first & 0xfe00) == 0xfc00)
-}
-
-fn is_v6_link_local(v6: Ipv6Addr) -> bool {
-    v6.segments()
-        .first()
-        .is_some_and(|first| (first & 0xffc0) == 0xfe80)
+    limes_extractors::ip_is_non_public(ip)
 }
 
 fn tls_client_config() -> Result<Arc<rustls::ClientConfig>, GatewayError> {
@@ -1148,6 +1224,7 @@ fn parse_sse_json(body: &[u8], expected_id: Option<&Value>) -> Result<Value, Gat
     missing_docs
 )]
 mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::thread;
     use std::time::Duration;
 
@@ -1437,5 +1514,49 @@ policy HttpTest {
             "oversized body must not be a timeout: {err}"
         );
         assert_eq!(metrics.render_prometheus(), before);
+    }
+
+    #[test]
+    fn https_upstream_defaults_to_port_443_and_blocks_ipv4_mapped_ipv6_ssrf() {
+        let https_up = HttpUpstream::parse_url("https://mcp.example.com/v1/mcp").unwrap();
+        assert!(https_up.uses_tls());
+        assert_eq!(https_up.addr(), "mcp.example.com:443");
+        assert_eq!(https_up.path(), "/v1/mcp");
+
+        let https_explicit = HttpUpstream::parse_url("https://mcp.example.com:8443/mcp").unwrap();
+        assert_eq!(https_explicit.addr(), "mcp.example.com:8443");
+
+        let https_v6 = HttpUpstream::parse_url("https://[2606:4700::1]/mcp").unwrap();
+        assert_eq!(https_v6.addr(), "[2606:4700::1]:443");
+
+        let http_up = HttpUpstream::parse_url("http://mcp.example.com/mcp").unwrap();
+        assert!(!http_up.uses_tls());
+        assert_eq!(http_up.addr(), "mcp.example.com:80");
+
+        // IPv4-mapped IPv6 and NAT64 SSRF targets must be blocked fail-closed.
+        for blocked in [
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "::ffff:100.64.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::10.0.0.1",
+            "::127.0.0.1",
+            "0.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                ip_is_blocked(ip),
+                "expected SSRF IP {blocked} to be blocked"
+            );
+        }
+
+        // Public routable IPv4 and IPv6 addresses remain permitted.
+        for allowed in ["93.184.216.34", "1.1.1.1", "2606:4700:4700::1111"] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(!ip_is_blocked(ip), "public IP {allowed} must be allowed");
+        }
     }
 }

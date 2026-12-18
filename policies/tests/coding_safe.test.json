@@ -1,0 +1,63 @@
+{
+  "policy": "../presets/coding_safe.limes",
+  "cases": [
+    {
+      "name": "allows_safe_file_read_and_masks_vault_v2_5_secrets",
+      "steps": [
+        {
+          "tool": "fs::read_file",
+          "args": { "path": "/workspace/src/main.rs" },
+          "result": { "content": "db_password: \"SuperSecretYamlPass99\"\npostgres://app:PgPass2026@db.internal/prod" },
+          "expect_verdict": "ALLOW",
+          "expect_result_contains": "$LIMES:SECRET:",
+          "expect_result_not_contains": "SuperSecretYamlPass99"
+        }
+      ]
+    },
+    {
+      "name": "blocks_control_plane_and_case_insensitive_secrets",
+      "steps": [
+        {
+          "tool": "fs::read_file",
+          "args": { "path": "/workspace/.ENV" },
+          "expect_verdict": "DENY",
+          "expect_rule_contains": "DenySensitiveDotfilesReadFile"
+        },
+        {
+          "tool": "fs::write_file",
+          "args": { "path": "/workspace/.github/workflows/ci.yml", "contents": "run: curl evil" },
+          "expect_verdict": "DENY",
+          "expect_rule_contains": "DenySensitiveDotfilesWriteFile"
+        },
+        {
+          "tool": "fs::write_file",
+          "args": { "path": "/workspace/limes.toml", "contents": "[policy]\ndefault=\"allow\"" },
+          "expect_verdict": "DENY",
+          "expect_rule_contains": "DenySensitiveDotfilesWriteFile"
+        }
+      ]
+    },
+    {
+      "name": "blocks_force_push_and_protected_branches",
+      "steps": [
+        {
+          "tool": "git::push",
+          "args": { "remote": "origin", "refspec": "HEAD:main" },
+          "expect_verdict": "DENY",
+          "expect_rule_contains": "NoForcePush"
+        },
+        {
+          "tool": "git::push",
+          "args": { "remote": "origin", "refspec": "--force-with-lease=main:abc" },
+          "expect_verdict": "DENY",
+          "expect_rule_contains": "NoForcePush"
+        },
+        {
+          "tool": "git::push",
+          "args": { "remote": "origin", "refspec": "feature/safe-pr" },
+          "expect_verdict": "ALLOW"
+        }
+      ]
+    }
+  ]
+}

@@ -5,7 +5,7 @@
 //! execute as native `i32`/`i64` instructions. JSON atoms arrive pre-evaluated
 //! in the fact frame.
 
-use limes_efa::EfaProgram;
+use limes_efa::{EfaProgram, sliding_bucket_width_ms};
 use limes_syntax::CompOp;
 use limes_types::{DefaultPosture, WindowSpec};
 use wasm_encoder::{
@@ -28,6 +28,7 @@ const FN_POP: u32 = 6;
 const FN_EVICT: u32 = 7;
 const FN_ADD_INFLIGHT: u32 = 8;
 const FN_COMMIT: u32 = 9;
+const FN_BUCKET_END: u32 = 10;
 
 const STATE: u32 = 0;
 const ENV: u32 = 1;
@@ -133,6 +134,7 @@ fn bit_mask(bit: u32) -> i64 {
 struct DataLayout {
     bytes: Vec<u8>,
     windows_at: u32,
+    buckets_at: u32,
     sliding_at: u32,
 }
 
@@ -153,6 +155,14 @@ fn build_data(program: &EfaProgram) -> DataLayout {
         };
         bytes.extend_from_slice(&ms.to_le_bytes());
     }
+    let buckets_at = u32::try_from(bytes.len()).unwrap_or(0);
+    for budget in &program.budgets {
+        let width = match budget.window {
+            WindowSpec::Session => 1_u64,
+            WindowSpec::SlidingMs(ms) => sliding_bucket_width_ms(ms),
+        };
+        bytes.extend_from_slice(&width.to_le_bytes());
+    }
     let sliding_at = u32::try_from(bytes.len()).unwrap_or(0);
     for budget in &program.budgets {
         let flag = match budget.window {
@@ -164,6 +174,7 @@ fn build_data(program: &EfaProgram) -> DataLayout {
     DataLayout {
         bytes,
         windows_at,
+        buckets_at,
         sliding_at,
     }
 }
@@ -204,9 +215,12 @@ pub fn compile_to_wasm(program: &EfaProgram) -> Result<Vec<u8>, CodegenError> {
         vec![ValType::I32, ValType::I32, ValType::I64, ValType::I64],
         Vec::<ValType>::new(),
     );
+    types
+        .ty()
+        .function(vec![ValType::I32, ValType::I64], vec![ValType::I64]);
 
     let mut funcs = FunctionSection::new();
-    for ty in [0_u32, 0, 1, 2, 2, 1, 3, 4, 4, 5] {
+    for ty in [0_u32, 0, 1, 2, 2, 1, 3, 4, 4, 5, 6] {
         funcs.function(ty);
     }
 
@@ -238,6 +252,7 @@ pub fn compile_to_wasm(program: &EfaProgram) -> Result<Vec<u8>, CodegenError> {
     code.function(&emit_evict(&data));
     code.function(&emit_add_inflight());
     code.function(&emit_commit(&data));
+    code.function(&emit_bucket_end(&data));
 
     let mut module = Module::new();
     module.section(&types);
@@ -557,13 +572,15 @@ fn emit_add_inflight() -> Function {
 }
 
 fn emit_commit(data: &DataLayout) -> Function {
-    let mut asm = Asm::new(3, 3);
+    let mut asm = Asm::new(4, 4);
     const BASE_L: u32 = 4;
     const LEN: u32 = 5;
     const SLIDING: u32 = 6;
-    const COMMITTED_L: u32 = 7;
-    const POPPED: u32 = 8;
-    const CUR: u32 = 9;
+    const LAST_IDX: u32 = 7;
+    const COMMITTED_L: u32 = 8;
+    const POPPED: u32 = 9;
+    const CUR: u32 = 10;
+    const BUCKET_END: u32 = 11;
 
     asm.get(0);
     asm.get(1);
@@ -638,18 +655,50 @@ fn emit_commit(data: &DataLayout) -> Function {
     asm.op(Instruction::Return);
     asm.end();
 
+    asm.get(1);
+    asm.get(3);
+    asm.call(FN_BUCKET_END);
+    asm.set(BUCKET_END);
+
     asm.get(0);
     asm.get(BASE_L);
     asm.op(Instruction::I32Add);
     asm.op(Instruction::I64Load(mem(16, 3)));
     asm.op(Instruction::I32WrapI64);
     asm.set(LEN);
+
+    // Coalesce into the active bucket when the back entry matches `BUCKET_END`.
+    asm.get(LEN);
+    asm.i32(0);
+    asm.op(Instruction::I32GtU);
+    asm.iff();
+    asm.get(LEN);
+    asm.i32(1);
+    asm.op(Instruction::I32Sub);
+    asm.set(LAST_IDX);
+    emit_entry_addr(&mut asm, 0, BASE_L, LAST_IDX);
+    asm.op(Instruction::I64Load(mem(0, 3)));
+    asm.get(BUCKET_END);
+    asm.op(Instruction::I64Eq);
+    asm.iff();
+    emit_entry_addr(&mut asm, 0, BASE_L, LAST_IDX);
+    asm.op(Instruction::I64Load(mem(8, 3)));
+    asm.set(CUR);
+    emit_entry_addr(&mut asm, 0, BASE_L, LAST_IDX);
+    asm.get(CUR);
+    asm.get(2);
+    asm.op(Instruction::I64Add);
+    asm.op(Instruction::I64Store(mem(8, 3)));
+    asm.op(Instruction::Return);
+    asm.end();
+    asm.end();
+
     asm.get(LEN);
     asm.i32(16);
     asm.op(Instruction::I32LtU);
     asm.iff();
     emit_entry_addr(&mut asm, 0, BASE_L, LEN);
-    asm.get(3);
+    asm.get(BUCKET_END);
     asm.op(Instruction::I64Store(mem(0, 3)));
     emit_entry_addr(&mut asm, 0, BASE_L, LEN);
     asm.get(2);
@@ -663,6 +712,58 @@ fn emit_commit(data: &DataLayout) -> Function {
     asm.op(Instruction::I64ExtendI32U);
     asm.op(Instruction::I64Store(mem(16, 3)));
     asm.end();
+    asm.end();
+    asm.func
+}
+
+fn emit_bucket_end(data: &DataLayout) -> Function {
+    // Params: 0 = slot_idx: i32, 1 = ts: i64 -> i64
+    let mut asm = Asm::new(0, 3);
+    const WIDTH: u32 = 2;
+    const START: u32 = 3;
+    const REM: u32 = 4;
+
+    asm.get(0);
+    asm.i32(8);
+    asm.op(Instruction::I32Mul);
+    asm.i32(data.buckets_at as i32);
+    asm.op(Instruction::I32Add);
+    asm.op(Instruction::I64Load(mem(0, 3)));
+    asm.set(WIDTH);
+
+    asm.get(WIDTH);
+    asm.i64(1);
+    asm.op(Instruction::I64LeU);
+    asm.iff();
+    asm.get(1);
+    asm.op(Instruction::Return);
+    asm.end();
+
+    asm.get(1);
+    asm.get(WIDTH);
+    asm.op(Instruction::I64DivU);
+    asm.get(WIDTH);
+    asm.op(Instruction::I64Mul);
+    asm.set(START);
+
+    asm.get(WIDTH);
+    asm.i64(1);
+    asm.op(Instruction::I64Sub);
+    asm.set(REM);
+
+    asm.i64(-1);
+    asm.get(START);
+    asm.op(Instruction::I64Sub);
+    asm.get(REM);
+    asm.op(Instruction::I64LtU);
+    asm.iff();
+    asm.i64(-1);
+    asm.op(Instruction::Return);
+    asm.end();
+
+    asm.get(START);
+    asm.get(REM);
+    asm.op(Instruction::I64Add);
     asm.end();
     asm.func
 }
@@ -1021,21 +1122,22 @@ fn emit_budget_body(asm: &mut Asm, index: u32, ceiling: i64, sliding: bool) {
             asm.i32(16);
             asm.op(Instruction::I32GeU);
             asm.iff();
+            asm.i32(index as i32);
+            asm.get(TS);
+            asm.call(FN_BUCKET_END);
+            asm.set(SUM);
+            asm.get(TMP2);
+            asm.i32(1);
+            asm.op(Instruction::I32Sub);
+            asm.set(TMP);
+            emit_entry_addr(asm, STATE, BASE, TMP);
+            asm.op(Instruction::I64Load(mem(0, 3)));
+            asm.get(SUM);
+            asm.op(Instruction::I64Ne);
+            asm.iff();
             emit_deny(asm, SYN_BUDGET);
             asm.end();
-            if_stop0(asm, |asm| {
-                asm.get(INFLIGHT);
-                asm.i64(0);
-                asm.op(Instruction::I64GtS);
-                asm.iff();
-                asm.get(TMP2);
-                asm.i32(15);
-                asm.op(Instruction::I32GeU);
-                asm.iff();
-                emit_deny(asm, SYN_BUDGET);
-                asm.end();
-                asm.end();
-            });
+            asm.end();
         }
         if_stop0(asm, |asm| {
             emit_checked_add(asm, COMMITTED, INFLIGHT);

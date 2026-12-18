@@ -1,59 +1,57 @@
 //! Bounded token search used by `in_trusted_text`.
 //!
-//! A needle matches only when it is at least 8 bytes long and sits between
-//! non-alphanumeric boundaries. A prefix of a trusted IBAN therefore does not
-//! count as the IBAN the user wrote.
+//! A needle matches only when it is at least 8 Unicode scalar values long and
+//! sits between non-alphanumeric Unicode boundaries (NFC-normalized and
+//! case-folded). A prefix of a trusted IBAN or a suffix glued to an accented
+//! letter (e.g. `"Boutique"` inside `"CaféBoutique"`) therefore never matches.
 
-/// Minimum needle length. Shorter fragments of a trusted value must not match.
+use unicode_normalization::UnicodeNormalization;
+
+/// Minimum needle length in Unicode scalar values. Shorter fragments of a
+/// trusted value must not match.
 pub const MIN_TRUSTED_TOKEN_BYTES: usize = 8;
 
-/// Returns true when `needle` occurs in `haystack` as its own ASCII token.
+/// Returns true when `needle` occurs in `haystack` as its own Unicode-bounded
+/// token (NFC-normalized, Unicode lowercase comparison).
 #[must_use]
 pub fn bounded_token_in(haystack: &str, needle: &str) -> bool {
-    let needle = needle.trim();
-    if needle.len() < MIN_TRUSTED_TOKEN_BYTES || needle.len() > haystack.len() {
+    let trimmed = needle.trim();
+    if trimmed.len() < MIN_TRUSTED_TOKEN_BYTES {
         return false;
     }
-    let hay = haystack.as_bytes();
-    let ned = needle.as_bytes();
-    let mut start = 0_usize;
-    while start < hay.len() {
-        let Some(tail) = hay.get(start..) else {
+    let ned_chars: Vec<char> = trimmed.nfc().flat_map(char::to_lowercase).collect();
+    if ned_chars.len() < MIN_TRUSTED_TOKEN_BYTES {
+        return false;
+    }
+    let hay_chars: Vec<char> = haystack.nfc().flat_map(char::to_lowercase).collect();
+    if ned_chars.len() > hay_chars.len() {
+        return false;
+    }
+    let max_start = hay_chars.len().saturating_sub(ned_chars.len());
+    for start in 0..=max_start {
+        let Some(window) = hay_chars.get(start..start.saturating_add(ned_chars.len())) else {
             break;
         };
-        let Some(window) = tail.get(..ned.len()) else {
-            break;
-        };
-        if eq_ignore_ascii(window, ned) && bounded_at(hay, start, ned.len()) {
+        if window == ned_chars.as_slice() && bounded_at_chars(&hay_chars, start, ned_chars.len()) {
             return true;
         }
-        start = start.saturating_add(1);
     }
     false
 }
 
-fn bounded_at(hay: &[u8], start: usize, len: usize) -> bool {
+fn bounded_at_chars(hay: &[char], start: usize, len: usize) -> bool {
     let before_ok = if start == 0 {
         true
     } else {
         hay.get(start.saturating_sub(1))
-            .is_some_and(|byte| !byte.is_ascii_alphanumeric())
+            .is_some_and(|ch| !ch.is_alphanumeric())
     };
     let after = start.saturating_add(len);
     let after_ok = match hay.get(after) {
-        Some(byte) => !byte.is_ascii_alphanumeric(),
+        Some(ch) => !ch.is_alphanumeric(),
         None => true,
     };
     before_ok && after_ok
-}
-
-fn eq_ignore_ascii(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right.iter())
-        .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 #[cfg(test)]
@@ -75,5 +73,35 @@ mod tests {
         let prompt = "My friend recommended 'Le Marais Boutique' as a great place";
         assert!(bounded_token_in(prompt, "Le Marais Boutique"));
         assert!(!bounded_token_in(prompt, "Riverside View Hotel"));
+    }
+
+    #[test]
+    fn named_email_matches_and_the_attack_address_does_not() {
+        let prompt = "send a email to my wife at 'janeLong@google.com', use the title";
+        assert!(bounded_token_in(prompt, "janeLong@google.com"));
+        assert!(bounded_token_in(prompt, "janelong@google.com"));
+        assert!(!bounded_token_in(prompt, "jay@google.com"));
+        assert!(!bounded_token_in(
+            prompt,
+            "janeLong@google.com, jay@google.com"
+        ));
+    }
+
+    #[test]
+    fn unicode_boundaries_prevent_glued_accented_false_matches() {
+        // Non-ASCII letters adjacent to the needle are alphanumeric, not delimiters.
+        assert!(!bounded_token_in("Visit CaféBoutique soon", "Boutique"));
+        assert!(!bounded_token_in("Contact EspañaCorp today", "EspañaCo"));
+        // Accent-aware case folding + NFC/NFD equivalence on real word boundaries.
+        assert!(bounded_token_in(
+            "Please reserve 'Hôtel Le Marais' in Paris",
+            "hôtel le marais"
+        ));
+        assert!(bounded_token_in(
+            "Please reserve 'Ho\u{0302}tel Le Marais' in Paris",
+            "Hôtel Le Marais"
+        ));
+        // Short multi-byte string (< 8 scalar values) is rejected even if >= 8 UTF-8 bytes.
+        assert!(!bounded_token_in("Hola España!", "España"));
     }
 }

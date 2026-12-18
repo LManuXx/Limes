@@ -9,11 +9,14 @@ Three copy-pasteable recipes to enforce deterministic, sub-millisecond security 
 Install LIMES, generate a repository-scoped `coding-safe` policy, wire fail-closed native hooks for Cursor and Claude Code, and run `limes doctor`:
 
 ```bash
-# 1. Install SHA-256 verified binary (or `cargo build --release -p limes-cli`)
+# 1. Install SHA-256 verified binary (Linux/macOS; on Windows PowerShell use scripts/install.ps1)
 curl -fsSL https://raw.githubusercontent.com/LManuXx/Limes/main/scripts/install.sh | sh
 export PATH="$HOME/.limes/bin:$PATH"
 
-# 2. Scope policy to your real project directory & wire fail-closed hooks
+# Windows PowerShell:
+# irm https://raw.githubusercontent.com/LManuXx/Limes/main/scripts/install.ps1 | iex
+
+# 2. Scope policy to your real project directory & wire fail-closed hooks (emits check-tool.sh & check-tool.ps1)
 limes hooks /path/to/your/repo --preset coding-safe
 
 # 3. Verify static proofs, script permissions, and IDE hook wiring
@@ -81,8 +84,29 @@ LIMES_UPSTREAM_HTTP=http://127.0.0.1:9000/mcp \
 
 - MCP HTTP Proxy: `http://127.0.0.1:8080/mcp`
 - Loopback Web HITL Console: `http://127.0.0.1:8091/` (prints the session access token to stderr on startup)
-- Optional OpenAI tool-call filter (`--profile openai`):
+- Optional Universal AI Gateway (`--profile openai`, supporting OpenAI `/v1/chat/completions`, `/v1/responses`, Anthropic `/v1/messages`, and SSE tool-call buffering via `limes gateway`):
   ```bash
   LIMES_OPENAI_TOKEN="replace-with-16-plus-random-chars" \
     docker compose -f deploy/compose.yaml --profile openai up --build chat
   ```
+
+---
+
+## Recipe 4 — Policy Testing, Signed Bundles, SIEM & Slack/Teams HITL
+
+```bash
+# 1. Run declarative stateful policy unit tests against real WASM LimesEngine
+limes test policies/tests/
+
+# 2. Sign & verify an Ed25519 enterprise policy bundle (with embedded limes.lock & TTL)
+limes bundle keygen -o org.key
+limes bundle sign policies/packs/cloud_ops_safe.limes --key org.key --expires-in 7d -o cloud_ops.limesb
+limes bundle verify cloud_ops.limesb --org-pubkey <hex-pubkey>
+
+# 3. Run proxy with signed bundle, async OTLP SIEM exporter & Slack interactive HITL
+limes proxy \
+  --bundle cloud_ops.limesb --org-pubkey <hex-pubkey> \
+  --listen-http 127.0.0.1:8080 --upstream-http https://mcp.example.com/mcp \
+  --siem-url https://siem.example.com/v1/logs --siem-format otlp --siem-secret "$SIEM_HMAC" \
+  --hitl-slack https://hitl.example.com/slack --hitl-webhook-secret "$HITL_HMAC"
+```

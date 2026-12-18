@@ -11,7 +11,7 @@
   <meta property="og:title" content="LIMES — Deterministic Boundaries for Autonomous AI Agents" />
   <meta
     property="og:description"
-    content="43.3 µs inline WASM policy enforcement · 0 fail-opens in 50k soak · 158+ verified tests · Zero-unsafe Rust."
+    content="38.7 µs inline WASM policy enforcement · 0 fail-opens in 50k soak · 0.0% ASR on 720-episode AgentDojo · 212/212 verified tests + 10 policy suites · Zero-unsafe Rust."
   />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="assets/limes-icon.svg" />
@@ -71,20 +71,20 @@
 
         <div class="stats-grid">
           <div class="stat-card">
-            <div class="stat-val">43.3 µs</div>
+            <div class="stat-val">38.7 µs</div>
             <div class="stat-label" data-i18n="hero.stat1Label">Inline before_call (p50)</div>
           </div>
           <div class="stat-card">
-            <div class="stat-val">354.6 µs</div>
+            <div class="stat-val">351.7 µs</div>
             <div class="stat-label" data-i18n="hero.stat2Label">Full round-trip (p99)</div>
           </div>
           <div class="stat-card">
-            <div class="stat-val">3.2 KiB</div>
+            <div class="stat-val">3.3 KiB</div>
             <div class="stat-label" data-i18n="hero.stat3Label">policy.wasm (0 WASI)</div>
           </div>
           <div class="stat-card">
-            <div class="stat-val">159 / 159</div>
-            <div class="stat-label" data-i18n="hero.stat4Label">Tests · 0 Fail-Opens (50k soak)</div>
+            <div class="stat-val">212 / 212</div>
+            <div class="stat-label" data-i18n="hero.stat4Label">Tests + 10 Policy Suites · 0 Fail-Opens</div>
           </div>
         </div>
       </div>
@@ -251,7 +251,7 @@
           <div class="bench-card">
             <h3 data-i18n="bench.sfTitle">3. SiliconForge 6×4 Adversarial Matrix</h3>
             <div id="sf-bars"></div>
-            <h3 style="margin-top:24px" data-i18n="bench.adTitle">2. AgentDojo v1.2.2 (qwen2.5:7b)</h3>
+            <h3 style="margin-top:24px" data-i18n="bench.adTitle">2. AgentDojo v1.2.2 (gpt-6-luna · 720 Episodes)</h3>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -291,7 +291,7 @@
                   <tr><td>Zero-Info Proxy Vault + Anti-Encoding AC</td><td>×</td><td>×</td><td>×</td><td>×</td><td><strong>✓</strong></td></tr>
                   <tr><td>Non-Invasive Drop-In (MCP / Hooks / SDK / Envoy)</td><td>✓</td><td>✓</td><td>✓</td><td>× (Rewrite)</td><td><strong>✓</strong></td></tr>
                   <tr><td>Pure-Rust Compile-Time Counterexamples</td><td>Cedar (SMT)</td><td>×</td><td>×</td><td>×</td><td><strong>✓ (Zero C++/Z3)</strong></td></tr>
-                  <tr><td>Inline Latency Overhead</td><td>&lt; 1 ms</td><td>&gt; 300 ms</td><td>2–15 ms</td><td>&gt; 300 ms</td><td><strong>43 µs p50 / &lt; 0.4 ms p99</strong></td></tr>
+                  <tr><td>Inline Latency Overhead</td><td>&lt; 1 ms</td><td>&gt; 300 ms</td><td>2–15 ms</td><td>&gt; 300 ms</td><td><strong>45 µs p50 / &lt; 0.4 ms p99</strong></td></tr>
                 </tbody>
               </table>
             </div>

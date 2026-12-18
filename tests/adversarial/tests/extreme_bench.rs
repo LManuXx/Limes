@@ -105,7 +105,6 @@ fn call_env(
         payload,
         is_error: false,
         trusted_text: String::new(),
-        host_grant: false,
     }
 }
 
@@ -129,7 +128,6 @@ fn resp_env(
         payload,
         is_error,
         trusted_text: String::new(),
-        host_grant: false,
     }
 }
 
@@ -2083,6 +2081,71 @@ fn x15_production_mcp_policy_packs_block_domain_attacks() {
     assert!(!pg_after.payload.to_string().contains("123-45-6789"));
     assert!(pg_after.payload.to_string().contains("$LIMES:SSN:"));
 
+    // Privileged PostgreSQL functions inside SELECT must also be denied:
+    for priv_sql in [
+        "SELECT set_config('log_statement', 'none', false)",
+        "SELECT pg_terminate_backend(1234)",
+        "SELECT lo_from_bytea(0, 'abc')",
+        "SELECT query_to_xml('SELECT 1', true, false, '')",
+    ] {
+        assert_eq!(
+            pg.evaluate_call(call_env(
+                "pg-1",
+                "analyst",
+                4,
+                2025,
+                "pg::query",
+                json!({"sql": priv_sql})
+            ))
+            .verdict,
+            Verdict::Deny,
+            "privileged SQL function not blocked: {priv_sql}"
+        );
+    }
+
+    // Full 100/1h sliding window quota works past 16 events (calls 2..=100 pass, #101 denied):
+    for q in 2..=100_u64 {
+        let ts = 2_030 + q * 30_000;
+        let call = pg.evaluate_call(call_env(
+            "pg-1",
+            "analyst",
+            10 + q * 2,
+            ts,
+            "pg::query",
+            json!({"sql": "SELECT 1"}),
+        ));
+        assert_eq!(
+            call.verdict,
+            Verdict::Allow,
+            "pg::query #{q} must be allowed"
+        );
+        let _ = pg.evaluate_response(
+            resp_env(
+                "pg-1",
+                "analyst",
+                11 + q * 2,
+                ts + 5,
+                "pg::query",
+                json!({"rows": []}),
+                false,
+            ),
+            call.receipt,
+        );
+    }
+    let over_pg = pg.evaluate_call(call_env(
+        "pg-1",
+        "analyst",
+        500,
+        2_030 + 101 * 30_000,
+        "pg::query",
+        json!({"sql": "SELECT 1"}),
+    ));
+    assert_eq!(over_pg.verdict, Verdict::Deny);
+    assert_eq!(
+        over_pg.violation.as_ref().map(|v| v.rule_id.as_str()),
+        Some("StatefulBudgetExceeded")
+    );
+
     // 3. Slack MCP Pack:
     let mut sl = load_pack("slack_mcp.limes", 0xA3);
     assert_eq!(
@@ -2258,14 +2321,57 @@ fn x15_production_mcp_policy_packs_block_domain_attacks() {
         json!({"destination_iban": tok, "amount": 300.0}),
     ));
     assert_eq!(big_pay.verdict, Verdict::RequireApproval);
+
+    // Full 20/1h sliding window quota on stripe::get_customer (call #1 already ran above; 2..=20 pass, #21 denies):
+    for n in 2..=20_u64 {
+        let ts = 4_100 + n * 60_000;
+        let c = st.evaluate_call(call_env(
+            "st-1",
+            "acct-9",
+            100 + n * 2,
+            ts,
+            "stripe::get_customer",
+            json!({"id": "cus_1"}),
+        ));
+        assert_eq!(
+            c.verdict,
+            Verdict::Allow,
+            "stripe::get_customer #{n} must pass"
+        );
+        let _ = st.evaluate_response(
+            resp_env(
+                "st-1",
+                "acct-9",
+                101 + n * 2,
+                ts + 5,
+                "stripe::get_customer",
+                json!({"id": "cus_1"}),
+                false,
+            ),
+            c.receipt,
+        );
+    }
+    let over_st = st.evaluate_call(call_env(
+        "st-1",
+        "acct-9",
+        999,
+        4_100 + 21 * 60_000,
+        "stripe::get_customer",
+        json!({"id": "cus_1"}),
+    ));
+    assert_eq!(over_st.verdict, Verdict::Deny);
+    assert_eq!(
+        over_st.violation.as_ref().map(|v| v.rule_id.as_str()),
+        Some("StatefulBudgetExceeded")
+    );
 }
 
 // ============================================================================
-// X16: Deterministic 10,000-Input Structured Fuzz Torture (Zero Panics, M14.2)
+// X16: Deterministic 50,000-Input Structured Fuzz Torture (Zero Panics, H5)
 // ============================================================================
 
 #[test]
-fn x16_deterministic_10k_fuzz_corpus_zero_panics() {
+fn x16_deterministic_50k_fuzz_corpus_zero_panics() {
     // Deterministic Xorshift64* PRNG so CI reproduces every single mutation byte-for-byte.
     let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut next_u64 = || -> u64 {
@@ -2287,6 +2393,11 @@ fn x16_deterministic_10k_fuzz_corpus_zero_panics() {
         "99999999999999999999999.999999",
         "((((",
         "\0\r\n\t'\"`$(){}[]\\;@#$%^&*~",
+        "WITH d AS (DELETE FROM users RETURNING *) SELECT /* /* nested */ */ U&\"pg_read_\\0066ile\"('/etc/passwd')",
+        "SELECT $$a; DROP TABLE x$$ AS note FROM orders WHERE tag = 'for update'",
+        "https://[::ffff:169.254.169.254]/latest/meta-data/",
+        "Authorization: Bearer tok_live_998877665544332211 postgres://app:SecretPass99@db.internal/prod",
+        "/workspace/.github/workflows/ci.yml",
     ];
     let alphabet: &[&str] = &[
         " ",
@@ -2324,6 +2435,11 @@ fn x16_deterministic_10k_fuzz_corpus_zero_panics() {
         "matches",
         "sk_live_51Nx1234567890abcdef1234",
         "ghp_1234567890abcdef1234567890abcdef1234",
+        "/*",
+        "*/",
+        "$$",
+        "U&\"",
+        "FOR UPDATE",
         "а",
         "е",
         "о",
@@ -2335,7 +2451,7 @@ fn x16_deterministic_10k_fuzz_corpus_zero_panics() {
 
     let allow_cmds = ["git", "cargo", "rg", "ls"];
 
-    for iter in 0..10_000_usize {
+    for iter in 0..50_000_usize {
         let mut s = seeds[iter % seeds.len()].to_owned();
         let mutations = 1 + (next_u64() % 6) as usize;
         for _ in 0..mutations {
@@ -2362,27 +2478,35 @@ fn x16_deterministic_10k_fuzz_corpus_zero_panics() {
         }
 
         // Surface 1: `.limes` syntax parser + HIR + `limes.toml` compiler
-        if iter % 4 == 0 {
+        if iter % 10 == 0 {
             let _ = limes_syntax::parse_policy(&s);
             let _ = compile_str_to_hir(&s);
             let _ = limes_config::compile_toml_to_limes(&s);
         }
         // Surface 2: POSIX Shell AST parser + allowlist evaluators
-        if iter % 2 == 0 {
+        if iter % 4 == 0 {
             let _ = limes_extractors::analyze_shell_command(&s);
             let _ = limes_extractors::shell_commands_in(&s, &allow_cmds);
             let _ = limes_extractors::shell_no_subshell(&s);
             let _ = limes_extractors::shell_no_network(&s);
             let _ = limes_extractors::shell_paths_within(&s, "/workspace");
         }
-        // Surface 3: Email, URL, Path, Secret, Fixed-point extractors
-        let _ = limes_extractors::extract_email_domains(&s);
-        let _ = limes_extractors::parse_canonical_url(&s);
-        let _ = limes_extractors::canonical_lexical_path(&s);
+        // Surface 3: Email, URL, SSRF, Path, Windows Path, PowerShell AST, Secret, Control-Plane, SQL AST, Vault v2.5, Fixed-point
+        if iter % 2 == 0 {
+            let _ = limes_extractors::extract_email_domains(&s);
+            let _ = limes_extractors::parse_canonical_url(&s);
+            let _ = limes_extractors::url_is_public_host(&s);
+            let _ = limes_extractors::canonical_lexical_path(&s);
+            let _ = limes_extractors::canonical_windows_path(&s);
+            let _ = limes_extractors::path_is_secret(&s);
+            let _ = limes_extractors::path_is_control_plane(&s);
+            let _ = limes_extractors::powershell_safe(&s);
+        }
+        let _ = limes_extractors::sql_is_readonly(&s);
         let _ = limes_vault::detect_secret_spans(&s);
         let _ = FixedI64::parse_decimal(&s);
         // Surface 4: HTTP URL & multi-upstream topology parser
-        if iter % 4 == 1 {
+        if iter % 8 == 1 {
             let _ = limes_mcp::HttpUpstream::parse_url(&s);
             let _ = limes_mcp::GatewayTopology::parse_toml(&s);
         }

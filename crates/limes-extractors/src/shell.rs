@@ -158,8 +158,12 @@ pub struct ShellAnalysis {
     /// Whether a known network/exfiltration utility or `/dev/tcp` device was
     /// detected.
     pub has_network: bool,
-    /// `find`, or `rg` / `grep` that is not filtering a pipe, names no explicit file.
+    /// `find`, or `rg` / `grep` that is not filtering a pipe, names no explicit file
+    /// or includes a directory / recursive walk.
     pub unbounded_search: bool,
+    /// Command would expose secrets via globs on file readers, redirections,
+    /// or indirect `git` reads (`git config`, `git show <rev>:.env`, `git grep`).
+    pub has_secret_exposure: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +213,7 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
     let mut current_base = String::new();
     let mut cmd_args: Vec<String> = Vec::new();
     let mut unbounded_search = false;
+    let mut has_secret_exposure = false;
     let mut next_stdin_is_pipe = false;
     let mut current_stdin_is_pipe = false;
 
@@ -224,6 +229,9 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
                 }
                 if command_scans_without_file(&current_base, &cmd_args, current_stdin_is_pipe) {
                     unbounded_search = true;
+                }
+                if command_exposes_secret(&current_base, &cmd_args, current_stdin_is_pipe) {
+                    has_secret_exposure = true;
                 }
                 expect_command = true;
                 current_base.clear();
@@ -246,6 +254,9 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
                 }
 
                 if expect_redirect_target {
+                    if arg_exposes_secret(&word) || contains_glob_meta(&word) {
+                        has_secret_exposure = true;
+                    }
                     args.push(word);
                     expect_redirect_target = false;
                     continue;
@@ -313,6 +324,9 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
     if command_scans_without_file(&current_base, &cmd_args, current_stdin_is_pipe) {
         unbounded_search = true;
     }
+    if command_exposes_secret(&current_base, &cmd_args, current_stdin_is_pipe) {
+        has_secret_exposure = true;
+    }
     if commands.is_empty() {
         return Err(shell_err("no executable command found"));
     }
@@ -325,6 +339,7 @@ pub fn analyze_shell_command(raw: &str) -> Result<ShellAnalysis, LimesError> {
         has_obfuscation,
         has_network,
         unbounded_search,
+        has_secret_exposure,
     })
 }
 
@@ -366,12 +381,15 @@ pub fn shell_no_network(cmd: &str) -> Result<bool, LimesError> {
 }
 
 const SEARCH_COMMANDS: &[&str] = &["rg", "grep", "egrep", "fgrep", "find"];
+const FILE_READ_COMMANDS: &[&str] = &["cat", "head", "tail", "diff", "wc"];
 
-/// Returns `Ok(true)` iff `cmd` does not name a secret file and does not walk
-/// the tree with `rg`, `grep`, or `find` unless that search names an explicit
-/// non-secret file. `rg` and `grep` on the right of a single `|` read that
-/// pipe instead, so `git status | rg FAILED` stays allowed. `||`, `;`, and
-/// `&&` do not. `find` and a recursive `grep -r` still walk the filesystem.
+/// Returns `Ok(true)` iff `cmd` does not name or glob a secret file, does not
+/// read secrets indirectly via `git`, and does not walk the tree with `rg`,
+/// `grep`, or `find` unless every search target is an explicit non-secret file.
+/// `rg` and `grep` on the right of a single `|` read that pipe instead, so
+/// `git status | rg FAILED` stays allowed. `||`, `;`, and `&&` do not. `find`,
+/// recursive/hidden search flags, and mixed file+directory targets (`rg KEY
+/// src/main.rs .`) are denied.
 ///
 /// Subshells and obfuscation return `Ok(true)` so the dedicated subshell rule
 /// stays reachable. A visible secret argument still returns `Ok(false)`.
@@ -380,7 +398,7 @@ const SEARCH_COMMANDS: &[&str] = &["rg", "grep", "egrep", "fgrep", "find"];
 /// Returns [`LimesError::ExtractorFailure`] if `cmd` cannot be parsed.
 pub fn shell_no_secret_exposure(cmd: &str) -> Result<bool, LimesError> {
     let analysis = analyze_shell_command(cmd)?;
-    if analysis.args.iter().any(|arg| arg_exposes_secret(arg)) {
+    if analysis.args.iter().any(|arg| arg_exposes_secret(arg)) || analysis.has_secret_exposure {
         return Ok(false);
     }
     if analysis.has_subshell || analysis.has_obfuscation {
@@ -389,20 +407,289 @@ pub fn shell_no_secret_exposure(cmd: &str) -> Result<bool, LimesError> {
     Ok(!analysis.unbounded_search)
 }
 
-/// A search command with no explicit file reads the working tree, except
-/// `rg` / `grep` that only filter a pipe and do not force a recursive walk.
+/// A search command with no explicit file (or with any directory/recursive/hidden
+/// target) reads the working tree, except `rg` / `grep` that only filter a pipe
+/// without forcing a filesystem walk.
 fn command_scans_without_file(command: &str, args: &[String], stdin_is_pipe: bool) -> bool {
     if !SEARCH_COMMANDS.contains(&command) {
         return false;
     }
-    if args.iter().any(|arg| is_explicit_file(arg)) {
-        return false;
+    if command == "find" {
+        return true;
     }
-    // A pipe filter that actually reads stdin is not a tree walk.
-    if stdin_is_pipe && search_reads_stdin(command, args) {
-        return false;
+    if search_has_unsafe_flag(command, args) {
+        return true;
     }
-    true
+    let targets = extract_search_targets(command, args);
+    if targets.is_empty() {
+        return !(stdin_is_pipe && search_reads_stdin(command, args));
+    }
+    // Every search target must be an explicit non-secret file (defeats `rg KEY src/main.rs .`).
+    !targets.iter().all(|target| is_explicit_file(target))
+}
+
+fn search_has_unsafe_flag(command: &str, args: &[String]) -> bool {
+    let mut after_double_dash = false;
+    for arg in args {
+        if after_double_dash {
+            break;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            continue;
+        }
+        if arg == "-f"
+            || arg == "--file"
+            || arg.starts_with("--file=")
+            || (!arg.starts_with("--") && arg.starts_with("-f") && arg.len() > 2)
+        {
+            return true;
+        }
+        match command {
+            "rg" => {
+                if matches!(
+                    arg.as_str(),
+                    "--files"
+                        | "--hidden"
+                        | "-."
+                        | "--unrestricted"
+                        | "--no-ignore"
+                        | "--no-ignore-dot"
+                        | "--no-ignore-vcs"
+                        | "--no-ignore-parent"
+                        | "--no-ignore-global"
+                        | "--follow"
+                        | "-L"
+                ) || (!arg.starts_with("--")
+                    && arg.chars().skip(1).any(|ch| ch == 'u' || ch == '.'))
+                {
+                    return true;
+                }
+            }
+            "grep" | "egrep" | "fgrep"
+                if grep_forces_filesystem_walk(arg)
+                    || arg == "--directories=recurse"
+                    || arg == "-drecurse" =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn extract_search_targets<'a>(command: &str, args: &'a [String]) -> Vec<&'a str> {
+    let mut positional: Vec<&'a str> = Vec::new();
+    let mut has_explicit_pattern = false;
+    let mut after_double_dash = false;
+    let mut skip_next = false;
+
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if after_double_dash {
+            positional.push(arg.as_str());
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if arg == "-e" || arg == "--regexp" {
+                has_explicit_pattern = true;
+                skip_next = true;
+                continue;
+            }
+            if arg.starts_with("--regexp=") || (!arg.starts_with("--") && arg.starts_with("-e")) {
+                has_explicit_pattern = true;
+                continue;
+            }
+            if search_flag_takes_value(command, arg) && !arg.contains('=') {
+                skip_next = true;
+            }
+            continue;
+        }
+        positional.push(arg.as_str());
+    }
+
+    if has_explicit_pattern {
+        positional
+    } else {
+        positional.into_iter().skip(1).collect()
+    }
+}
+
+fn search_flag_takes_value(command: &str, arg: &str) -> bool {
+    let common = matches!(
+        arg,
+        "-m" | "--max-count"
+            | "-A"
+            | "--after-context"
+            | "-B"
+            | "--before-context"
+            | "-C"
+            | "--context"
+            | "--color"
+            | "--label"
+    );
+    if common {
+        return true;
+    }
+    match command {
+        "rg" => matches!(
+            arg,
+            "-g" | "--glob"
+                | "--iglob"
+                | "-t"
+                | "--type"
+                | "-T"
+                | "--type-not"
+                | "--type-add"
+                | "-j"
+                | "--threads"
+                | "-r"
+                | "--replace"
+                | "-M"
+                | "--max-columns"
+                | "-d"
+                | "--max-depth"
+                | "--max-filesize"
+                | "--sort"
+                | "--sortr"
+                | "--colors"
+                | "-E"
+                | "--encoding"
+                | "--engine"
+                | "--field-context-separator"
+                | "--field-match-separator"
+        ),
+        "grep" | "egrep" | "fgrep" => matches!(
+            arg,
+            "-d" | "--directories"
+                | "-D"
+                | "--devices"
+                | "--binary-files"
+                | "--include"
+                | "--exclude"
+                | "--exclude-dir"
+                | "--exclude-from"
+        ),
+        _ => false,
+    }
+}
+
+fn command_exposes_secret(command: &str, args: &[String], stdin_is_pipe: bool) -> bool {
+    if FILE_READ_COMMANDS.contains(&command) {
+        return file_reader_has_unsafe_operand(command, args);
+    }
+    if command == "ls" {
+        return args
+            .iter()
+            .any(|arg| !arg.starts_with('-') && contains_glob_meta(arg));
+    }
+    if command == "git" {
+        return git_command_exposes_secret(args, stdin_is_pipe);
+    }
+    false
+}
+
+fn file_reader_has_unsafe_operand(command: &str, args: &[String]) -> bool {
+    let mut after_double_dash = false;
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if after_double_dash {
+            if contains_glob_meta(arg) {
+                return true;
+            }
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            let takes_val = (matches!(command, "head" | "tail")
+                && matches!(arg.as_str(), "-n" | "-c" | "--lines" | "--bytes"))
+                || (command == "diff"
+                    && matches!(
+                        arg.as_str(),
+                        "-U" | "--unified"
+                            | "-C"
+                            | "--context"
+                            | "-L"
+                            | "--label"
+                            | "-x"
+                            | "--exclude"
+                    ));
+            if takes_val {
+                skip_next = true;
+            }
+            continue;
+        }
+        // Globs on file-reading commands (`cat .en?`, `cat .env*`, `cat *`, `head id_rs?`)
+        // can expand to dotfiles or secret files at execution time.
+        if contains_glob_meta(arg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn git_command_exposes_secret(args: &[String], stdin_is_pipe: bool) -> bool {
+    let mut subcmd_idx: Option<usize> = None;
+    let mut skip_next = false;
+    for (idx, arg) in args.iter().enumerate() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg.starts_with('-') {
+            if matches!(
+                arg.as_str(),
+                "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
+            ) {
+                skip_next = true;
+            }
+            continue;
+        }
+        subcmd_idx = Some(idx);
+        break;
+    }
+
+    let Some(idx) = subcmd_idx else {
+        return false;
+    };
+    let Some(subcmd) = args.get(idx).map(String::as_str) else {
+        return false;
+    };
+    let sub_args = args.get(idx + 1..).unwrap_or(&[]);
+
+    if matches!(
+        subcmd,
+        "config" | "credential" | "cat-file" | "archive" | "bundle"
+    ) {
+        return true;
+    }
+    if subcmd == "grep" {
+        return command_scans_without_file("grep", sub_args, stdin_is_pipe);
+    }
+    false
+}
+
+fn contains_glob_meta(arg: &str) -> bool {
+    arg.bytes()
+        .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}'))
 }
 
 fn search_reads_stdin(command: &str, args: &[String]) -> bool {
@@ -425,26 +712,35 @@ fn arg_exposes_secret(arg: &str) -> bool {
     if is_secret_path(arg) {
         return true;
     }
-    arg.split_once('=')
-        .is_some_and(|(_, value)| is_secret_path(value))
+    if let Some((_, value)) = arg.split_once('=')
+        && is_secret_path(value)
+    {
+        return true;
+    }
+    // Git revision-qualified paths such as `HEAD:.env` or `origin/main:secrets/prod.key`.
+    if !arg.contains("://")
+        && let Some((_, path_part)) = arg.rsplit_once(':')
+        && is_secret_path(path_part)
+    {
+        return true;
+    }
+    false
 }
 
 fn is_secret_path(raw: &str) -> bool {
     let trimmed = raw.trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return false;
+    }
     let normalized = trimmed.replace('\\', "/");
-    if normalized == ".git/config" || normalized.ends_with("/.git/config") {
+    if crate::path::path_is_secret(&normalized).unwrap_or(true) {
         return true;
     }
-    let base = normalized.rsplit('/').next().unwrap_or(normalized.as_str());
-    if base == ".env" || base.starts_with(".env.") || base == "id_rsa" || base == "id_ed25519" {
-        return true;
-    }
-    let secret_ext = base.ends_with(".pem") || base.ends_with(".key");
-    secret_ext && !base.starts_with('-')
+    crate::path::path_is_control_plane(&normalized).unwrap_or(true)
 }
 
 fn is_explicit_file(arg: &str) -> bool {
-    if arg.starts_with('-') || arg.contains('*') || arg.contains('?') || arg.contains('$') {
+    if arg.starts_with('-') || arg.contains('$') || arg.contains('~') || contains_glob_meta(arg) {
         return false;
     }
     if matches!(arg, "." | ".." | "./" | "/" | "") {
